@@ -1,0 +1,212 @@
+import SwiftUI
+
+struct HomeView: View {
+    @EnvironmentObject private var engine: ProbeModel
+    @EnvironmentObject private var store: OutputStore
+
+    @State private var showSettings = false
+    @State private var showLogs = false
+    @State private var showOutputs = false
+    @State private var alertText: String?
+
+    private var isLocal: Bool { store.target == .local }
+    private var running: Bool { isLocal ? engine.carPlay.isActive : engine.isRunning }
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(spacing: 14) {
+                    statusCard
+                    outputRow
+                    previewCard
+                    controlBar
+                }
+                .padding(.horizontal, 16)
+                .padding(.top, 8)
+                .padding(.bottom, 32)
+            }
+            .background(Color(uiColor: .systemGroupedBackground))
+            .navigationTitle("CarMix 车连")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button { showLogs = true } label: { Image(systemName: "doc.text.magnifyingglass") }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button { showSettings = true } label: { Image(systemName: "gearshape") }
+                }
+            }
+            .sheet(isPresented: $showSettings) { SettingsView() }
+            .sheet(isPresented: $showLogs) { LogView() }
+            .sheet(isPresented: $showOutputs) { OutputPickerView() }
+            .alert("提示", isPresented: Binding(get: { alertText != nil }, set: { if !$0 { alertText = nil } })) {
+                Button("知道了", role: .cancel) { alertText = nil }
+            } message: {
+                Text(alertText ?? "")
+            }
+            .onAppear { route(store.target) }
+            .onChange(of: store.target) { _, value in route(value) }
+        }
+    }
+
+    // MARK: - 状态
+
+    private var statusCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Circle()
+                    .fill(running ? Color.green : Color.secondary.opacity(0.4))
+                    .frame(width: 9, height: 9)
+                Text(isLocal ? (engine.carPlay.isActive ? "本机画面运行中" : "本机画面未启动") : engine.statusTitle)
+                    .font(.headline)
+                Spacer()
+                Text(store.target.title)
+                    .font(.footnote.weight(.medium))
+                    .foregroundStyle(.secondary)
+            }
+            Text(engine.phaseTitle)
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            HStack(spacing: 18) {
+                infoPair("本机地址", engine.localAddress.isEmpty ? "未连接 Wi-Fi" : engine.localAddress)
+                infoPair("网关", engine.gatewayAddress.isEmpty ? "—" : engine.gatewayAddress)
+            }
+            if !engine.hotspotStatus.isEmpty {
+                Text(engine.hotspotStatus)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+    }
+
+    private func infoPair(_ title: String, _ value: String) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(title).font(.caption2).foregroundStyle(.secondary)
+            Text(value).font(.footnote.monospacedDigit())
+        }
+    }
+
+    // MARK: - 当前输出
+
+    private var outputRow: some View {
+        Button { showOutputs = true } label: {
+            HStack(spacing: 12) {
+                Image(systemName: store.target.symbol)
+                    .font(.system(size: 17, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: 34, height: 34)
+                    .background(Color.accentColor, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("当前输出").font(.subheadline.weight(.semibold))
+                    Text(store.target.subtitle).font(.caption).foregroundStyle(.secondary)
+                        .lineLimit(2).multilineTextAlignment(.leading)
+                }
+                Spacer()
+                Text(store.target.title).font(.footnote).foregroundStyle(.secondary)
+                Image(systemName: "chevron.right").font(.footnote.weight(.semibold)).foregroundStyle(.tertiary)
+            }
+            .padding(14)
+            .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        }
+        .buttonStyle(.plain)
+    }
+
+    // MARK: - 画面
+
+    private var previewCard: some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .fill(Color.black)
+            if engine.carPlay.isActive {
+                CarPlaySurfaceView(surface: engine.carPlay.surface)
+                    .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+            } else {
+                VStack(spacing: 8) {
+                    Image(systemName: "car.side")
+                        .font(.system(size: 30, weight: .light))
+                        .foregroundStyle(.white.opacity(0.6))
+                    Text(isLocal ? "点下面「开始」显示本机 CarPlay 画面" : "画面会跟随 \(store.target.title) 输出")
+                        .font(.footnote)
+                        .foregroundStyle(.white.opacity(0.65))
+                        .multilineTextAlignment(.center)
+                }
+                .padding(24)
+            }
+        }
+        .frame(height: 216)
+        .overlay(alignment: .topTrailing) {
+            if engine.carPlay.frames > 0 {
+                Text("\(engine.carPlay.frames) 帧")
+                    .font(.caption2.monospacedDigit())
+                    .padding(.horizontal, 8).padding(.vertical, 4)
+                    .background(.ultraThinMaterial, in: Capsule())
+                    .padding(10)
+            }
+        }
+    }
+
+    // MARK: - 控制
+
+    private var controlBar: some View {
+        VStack(spacing: 10) {
+            Button {
+                toggle()
+            } label: {
+                Text(running ? "停止" : "开始")
+                    .font(.headline)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 15)
+                    .foregroundStyle(.white)
+                    .background(running ? Color.red : Color.accentColor, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            }
+            if !store.target.isReady {
+                Text("\(store.target.title) 输出还在接入中，当前版本请先用本机投屏或有线／无线 CarLife。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+            }
+        }
+    }
+
+    private func toggle() {
+        guard store.target.isReady else {
+            alertText = "\(store.target.title) 还没接通，下一版接入后会出现在这里。"
+            return
+        }
+        if isLocal {
+            if engine.carPlay.isActive {
+                engine.carPlay.stop()
+            } else {
+                engine.carPlay.start(ssid: engine.hotspotSSID, password: engine.hotspotPassword, channel: 36, backgroundEnabled: true)
+            }
+            return
+        }
+        if engine.isRunning {
+            engine.stop()
+        } else {
+            engine.start()
+        }
+    }
+
+    private func route(_ target: OutputTarget) {
+        switch target {
+        case .wired: engine.selectMode(.wired)
+        case .wireless: engine.selectMode(.wireless)
+        default: break
+        }
+        engine.refreshNetwork()
+    }
+}
+
+/// 把引擎里那块 H.264 预览层放进 SwiftUI。
+struct CarPlaySurfaceView: UIViewRepresentable {
+    let surface: H264Surface
+
+    func makeUIView(context: Context) -> H264Surface { surface }
+    func updateUIView(_ uiView: H264Surface, context: Context) {}
+}

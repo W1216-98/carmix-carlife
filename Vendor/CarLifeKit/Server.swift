@@ -1,0 +1,377 @@
+// Socket reads run on reader workers; protocol state and ticks run on one serial queue.
+import Foundation
+import Network
+
+protocol CarLifeServerDelegate: AnyObject {
+    func serverDidUpdate(status: CarLifeStatus)
+    func serverDidLog(_ line: String)
+    func serverDidNegotiate(width: Int, height: Int, fps: Int, frameWidth: Int, frameHeight: Int)
+    func serverDidTouch(_ event: CarLifeTouchEvent)
+    func serverDidKey(_ key: CarLifeKey)
+    func serverRequestsKeyframe()
+    func serverDidSendVideo(bytes: Int)
+    func serverDidReceiveFeatures(_ features: [CarLifeReceiverFeature])
+    func serverDidUpdateDiscovery(_ progress: CarLifeDiscoveryProgress)
+    // Must be protocol requirements: extension-only methods statically dispatched to the
+    // no-op default when WiredLink/Server held the observer as CarLifeServerDelegate.
+    func serverDidRequestDataSubscription(_ modules: [CarLifeDataModule])
+    func serverDidChangeDataSubscription(started: Bool, modules: [CarLifeDataModule])
+}
+
+extension CarLifeServerDelegate {
+    func serverDidSendVideo(bytes: Int) {}
+    func serverDidReceiveFeatures(_ features: [CarLifeReceiverFeature]) {}
+    func serverDidUpdateDiscovery(_ progress: CarLifeDiscoveryProgress) {}
+    func serverDidRequestDataSubscription(_ modules: [CarLifeDataModule]) {}
+    func serverDidChangeDataSubscription(started: Bool, modules: [CarLifeDataModule]) {}
+}
+
+final class CarLifeServer: CarLifeSessionHost {
+    private let config: CarLifeConfig
+    private let info: CarLifeDeviceInfo
+    weak var delegate: CarLifeServerDelegate?
+    private let queue = DispatchQueue(label: "carlife.server")
+    private var listeners: [Int32] = []
+    private var session: CarLifeSession?
+    private var peer: String?
+    private var tickTimer: DispatchSourceTimer?
+    private var discoveryTimer: DispatchSourceTimer?
+    private var prober: CarLifeProber?
+    private var responder: CarLifeQueryResponder?
+    private var running = false
+    private var runID = UUID()
+    private(set) var status = CarLifeStatus(state: .closed)
+    private(set) var localAddresses: [(name: String, address: String)] = []
+    private var probeFailures = 0
+    private var discoveryPlan = CarLifeDiscoveryPlan()
+    private var gateway: String?
+    private var probeTicks = 0
+    private var lastProbeTargets: [String] = []
+    private var wasAuthenticated = false
+    private var externalAccessoryActive = false
+    private let videoGate = CarLifeVideoGate()
+    /// Set by stop(), read by every accept loop. A lock rather than `queue`, so a loop that is
+    /// about to block can test it without deadlocking against stopOnQueue's wait.
+    private let acceptStop = CarLifeAcceptStop()
+    /// Entered once per accept loop and left when that loop returns, so stop() can wait for the
+    /// loops to release the listening descriptors before the descriptors are closed.
+    private var acceptGroup: DispatchGroup?
+    var sourceFormatProvider: (() -> (width: Int, height: Int)?)?
+
+    init(config: CarLifeConfig = CarLifeConfig(), info: CarLifeDeviceInfo = CarLifeDeviceInfo()) throws {
+        try config.validate()
+        self.config = config
+        self.info = info
+        gateway = config.preferredGateway
+    }
+
+    func start() throws {
+        try queue.sync {
+            guard !running else { return }
+            // A previous stop() set this and left it set; start() is a new lifetime.
+            acceptStop.resume()
+            var opened: [Int32] = []
+            do {
+                for port in config.ports {
+                    opened.append(try Self.listen(address: config.bindAddress, port: UInt16(port)))
+                }
+            } catch {
+                for fd in opened { Darwin.close(fd) }
+                throw error
+            }
+            listeners = opened
+            videoGate.reset()
+            discoveryPlan = CarLifeDiscoveryPlan()
+            probeFailures = 0; probeTicks = 0; lastProbeTargets = []
+            running = true
+            runID = UUID()
+            let id = runID
+            localAddresses = CarLifeDiscovery.interfaceAddresses()
+            publish(CarLifeStatus(state: .listening))
+            let group = DispatchGroup()
+            for (index, fd) in listeners.enumerated() {
+                group.enter()
+                DispatchQueue.global().async { [weak self] in
+                    self?.acceptLoop(handle: fd, channel: index + 1, run: id)
+                    group.leave()
+                }
+            }
+            acceptGroup = group
+            let timer = DispatchSource.makeTimerSource(queue: queue)
+            timer.schedule(deadline: .now() + 1, repeating: 1)
+            timer.setEventHandler { [weak self] in
+                guard let self, self.running, self.runID == id else { return }
+                self.session?.tick()
+            }
+            timer.resume()
+            tickTimer = timer
+            if config.discovery { startDiscovery() }
+            log("wireless_listening ports=\(config.ports)")
+            for address in localAddresses { log("interface \(address.name) address=\(address.address)") }
+        }
+    }
+
+    private func startDiscovery() {
+        do { prober = try CarLifeProber() }
+        catch { log("discovery_unavailable error=\(error)"); return }
+        do { responder = try CarLifeQueryResponder() }
+        catch { log("discovery_responder_error error=\(error)") }
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now(), repeating: CarLifeDiscovery.intervalSeconds)
+        timer.setEventHandler { [weak self] in self?.sendProbe() }
+        timer.resume()
+        discoveryTimer = timer
+        log("discovery mode=unicast ports=\(CarLifeDiscovery.ports)")
+    }
+
+    private func sendProbe() {
+        guard running, !externalAccessoryActive, let prober else { return }
+        let own = CarLifeDiscovery.interfaceAddresses().map(\.address)
+        if session?.authenticated != true {
+            // The build has no multicast entitlement. Do not send broadcasts or probe twice.
+            discoveryPlan.update(explicit: config.targetAddress, gateway: gateway, own: own,
+                                 networks: CarLifeDiscovery.attachedNetworkProvider())
+            let targets = discoveryPlan.nextBatch()
+            let progress = discoveryPlan.progress
+            notify { $0.serverDidUpdateDiscovery(progress) }
+            probeTicks += 1
+            if probeTicks == 1 || targets != lastProbeTargets || probeTicks % 15 == 0 {
+                log("discovery_probe mode=\(progress.manual ? "manual" : "automatic") gateway=\(progress.gateway ?? "unknown") targets=\(targets) own=\(own) round=\(progress.round) attempted=\(progress.attempted)/\(progress.total)")
+                lastProbeTargets = targets
+            }
+            let failed = prober.send(targets: targets)
+            if !failed.isEmpty {
+                probeFailures += 1
+                if probeFailures == 1 || probeFailures % 15 == 0 {
+                    log("discovery_unreachable targets=\(failed) attempts=\(probeFailures)")
+                }
+            }
+        }
+        // Discovery is paused while the head unit is authenticated. Log the resume so a long
+        // drive that dropped one channel shows the probes restarting rather than a dead UI.
+        if session == nil, wasAuthenticated {
+            log("discovery_resumed reason=session_ended")
+        }
+        wasAuthenticated = session?.authenticated == true
+        if let responder {
+            for item in responder.drain(target: config.targetAddress, own: own) {
+                log("discovery_answer peer=\(item.peer):\(item.port)")
+            }
+        }
+    }
+
+    /// NWPath can arrive after Start or change after joining the car hotspot. Update the
+    /// preference without destroying the seven listeners or pinning a stale gateway forever.
+    func updateGateway(_ value: String?) {
+        queue.async { [weak self] in self?.gateway = value }
+    }
+
+    /// Keep fallback listeners open, but stop redundant LAN sweeps while EA owns the screen.
+    func setExternalAccessoryActive(_ active: Bool) {
+        queue.async { [weak self] in
+            guard let self, self.running, self.externalAccessoryActive != active else { return }
+            self.externalAccessoryActive = active
+            self.log("discovery_external_accessory_active=\(active)")
+        }
+    }
+
+    func stop() { queue.sync { stopOnQueue() } }
+
+    private func stopOnQueue() {
+        externalAccessoryActive = false
+        guard running else { return }
+        running = false
+        runID = UUID()
+        tickTimer?.cancel(); tickTimer = nil
+        discoveryTimer?.cancel(); discoveryTimer = nil
+        prober?.close(); prober = nil
+        responder?.close(); responder = nil
+        session?.close(cause: "user_stopped"); session = nil
+        peer = nil
+        // A blocked accept() never observed the old shutdown+close: the loop only left on a
+        // non-EINTR error, so a restart could race a still-live loop on the same descriptor and
+        // bind() answered EADDRINUSE (errno 48) on 7240. Stopping the loops first and only then
+        // closing the descriptors makes a restart's bind deterministic.
+        acceptStop.stop()
+        _ = acceptGroup?.wait(timeout: .now() + 0.5)
+        acceptGroup = nil
+        for fd in listeners { shutdown(fd, SHUT_RDWR); Darwin.close(fd) }
+        listeners.removeAll()
+        publish(CarLifeStatus(state: .closed))
+    }
+
+    deinit { stopOnQueue() }
+
+    private func acceptLoop(handle: Int32, channel: Int, run: UUID) {
+        while !acceptStop.isStopped {
+            // poll() bounds the wait so a stop is observed even when no client ever connects.
+            // accept() alone blocks until a peer arrives and cannot see the stop flag.
+            var descriptor = pollfd(fd: handle, events: Int16(POLLIN), revents: 0)
+            let ready = Darwin.poll(&descriptor, 1, 50)
+            if ready < 0 { if errno == EINTR { continue }; return }
+            if ready == 0 { continue }
+            var address = sockaddr_in()
+            var length = socklen_t(MemoryLayout<sockaddr_in>.size)
+            let fd = withUnsafeMutablePointer(to: &address) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { accept(handle, $0, &length) }
+            }
+            if fd < 0 { if errno == EINTR { continue }; return }
+            let peer = Self.describe(address)
+            queue.async { [weak self] in
+                guard let self, self.running, self.runID == run else { Darwin.close(fd); return }
+                self.attach(client: fd, channel: channel, peer: peer, run: run)
+            }
+        }
+    }
+
+    private func attach(client: Int32, channel: Int, peer: String, run: UUID) {
+        let transport = CarLifeTCPChannel(channel: channel, handle: client)
+        if session != nil, self.peer != peer { transport.close(); return }
+        if channel == 1, session?.ownsChannel(1) == true {
+            session?.close(cause: "control_replaced")
+            session = nil
+        }
+        let selected = session ?? makeSession(peer: peer)
+        session = selected
+        self.peer = peer
+        log("carlife_channel_connected channel=\(channel) peer=\(peer)")
+        selected.attach(transport)
+        // The old implementation did this blocking read on `queue`, preventing channels 2..7,
+        // tick() and sendVideo from ever running while channel 1 stayed open.
+        DispatchQueue.global().async { [weak self] in
+            guard let self else { return }
+            let reader = CarLifeSocketReader(handle: client)
+            var reason = "peer_closed"
+            do {
+                while let message = try CarLifeFraming.read(reader, channel: channel) {
+                    let current = self.queue.sync { () -> Bool in
+                        guard self.running, self.runID == run, self.session === selected,
+                              selected.owns(transport), transport.isOpen else { return false }
+                        selected.receive(message)
+                        return true
+                    }
+                    if !current { break }
+                }
+            } catch { reason = "\(error)" }
+            transport.close()
+            let cause = reason
+            self.queue.async {
+                guard self.running, self.runID == run, self.session === selected,
+                      selected.owns(transport) else { return }
+                selected.close(cause: cause)
+                self.session = nil
+                self.peer = nil
+                // A head unit that dropped one channel keeps probing and reconnecting by
+                // itself; discovery was paused while the session was authenticated, so it
+                // resumes here rather than leaving the UI waiting forever.
+                self.publish(CarLifeStatus(state: .listening, reason: Self.describe(cause)))
+                self.log("carlife_session_ended cause=\(cause) discovery_resumed=true")
+            }
+        }
+    }
+
+    /// A user-facing reason for a dropped session.
+    static func describe(_ cause: String) -> String {
+        if cause.hasPrefix("peer_closed") { return "车机已断开，正在等待重新回连" }
+        if cause.hasPrefix("keepalive_refused") { return "车机长时间无响应，已结束会话并等待重新回连" }
+        if cause.hasPrefix("user_stopped") { return "已停止" }
+        return "车机链路已断开（\(cause)），正在等待重新回连"
+    }
+
+    private func makeSession(peer: String) -> CarLifeSession {
+        CarLifeSession(peer: peer, config: config, info: info, host: self,
+                       status: { [weak self] in self?.publish($0) },
+                       diagnostic: { [weak self] in self?.log($0) },
+                       sourceFormat: { [weak self] in self?.sourceFormatProvider?() })
+    }
+
+    func sendVideo(accessUnit: Data, keyframe: Bool = false) {
+        let admission = videoGate.submit(keyframe: keyframe)
+        if admission.requestKeyframe { notify { $0.serverRequestsKeyframe() } }
+        guard admission.accepted else { return }
+        queue.async { [weak self] in
+            guard let self else { return }
+            defer { self.videoGate.complete() }
+            guard self.running, self.session?.streaming == true, self.session?.video(accessUnit) == true else { return }
+            self.notify { $0.serverDidSendVideo(bytes: accessUnit.count) }
+        }
+    }
+    var isStreaming: Bool { queue.sync { session?.streaming ?? false } }
+
+    /// NAVI_NEXT_TURN_INFO, written on the session queue like every other control message.
+    func sendNextTurn(_ info: CarLifeNextTurnInfo) -> Bool {
+        queue.sync { session?.sendNextTurn(info) ?? false }
+    }
+    func nudgeNavigationFocus() -> Bool {
+        queue.sync { session?.nudgeNavigationFocus() ?? false }
+    }
+
+    func sendAssistantGuide(_ info: CarLifeAssistantGuideInfo) -> Bool {
+        queue.sync { session?.sendAssistantGuide(info) ?? false }
+    }
+
+    func sessionDidNegotiateVideo(width: Int, height: Int, fps: Int, frameWidth: Int, frameHeight: Int) {
+        notify { $0.serverDidNegotiate(width: width, height: height, fps: fps, frameWidth: frameWidth, frameHeight: frameHeight) }
+    }
+    func sessionRequestsKeyframe() { notify { $0.serverRequestsKeyframe() } }
+    func sessionDidTouch(_ event: CarLifeTouchEvent) { notify { $0.serverDidTouch(event) } }
+    func sessionDidReceiveFeatures(_ features: [CarLifeReceiverFeature]) { notify { $0.serverDidReceiveFeatures(features) } }
+    func sessionDidRequestDataSubscription(_ modules: [CarLifeDataModule]) {
+        notify { $0.serverDidRequestDataSubscription(modules) }
+    }
+    func sessionDidChangeDataSubscription(started: Bool, modules: [CarLifeDataModule]) {
+        notify { $0.serverDidChangeDataSubscription(started: started, modules: modules) }
+    }
+    func sessionDidKey(_ key: CarLifeKey) { notify { $0.serverDidKey(key) } }
+    private func publish(_ status: CarLifeStatus) { self.status = status; notify { $0.serverDidUpdate(status: status) } }
+    private func log(_ line: String) { notify { $0.serverDidLog(line) } }
+    private func notify(_ action: @escaping (CarLifeServerDelegate) -> Void) {
+        DispatchQueue.main.async { [weak self] in if let delegate = self?.delegate { action(delegate) } }
+    }
+
+    private static func listen(address: String, port: UInt16) throws -> Int32 {
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { throw CarLifeServerError.socketFailed(errno) }
+        var yes: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
+        var bound = sockaddr_in()
+        bound.sin_family = sa_family_t(AF_INET)
+        bound.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        bound.sin_port = port.bigEndian
+        bound.sin_addr.s_addr = inet_addr(address)
+        let result = withUnsafePointer(to: &bound) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) }
+        }
+        guard result == 0, Darwin.listen(fd, 4) == 0 else {
+            let code = errno
+            Darwin.close(fd)
+            throw CarLifeServerError.bindFailed(port: Int(port), errno: code)
+        }
+        return fd
+    }
+    private static func describe(_ address: sockaddr_in) -> String {
+        var address = address
+        var text = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+        inet_ntop(AF_INET, &address.sin_addr, &text, socklen_t(INET_ADDRSTRLEN))
+        return String(cString: text)
+    }
+}
+
+enum CarLifeServerError: Error, Equatable {
+    case socketFailed(Int32)
+    case bindFailed(port: Int, errno: Int32)
+}
+
+/// One stop latch shared by every accept loop of one CarLifeServer lifetime.
+///
+/// stop() must be able to make a loop blocked in accept() leave. Closing the listening
+/// descriptor is not enough: the loop retries on EINTR, and a restart's bind() can then race a
+/// loop that still holds the descriptor, producing EADDRINUSE on 7240 and silently disabling
+/// the whole listener and discovery subsystem for the run.
+final class CarLifeAcceptStop {
+    private let lock = NSLock()
+    private var stopped = false
+    var isStopped: Bool { lock.lock(); defer { lock.unlock() }; return stopped }
+    func stop() { lock.lock(); stopped = true; lock.unlock() }
+    func resume() { lock.lock(); stopped = false; lock.unlock() }
+}

@@ -1,0 +1,957 @@
+// One head unit and one authenticated lifetime. A reconnect always receives a new instance.
+
+import Foundation
+
+enum CarLifeProtocolError: Error, Equatable {
+    case code(String)
+    case unexpectedPhase
+    case versionMismatch
+    case authRejected
+    case invalidDisplay
+    case malformedProtobuf
+}
+
+/// What the session needs from its host: video sinks and control callbacks.
+protocol CarLifeSessionHost: AnyObject {
+    /// Announces the negotiated picture size and frame rate.
+    func sessionDidNegotiateVideo(width: Int, height: Int, fps: Int, frameWidth: Int, frameHeight: Int)
+    /// Asks the video source for a keyframe.
+    func sessionRequestsKeyframe()
+    func sessionDidTouch(_ event: CarLifeTouchEvent)
+    func sessionDidReceiveFeatures(_ features: [CarLifeReceiverFeature])
+    func sessionDidKey(_ key: CarLifeKey)
+    /// The head unit asked which navigation modules this phone can provide.
+    func sessionDidRequestDataSubscription(_ modules: [CarLifeDataModule])
+    /// The head unit started or stopped a navigation data stream.
+    func sessionDidChangeDataSubscription(started: Bool, modules: [CarLifeDataModule])
+}
+
+extension CarLifeSessionHost {
+    func sessionDidReceiveFeatures(_ features: [CarLifeReceiverFeature]) {}
+    func sessionDidRequestDataSubscription(_ modules: [CarLifeDataModule]) {}
+    func sessionDidChangeDataSubscription(started: Bool, modules: [CarLifeDataModule]) {}
+}
+
+/// One CarLife session driving the head unit's handshake.
+final class CarLifeSession {
+    private let peer: String
+    private let config: CarLifeConfig
+    private let info: CarLifeDeviceInfo
+    weak var host: CarLifeSessionHost?
+    private let status: (CarLifeStatus) -> Void
+    private let diagnosticSink: (String) -> Void
+    /// The source's current H.264 format, used to reuse its size when it already fits.
+    private let sourceFormat: () -> (width: Int, height: Int)?
+    private let clock: () -> Int64
+
+    private var channels: [Int: CarLifeChannel] = [:]
+    private let crypto = CarLifeCrypto()
+    private var version = false
+    /// How many times a repeated HU_VERSION was answered, for the diagnostics log.
+    private var versionResendReplies: Int = 0
+    /// True once the head unit sent anything past its version announcement, i.e. it accepted
+    /// the MATCH and moved on. Read by the real-car diagnostics to separate "never received our
+    /// MATCH" from "received it and keeps re-announcing".
+    private var sawAdvance = false
+    private var peerMajor: Int64 = 0
+    private var peerMinor: Int64 = 0
+    private var profile: CarLifeReceiverProfile?
+    private var deviceSent = false
+    private var authAnswered = false
+    private var authAccepted = false
+    private var deviceSentAt: Int64?
+    private var nativeStatisticsAnswered = false
+    private var initialModulesSent = false
+    private var presenceSent = false
+    private var accessoryCapabilitiesSent = false
+    private var audioSequenceStarted = false
+    private var audioStreamOpen = false
+    private var pendingMediaMetadata = CarLifeMediaMetadata()
+    private var sentAccessoryDeviceInfo: Data?
+    private var phoneVerificationRequested = false
+    private var phoneVerified = false
+    private var phoneRejected = false
+    private(set) var authenticated = false
+    /// Exposed so the server stops probing once the head unit has authenticated.
+    private(set) var streaming = false
+    private(set) var width = 0
+    private(set) var height = 0
+    private(set) var fps: Int
+    private var encoderChannel = 1
+    private var encryptionRequested = false
+    private var frameWidth = 0
+    private var frameHeight = 0
+    private var lastSent: Int64
+    private var sent: Int64 = 0
+    private let createdAt: Int64
+    /// Three refused keepalives in a row mean the head unit is gone, so a link that only looks
+    /// alive is closed instead of waiting for the kernel's default two-hour probe.
+    private var keepaliveWatchdog = CarLifeKeepaliveWatchdog()
+    private var lastKeyframeRequestAt: Int64
+    // build142 keeps two clocks independent of normal video/control writes. A continuous
+    // stream must not starve these packets, and neither is sent before VIDEO_START.
+    private var accessoryHandshakeComplete = false
+    private var lastAccessoryKeepaliveAt: Int64
+    private var lastAccessoryProgressAt: Int64
+    private var accessoryHeartbeatCounter: Int64 = 0
+    private var accessoryVideo = CarLifeEAVideoRecovery()
+    private var phase = "awaiting_version"
+    private var previousTouchCount = 0
+    private var activeContacts: [CarLifeTouchContact] = []
+    /// How many attached transports are the single USB accessory stream.
+    private var usbChannels = 0
+    private let writeLock = NSLock()
+    var isActive = true
+    /// Navigation modules the head unit asked about, and whether it told us to stream.
+    private var subscribedModules: [CarLifeDataModule] = []
+    private var streamingModules: [CarLifeDataModule] = []
+    private var navigationAnnounced = false
+    /// A duplicate MODULE_STATUS is sent once at the first turn card. Some Honda head units
+    /// ignore a nav start that arrives before their data subscription and only focus the
+    /// cluster card after the module is announced again. This is the official status payload,
+    /// not a vendor-specific command.
+    private var navigationFocusNudged = false
+    /// True after a guidance card was accepted and before its hide is accepted. The hide must
+    /// be written before MODULE_STATUS stop, or the head unit may keep the last route card.
+    private var navigationContentVisible = false
+    /// Phone navigation activity is independent of whether the HU requested HUD data.
+    /// Waiting for SUBSCRIBE_START before announcing this creates a circular wait.
+    private var navigationSourceActive = false
+    /// The forwarder retries every second, so an unsubscribed head unit is reported once rather
+    /// than on every attempt.
+    private var reportedUnsubscribedNextTurn = false
+
+    /// Newer receivers (CarLife 4.3) send no challenge and wait for the sender's 65611.
+    private static let unsolicitedAuthAfterNs: Int64 = 3_000_000_000
+    private static let keyframeRefreshIntervalNs: Int64 = 5_000_000_000
+    private static let quietRxIds: Set<Int> = [131074, 425985, 425998, 360449]
+    private static let quietTxIds: Set<Int> = [
+        131073, 131074, 0x30001, 0x30002, 0x30006,
+        0x1B, 0x26, 0x35
+    ]
+
+    init(
+        peer: String,
+        config: CarLifeConfig,
+        info: CarLifeDeviceInfo,
+        host: CarLifeSessionHost,
+        status: @escaping (CarLifeStatus) -> Void,
+        diagnostic: @escaping (String) -> Void,
+        sourceFormat: @escaping () -> (width: Int, height: Int)? = { nil },
+        clock: @escaping () -> Int64 = { Int64(DispatchTime.now().uptimeNanoseconds) }
+    ) {
+        self.peer = peer
+        self.config = config
+        self.info = info
+        self.host = host
+        self.status = status
+        self.diagnosticSink = diagnostic
+        self.sourceFormat = sourceFormat
+        self.clock = clock
+        fps = config.fps
+        createdAt = clock()
+        lastSent = createdAt
+        lastKeyframeRequestAt = createdAt
+        lastAccessoryKeepaliveAt = createdAt
+        lastAccessoryProgressAt = createdAt
+    }
+
+    // MARK: - Transport
+
+    func attach(_ channel: CarLifeChannel) {
+        guard isActive else { channel.close(); return }
+        if let previous = channels[channel.channel], previous !== channel { previous.close() }
+        channels[channel.channel] = channel
+        usbChannels = channels.values.filter(\.isUsb).count
+        diagnostic("transport_opened peer=\(peer) channel=\(channel.channel) transport=\(channel.isUsb ? "usb" : "tcp")")
+        if channel.channel == 1 { publishCapabilitiesIfNeeded() }
+    }
+
+    /// True when the receiver reached the phone over the USB accessory stream.
+    private var transportsUsb: Bool { usbChannels > 0 }
+
+    /// DEBUG ONLY. `CarLifeConfig.forceNativeV2` lets the desk-side HU simulator
+    /// (tools/hu_sim/hu_sim.py) exercise the native protocol-2 path over TCP. It is false
+    /// in production, so every expression below keeps its exact USB-only behaviour.
+    private var nativeV2Transport: Bool { transportsUsb || config.forceNativeV2 }
+
+    /// Native protocol 2 over EA is not the newer 3/4 authentication state machine.
+    /// Keep this compatibility path separate from TCP and from newer USB receivers.
+    private var accessorySession: Bool { config.externalAccessoryProtocol && transportsUsb }
+    private var nativeUSBV2: Bool { !accessorySession && nativeV2Transport && peerMajor == 2 }
+
+    /// How many attached transports reported themselves as the USB accessory stream.
+    var channelsWithUsb: Int { usbChannels }
+
+    func owns(_ channel: CarLifeChannel) -> Bool { channels[channel.channel] === channel }
+
+    func ownsChannel(_ channel: Int) -> Bool { channels[channel] != nil }
+
+    func close(cause: String = "local_close") {
+        guard isActive else { return }
+        isActive = false
+        diagnostic("session_closed cause=\(cause) sent=\(sent) counter=video_frames")
+        for channel in channels.values { channel.close() }
+        channels.removeAll()
+        usbChannels = 0
+        keepaliveWatchdog.reset()
+        subscribedModules = []
+        streamingModules = []
+        navigationAnnounced = false
+        navigationFocusNudged = false
+        navigationContentVisible = false
+        reportedUnsubscribedNextTurn = false
+        audioSequenceStarted = false
+        audioStreamOpen = false
+        releaseTouches()
+    }
+
+    // MARK: - Receive
+
+    func receive(_ wire: CarLifeMessage) {
+        guard isActive else { return }
+        let message: CarLifeMessage
+        do { message = try crypto.transform(wire, encrypt: false) }
+        catch { diagnostic("decrypt_failed id=\(wire.id)"); return }
+
+        if !Self.quietRxIds.contains(message.id) {
+            diagnostic("rx channel=\(message.channel) id=\(message.id) bytes=\(message.payload.count)")
+        }
+        // A head unit that accepted the MATCH advances to HU_INFO (98307) / STATISTIC (98343).
+        // One that never parsed it keeps re-announcing 98305 and nothing else. This line makes
+        // the two cases distinguishable in a single real-car log without guessing.
+        if version, message.id == 98305 {
+            diagnostic("hu_reannounced_version while_negotiated=true advanced=\(sawAdvance ? 1 : 0) replies_suppressed=\(versionResendReplies)")
+        }
+        if version, message.id != 98305, message.id != 131074, !Self.quietRxIds.contains(message.id) {
+            if !sawAdvance {
+                sawAdvance = true
+                diagnostic("hu_advanced past_version id=\(message.id) retries_suppressed=\(versionResendReplies)")
+            }
+        }
+        if message.id == 360449 && message.channel == 5 {
+            // Microphone PCM; the probe app has no upstream voice path yet.
+            return
+        }
+        if !version && message.id != 98305 { return }
+
+        do {
+            switch message.id {
+            case 98305: try handleVersion(message)
+            case 98343:
+                if accessorySession { sendAccessoryCapabilities(includeSubscription: true) }
+                else { handleStatistics() }
+            case 98307:
+                if accessorySession { sendAccessoryCapabilities(includeSubscription: true) }
+                else { _ = sendDevice() }
+            case 98376: try handleAuthChallenge(message)
+            case 98378: try handleAuthAccepted(message)
+            case 98380: try handleEstablished(message)
+            case 98386: handleFeatureConfigResponse(message)
+            case 98411: try handleEncryptionRequest(message)
+            case 98413:
+                try require(!crypto.active, "unexpected_phase")
+                _ = send(1, 65646)
+            case 98415: try crypto.activate()
+            case 98311: try handleVideoNegotiation(message)
+            case 98313:
+                try require(authenticated && width > 0, "unexpected_phase")
+                if accessorySession {
+                    accessoryHandshakeComplete = true
+                    accessoryVideo.start()
+                    diagnostic("ea_handshake_complete video_gate=waiting_for_idr keepalive=independent")
+                    if config.usbAudioEnabled { beginAudioSequence() }
+                }
+                streaming = true
+                stage("video_requested")
+                lastKeyframeRequestAt = clock()
+                host?.sessionRequestsKeyframe()
+            case 98315:
+                if authenticated { host?.sessionRequestsKeyframe() }
+            case 98314:
+                streaming = false
+                stage("video_stopped")
+                releaseTouches()
+                report(.authenticated)
+            case 425985, 425998: try handleTouch(message)
+            case 425992: try handleKey(message)
+            case 98371: handleDataSubscribe(message)
+            case 98373: handleDataSubscribeStart(message)
+            case 98374: handleDataSubscribeStop(message)
+            default: break
+            }
+        } catch {
+            diagnostic("error id=\(message.id) cause=\(error)")
+        }
+    }
+
+    private func handleVersion(_ message: CarLifeMessage) throws {
+        let payload = try CarLifeProto.parse(message.payload)
+        guard let announced = payload.number(1), (1...Int64(Int32.max)).contains(announced) else {
+            diagnostic("version_rejected cause=missing_or_invalid_version")
+            throw CarLifeProtocolError.versionMismatch
+        }
+        // Preserve the established legacy/TCP tolerance of an omitted minor (meaning zero).
+        // Native USB v2 follows the full two-field version contract.
+        let minor = payload.number(2) ?? 0
+        guard (0...Int64(Int32.max)).contains(minor),
+              !(nativeV2Transport && !accessorySession && announced == 2 && payload.number(2) == nil) else {
+            diagnostic("version_rejected cause=missing_or_invalid_minor")
+            throw CarLifeProtocolError.versionMismatch
+        }
+        if accessorySession {
+            if version {
+                try require(announced == peerMajor && minor == peerMinor, "version_changed_requires_reconnect")
+                if streaming { diagnostic("ea_version_repeat streaming_preserved=true"); return }
+                diagnostic("ea_version_repeat reply=retry_same_startup")
+            }
+            peerMajor = announced; peerMinor = minor
+            profile = CarLifeReceiverProfile.of(major: announced)
+            // build-142 handle(HU_VERSION): {matchStatus:1}, then MD_INFO, FOREGROUND.
+            // requireInts(1,2) in the Android reference validates the incoming HU version,
+            // not this response. It was not evidence that MATCH needed field 2.
+            guard send(1, 65538, CarLifeProtoWriter().number(1, 1).build()) else { return }
+            version = true
+            stage("version_matched")
+            report(.connected)
+            guard sendDevice(), send(1, 65563) else { return }
+            diagnostic("ea_startup_sent order=match,device,foreground peer_acceptance=unconfirmed")
+            if navigationSourceActive { announceNavigationIfNeeded() }
+            return
+        }
+        if version {
+            // A same-version retry must not reset a negotiated encoder, and it must not be
+            // answered again either. The Honda-verified native reference
+            // (Carlife_on_box tools/boot_native MdMain.java:741-742) logs `version_repeat`
+            // and returns WITHOUT a second MATCH: a repeated HU_VERSION is the head unit's
+            // own re-announcement of an already negotiated version, not a request for a
+            // fresh MATCH. Answering it restarted the head unit's state machine on every
+            // 3-second retry, so the HU never advanced past VERSION and never sent
+            // HU_INFO / STATISTIC / VIDEO_ENCODER_INIT.
+            //
+            // Startup is NOT re-fired either. sendNativeStartupIfNeeded() is already
+            // idempotent, but re-entering it on each retry re-queued the presence pair and
+            // MD_INFO behind the duplicate MATCH, which is what the retry answer used to do.
+            try require(announced == peerMajor && minor == peerMinor, "version_changed_requires_reconnect")
+            versionResendReplies += 1
+            diagnostic("version_repeat major=\(peerMajor) minor=\(peerMinor) count=\(versionResendReplies) device_sent=\(deviceSent) startup_preserved=true reply=suppressed")
+            return
+        }
+        guard let selected = CarLifeReceiverProfile.of(major: announced) else {
+            diagnostic("version_rejected major=\(announced)")
+            throw CarLifeProtocolError.versionMismatch
+        }
+        peerMajor = announced
+        peerMinor = minor
+        profile = selected
+        // A refused write must remain retryable when the head unit next announces its version.
+        //
+        // Retain the existing TCP/Android reference's echoed-major extension here.
+        // The iPhone EASession branch above intentionally sends only matchStatus.
+        let inRange = announced > 0 && announced <= Int64(Int32.max)
+            && minor >= 0 && minor <= Int64(Int32.max)
+        let match = inRange ? 1 : 2
+        guard send(1, 65538, CarLifeProtoWriter()
+            .number(1, Int64(match))
+            .number(2, announced)
+            .build()) else { return }
+        version = true
+        stage("version_matched")
+        diagnostic("version_selected major=\(announced) minor=\(minor) path=\(nativeUSBV2 ? "native_usb_v2" : "standard") match_status=local_reply_not_peer_confirmation")
+        report(.connected)
+        if nativeUSBV2 { sendNativeStartupIfNeeded() }
+    }
+
+    /// The native v2 sequence proactively announces the phone, without waiting for HU_INFO.
+    /// Protocol facts: Carlife_on_box NativeSessionProtocol / MdMain (native v2 startup).
+    private func sendNativeStartupIfNeeded() {
+        if !presenceSent {
+            guard send(1, 65563), send(1, 65560) else { return } // FOREGROUND, SCREEN_ON
+            presenceSent = true
+        }
+        _ = sendDevice()
+    }
+
+    @discardableResult
+    private func sendDevice() -> Bool {
+        if accessorySession {
+            // Store the exact bytes for retries. Fields 36/38 are from the working iOS
+            // build, not Android's Build.SDK contract or a fabricated CarLife version.
+            let payload = sentAccessoryDeviceInfo ?? CarLifeProtoWriter()
+                .text(1, info.os).text(4, info.os).text(7, "iPhone")
+                .text(14, info.model).text(36, info.systemVersion)
+                .text(38, "TempMDToken123").build()
+            guard send(1, 65540, payload) else { return false }
+            sentAccessoryDeviceInfo = payload
+            deviceSent = true; deviceSentAt = clock()
+            stage("device_sent")
+            return true
+        }
+        guard !deviceSent else { return true }
+        // Field set matches the Honda-verified native reference
+        // (Carlife_on_box tools/boot_native NativeSessionProtocol.java:80-87) and carone's
+        // independently derived requirement (Pb.kt:169-192): 1 os, 4 brand, 13 manufacturer,
+        // 14 model, 20 sdk, 21 sdk_int, 24 carlifeversion. Field 24 is mandatory -- omitting it
+        // makes a phone answer 0x1004b {1:0} and close the channel after ~11 s.
+        // 2/7/8/10/15/19/25 are Android Build constants this app has no honest value for, so
+        // they stay omitted rather than being filled with invented strings.
+        guard send(1, 65540, CarLifeProtoWriter()
+            .text(1, info.os)
+            .text(4, info.brand)
+            .text(13, info.manufacturer)
+            .text(14, info.model)
+            .text(20, info.sdk)
+            .number(21, info.sdkInt)
+            .text(24, info.carlifeVersion)
+            .build()) else { return false }
+        deviceSent = true
+        deviceSentAt = clock()
+        stage("device_sent")
+        return true
+    }
+
+    /// EA capabilities can precede VIDEO_INIT. Keep our real navigation subscriptions,
+    /// but do not import build-142's static song metadata or its USB audio mixer: the
+    /// selected sound/lyric route remains the phone's factory Bluetooth path.
+    private func sendAccessoryCapabilities(includeSubscription: Bool) {
+        guard accessorySession, version, !accessoryCapabilitiesSent else { return }
+        if includeSubscription {
+            let ack = CarLifeDataSubscriptionEncoder.done(supporting: [.turnByTurn])
+            guard send(1, 65604, ack) else { return }
+        }
+        guard send(1, 65611, CarLifeProtoWriter().number(1, 1).build()),
+              send(1, 65617) else { return }
+        var modules = CarLifeProtoWriter().number(1, 4)
+        for module in [1, 3, 4, 2] {
+            modules = modules.data(2, CarLifeProtoWriter().number(1, Int64(module))
+                .number(2, module == 2 && (navigationSourceActive || navigationAnnounced) ? 1 : 0).build())
+        }
+        guard send(1, 65574, modules.build()), send(1, 65585) else { return }
+        accessoryCapabilitiesSent = true
+        diagnostic("ea_capabilities_sent navigation_forwarding=retained audio_route=bluetooth")
+    }
+
+    private func handleStatistics() {
+        guard sendDevice(), nativeUSBV2, !nativeStatisticsAnswered, !phoneRejected else { return }
+        // MD_AUTHEN_RESULT accepts the HU; it is not a response to the HU's phone challenge.
+        guard send(1, 65611, CarLifeProtoWriter().number(1, 1).build()) else { return }
+        authAccepted = true
+        let features = CarLifeProtoWriter().number(1, 1).data(2, CarLifeProtoWriter()
+            .text(1, "MULTI_TOUCH").number(2, 1).build()).build()
+        guard send(1, 65617, features), send(1, 65585) else { return }
+        nativeStatisticsAnswered = true
+        diagnostic("native_statistics_replied hu_accepted=true phone_verification=separate")
+    }
+
+    private func handleAuthChallenge(_ message: CarLifeMessage) throws {
+        try require(deviceSent, "unexpected_phase")
+        phoneVerificationRequested = true
+        phoneVerified = false
+        let payload = try CarLifeProto.parse(message.payload)
+        guard let challenge = payload.text(1) else {
+            throw CarLifeProtocolError.malformedProtobuf
+        }
+        let answer = try CarLifeCrypto.authenticate(info: info, challenge: challenge)
+        try require(send(1, 65609, CarLifeProtoWriter().text(1, answer).build()), "auth_reply_write_refused")
+        authAnswered = true
+        stage("auth_answered")
+    }
+
+    private func handleAuthAccepted(_ message: CarLifeMessage) throws {
+        try require(authAnswered || (nativeUSBV2 && deviceSent), "unexpected_phase")
+        let payload = try CarLifeProto.parse(message.payload)
+        guard payload.number(1) == 1 else {
+            phoneRejected = true
+            authenticated = false
+            streaming = false
+            report(.failed, reason: "车机未接受手机设备校验，详情已记录")
+            throw CarLifeProtocolError.authRejected
+        }
+        phoneVerified = true
+        if nativeUSBV2 {
+            stage("phone_verified")
+            diagnostic("native_phone_verified waiting=video_init")
+            return // v2 does not require the newer 0x1804c acknowledgement.
+        }
+        authAccepted = true
+        stage("auth_accepted")
+        _ = send(1, 65611, CarLifeProtoWriter().number(1, 1).build())
+    }
+
+    private func handleEstablished(_ message: CarLifeMessage) throws {
+        try require(authAccepted && !phoneRejected, "unexpected_phase")
+        if authenticated {
+            diagnostic("auth acknowledged repeated=true peerMajor=\(peerMajor)")
+            return
+        }
+        authenticated = true
+        stage("established")
+        report(.authenticated)
+        // CONNECT_TYPE tells the receiver which link carries the media: 2 for the USB accessory
+        // stream, 5 for Wi-Fi. Sending 5 over USB makes the receiver wait for sockets that never
+        // arrive and the pairing bar stalls.
+        let connectType: Int64 = transportsUsb ? 2 : config.connectType
+        diagnostic("connect_type=\(connectType) transport=\(transportsUsb ? "usb" : "tcp") force_native_v2=\(config.forceNativeV2 ? 1 : 0)")
+        var writer = CarLifeProtoWriter().number(1, 3)
+        writer = writer.data(2, CarLifeProtoWriter().text(1, "AAC_SUPPORT").number(2, 0).build())
+        writer = writer.data(2, CarLifeProtoWriter().text(1, "CONTENT_ENCRYPTION").number(2, 0).build())
+        writer = writer.data(2, CarLifeProtoWriter().text(1, "CONNECT_TYPE").number(2, connectType).build())
+        _ = send(1, 65617, writer.build())
+    }
+
+    private func handleFeatureConfigResponse(_ message: CarLifeMessage) {
+        guard let payload = try? CarLifeProto.parse(message.payload) else { return }
+        if let features = try? CarLifeReceiverFeatures.parse(message.payload) {
+            host?.sessionDidReceiveFeatures(features)
+            diagnostic("hu_features_received count=\(features.count) fields=\(features.map { "\($0.key)=\($0.value)" }.joined(separator: ","))")
+        }
+        let wantsEncryption = payload.messages(2).contains {
+            $0.text(1) == "CONTENT_ENCRYPTION" && $0.number(2) == 1
+        }
+        if !accessorySession && wantsEncryption && !encryptionRequested && !crypto.active {
+            encryptionRequested = true
+            _ = send(1, 65642)
+        }
+    }
+
+    private func handleEncryptionRequest(_ message: CarLifeMessage) throws {
+        try require(authenticated && !crypto.active, "unexpected_phase")
+        let payload = try CarLifeProto.parse(message.payload)
+        guard let key = payload.text(1) else { throw CarLifeProtocolError.malformedProtobuf }
+        let encrypted = try crypto.negotiate(publicKey: key)
+        _ = send(1, 65644, CarLifeProtoWriter().text(1, encrypted).build())
+    }
+
+    private func handleVideoNegotiation(_ message: CarLifeMessage) throws {
+        let payload = try CarLifeProto.parse(message.payload)
+        guard let rawWidth = payload.number(1), let rawHeight = payload.number(2),
+              (16...16384).contains(rawWidth), (16...16384).contains(rawHeight) else {
+            throw CarLifeProtocolError.invalidDisplay
+        }
+        try require(!phoneRejected, "auth_rejected")
+        if nativeUSBV2 {
+            try require(deviceSent && (!phoneVerificationRequested || phoneVerified), "phone_verification_pending")
+        }
+        // A native v2 receiver may send INIT directly, or after its own phone verification.
+        // Do not wait for the 3/4-only 0x1804c when v2 has already requested video.
+        if !authenticated, profile?.challenges == false || nativeUSBV2 || accessorySession && deviceSent {
+            authenticated = true
+            stage("established")
+            diagnostic("video_session_ready peerMajor=\(peerMajor) phone_verification=\(phoneVerificationRequested ? "accepted" : "not_requested")")
+            report(.authenticated)
+        }
+        try require(authenticated, "unexpected_phase")
+        let requestedWidth = Int(rawWidth)
+        let requestedHeight = Int(rawHeight)
+        let scale = min(
+            1.0,
+            Double(config.maxWidth) / Double(requestedWidth),
+            Double(config.maxHeight) / Double(requestedHeight)
+        )
+        let fittedWidth = max(16, Int(Double(requestedWidth) * scale) / 2 * 2)
+        let fittedHeight = max(16, Int(Double(requestedHeight) * scale) / 2 * 2)
+        let source = sourceFormat()
+        if accessorySession {
+            // Use the user's fixed 720p output, not Honda's 1024x768 announcement. The local
+            // source is configured for 720p, allowing original H264 to pass without re-encoding.
+            width = CarLifeDrivingPolicy.width
+            height = CarLifeDrivingPolicy.height
+        } else if let source, source.width <= config.maxWidth, source.height <= config.maxHeight {
+            width = source.width
+            height = source.height
+        } else {
+            width = fittedWidth
+            height = fittedHeight
+        }
+        frameWidth = accessorySession ? width : fittedWidth
+        frameHeight = accessorySession ? height : fittedHeight
+        let requestedFps = payload.number(3).map(Int.init) ?? 0
+        fps = requestedFps > 0 ? min(max(requestedFps, 1), config.fps) : config.fps
+        encoderChannel = message.channel
+        diagnostic("video_negotiated requested=\(requestedWidth)x\(requestedHeight) selected=\(width)x\(height) fps=\(fps)")
+        stage("video_negotiated")
+        host?.sessionDidNegotiateVideo(
+            width: width, height: height, fps: fps, frameWidth: frameWidth, frameHeight: frameHeight
+        )
+        _ = encoderInfo()
+        report(.authenticated)
+    }
+
+    private func handleTouch(_ message: CarLifeMessage) throws {
+        guard authenticated, width > 0 else { return }
+        let event = try CarLifeInput.touch(
+            payload: message.payload,
+            raw: message.id == 425998,
+            width: width,
+            height: height,
+            previous: activeContacts
+        )
+        let count = event.contacts.filter(\.pressed).count
+        if count > previousTouchCount { diagnostic("input_down contacts=\(count)") }
+        else if count < previousTouchCount { diagnostic("input_up contacts=\(count)") }
+        previousTouchCount = count
+        activeContacts = event.contacts.filter(\.pressed)
+        host?.sessionDidTouch(event)
+    }
+
+    private func handleKey(_ message: CarLifeMessage) throws {
+        guard authenticated else { return }
+        let payload = try CarLifeProto.parse(message.payload)
+        guard let code = payload.number(1).flatMap(Int.init(exactly:)) else {
+            diagnostic("input_key_rejected cause=missing_or_overflow_code"); return
+        }
+        guard let key = CarLifeKey.from(androidCode: code) else {
+            diagnostic("input_key_unknown raw=\(code)"); return
+        }
+        diagnostic("input_key raw=\(code) code=\(key.rawValue)")
+        host?.sessionDidKey(key)
+    }
+
+    // MARK: - Navigation data subscription
+
+    /// CARLIFE_DATA_SUBSCRIBE (0x00018043): the head unit asks what this phone can provide.
+    /// It must be answered with 0x00010044 or the head unit renders no cluster card.
+    private func handleDataSubscribe(_ message: CarLifeMessage) {
+        guard authenticated || accessorySession && version else { return }
+        let modules = CarLifeDataSubscriptionParser.modules(message.payload)
+        guard !modules.isEmpty else {
+            diagnostic("navi_subscribe_empty modules=0 ignored=true")
+            return
+        }
+        subscribedModules = modules
+        diagnostic("navi_subscribe_requested modules=\(modules.map { String($0.rawValue) }.joined(separator: ","))")
+        _ = send(1, 65604, CarLifeDataSubscriptionEncoder.done(supporting: modules))
+        host?.sessionDidRequestDataSubscription(modules)
+        if accessorySession { sendAccessoryCapabilities(includeSubscription: false) }
+    }
+
+    /// CARLIFE_DATA_SUBSCRIBE_START (0x00018045): only now may guidance be streamed.
+    private func handleDataSubscribeStart(_ message: CarLifeMessage) {
+        guard authenticated || accessorySession && version else { return }
+        let modules = CarLifeDataSubscriptionParser.modules(message.payload)
+        guard !modules.isEmpty else {
+            diagnostic("navi_subscribe_start_empty modules=0 ignored=true")
+            return
+        }
+        streamingModules = modules
+        diagnostic("navi_subscribe_started modules=\(modules.map { String($0.rawValue) }.joined(separator: ","))")
+        if !accessorySession || navigationSourceActive { announceNavigationIfNeeded() }
+        host?.sessionDidChangeDataSubscription(started: true, modules: modules)
+    }
+
+    /// CARLIFE_DATA_SUBSCRIBE_STOP (0x00018046).
+    private func handleDataSubscribeStop(_ message: CarLifeMessage) {
+        // Without this guard an unauthenticated stop would announce the end of a subscription
+        // that never started, and the UI would report a head unit that never asked.
+        guard authenticated else { return }
+        let modules = CarLifeDataSubscriptionParser.modules(message.payload)
+        if modules.isEmpty { streamingModules = [] } else { streamingModules.removeAll { modules.contains($0) } }
+        diagnostic("navi_subscribe_stopped modules=\(modules.map { String($0.rawValue) }.joined(separator: ",")) remaining=\(streamingModules.count)")
+        if streamingModules.isEmpty, !accessorySession { announceNavigationStopped() }
+        host?.sessionDidChangeDataSubscription(started: false, modules: modules)
+    }
+
+    /// MODULE_STATUS is the head unit's signal that the navigation module is running.
+    private func announceNavigationIfNeeded() {
+        guard !navigationAnnounced else { return }
+        navigationAnnounced = send(1, 65574, CarLifeModuleStatusEncoder.navigation(status: CarLifeModuleStatus.start))
+    }
+
+    /// Repeats the official navigation-module start once per route, at the first turn card.
+    /// The head unit may ignore the first announcement because it can arrive before
+    /// CARLIFE_DATA_SUBSCRIBE_START; this gives the cluster one more chance to focus.
+    func nudgeNavigationFocus() -> Bool {
+        guard isActive, authenticated, navigationAnnounced, !navigationFocusNudged else { return false }
+        guard send(1, 65574, CarLifeModuleStatusEncoder.navigation(status: CarLifeModuleStatus.start)) else {
+            return false
+        }
+        navigationFocusNudged = true
+        diagnostic("navi_focus_nudge sent=true id=65574 reason=first_turn")
+        return true
+    }
+
+    private func announceNavigationStopped() {
+        guard navigationAnnounced else { return }
+        if navigationContentVisible, streamsTurnByTurn,
+           let hide = try? CarLifeNextTurnInfo(
+               action: .hide, turn: .dest, roadName: "",
+               totalDistance: 0, remainDistance: 0, time: 0
+           ) {
+            guard sendNextTurn(hide) else { return }
+            diagnostic("navi_hide_before_stop action=3 turn=\(hide.turn.code) id=65584")
+        }
+        if send(1, 65574, CarLifeModuleStatusEncoder.navigation(status: CarLifeModuleStatus.stop)) {
+            navigationAnnounced = false
+            navigationFocusNudged = false
+            navigationContentVisible = false
+        }
+    }
+
+    /// Announce actual navigation even before the HU enables its data subscription.
+    /// This never bypasses HU STOP: sendNextTurn still requires SUBSCRIBE_START.
+    func setNavigationActive(_ active: Bool) {
+        navigationSourceActive = active
+        guard isActive, authenticated || accessorySession && version else { return }
+        if active { announceNavigationIfNeeded() } else { announceNavigationStopped() }
+    }
+
+    /// True when the head unit told us to stream turn-by-turn guidance.
+    var streamsTurnByTurn: Bool { streamingModules.contains(.turnByTurn) }
+
+    /// True when the head unit told us to stream assistant guidance (speed cameras).
+    var streamsAssistantGuide: Bool { streamingModules.contains(.assistantGuide) }
+
+    /// NAVI_NEXT_TURN_INFO (0x00010030). Refused unless the head unit started the stream,
+    /// so a cluster never shows guidance the head unit did not ask for.
+    func sendNextTurn(_ info: CarLifeNextTurnInfo) -> Bool {
+        guard isActive, authenticated else { diagnostic("navi_refused reason=session_not_authenticated"); return false }
+        guard streamsTurnByTurn else {
+            if !reportedUnsubscribedNextTurn {
+                reportedUnsubscribedNextTurn = true
+                diagnostic("navi_refused reason=not_subscribed streaming=\(streamingModules.count)")
+            }
+            return false
+        }
+        let payload = info.encoded()
+        let accepted = send(1, 65584, payload)
+        if accepted { navigationContentVisible = info.action != .hide }
+        diagnostic("navi_enqueued accepted=\(accepted) id=65584 action=\(info.action.rawValue) turn=\(info.turn.code) road=\(info.roadName) total=\(info.totalDistance)m remain=\(info.remainDistance)m bytes=\(payload.count) body_hex=\(payload.map { String(format: "%02x", $0) }.joined()) peer_acceptance=unconfirmed")
+        return accepted
+    }
+
+    /// NAVI_ASSITANTGUIDE_INFO (0x00010047).
+    func sendAssistantGuide(_ info: CarLifeAssistantGuideInfo) -> Bool {
+        guard isActive, authenticated, streamsAssistantGuide else { return false }
+        return send(1, 65607, info.encoded())
+    }
+
+    /// Build-142 beginAudioSequence: three foreground notices, media info on control
+    /// channel 0, the 48 kHz / stereo / 16-bit declaration on audio channel 3, and a
+    /// music MODULE_STATUS {1:1, 2:{moduleID:3, status:1}}.
+    private func beginAudioSequence() {
+        guard config.usbAudioEnabled, accessorySession, !audioSequenceStarted else { return }
+        audioSequenceStarted = true
+        let foreground = CarLifeMessage(channel: 1, id: 0x1B, payload: Data(),
+            controlChannel: 3, controlSubtype: 0)
+        let mediaInfo = CarLifeMessage(channel: 1, id: 0x35,
+            payload: pendingMediaMetadata.encoded(), controlChannel: 0, controlSubtype: 0)
+        let module = CarLifeMessage(channel: 1, id: 0x26,
+            payload: CarLifeProtoWriter().number(1, 1)
+                .data(2, CarLifeProtoWriter().number(1, 3).number(2, 1).build()).build(),
+            controlChannel: 3, controlSubtype: 0)
+        let initFrame = CarLifeMessage(channel: CarLifeAudioLane.music.rawValue,
+            id: CarLifeAudioLane.music.initID,
+            payload: CarLifeAudioLane.music.initialization)
+        var queued = true
+        for message in [foreground, mediaInfo, foreground, foreground, initFrame, module] {
+            queued = write(message) && queued
+        }
+        diagnostic("usb_audio_sequence foreground=3 media_info=1 init=1 module_status=1 queued=\(queued)")
+    }
+
+    /// USB audio is opt-in and never changes the default Bluetooth session's announcements.
+    /// Build-142 sends one mixed 48 kHz stereo lane; prompts and voice are mixed on the phone.
+    @discardableResult
+    func sendPCM(_ lane: CarLifeAudioLane, data: Data, timestamp: UInt32 = 0) -> Bool {
+        guard config.usbAudioEnabled, accessorySession, authenticated, streaming,
+              lane == .music, data.count == lane.packetBytes else { return false }
+        if !audioStreamOpen {
+            guard write(CarLifeMessage(channel: lane.rawValue, id: lane.initID,
+                payload: lane.initialization)) else { return false }
+            audioStreamOpen = true
+            diagnostic("usb_audio_started channel=3 rate=48000 channels=2 format=s16le chunk=4096")
+        }
+        return write(CarLifeMessage(channel: lane.rawValue, id: lane.dataID,
+            payload: data, timestamp: timestamp))
+    }
+    func stopPCM(_ lane: CarLifeAudioLane) {
+        guard audioStreamOpen, lane == .music else { return }
+        audioStreamOpen = false
+        _ = write(CarLifeMessage(channel: lane.rawValue, id: lane.stopID, payload: Data()))
+        diagnostic("usb_audio_stopped channel=3")
+    }
+    func sendMediaMetadata(_ value: CarLifeMediaMetadata) -> Bool {
+        guard config.usbAudioEnabled, accessorySession else { return false }
+        pendingMediaMetadata = value
+        guard authenticated, audioSequenceStarted else { return false }
+        return write(CarLifeMessage(channel: 1, id: 0x35,
+            payload: value.encoded(), controlChannel: 0, controlSubtype: 0))
+    }
+
+    // MARK: - Send
+
+    private func encoderInfo() -> Bool {
+        // Over USB every channel is the same accessory stream, so `encoderChannel` is simply the
+        // channel the receiver used for 98311 and the outer header echoes it back.
+        send(encoderChannel, 65544, CarLifeProtoWriter()
+            .number(1, Int64(width))
+            .number(2, Int64(height))
+            .number(3, Int64(fps))
+            .build())
+    }
+
+    /// Sends one Annex B H.264 access unit on channel 2.
+    func video(_ payload: Data) -> Bool {
+        guard isActive, authenticated, streaming else { return false }
+        guard !phoneRejected, !nativeUSBV2 || !phoneVerificationRequested || phoneVerified else { return false }
+        if accessorySession, !accessoryVideo.allows(payload, now: clock()) { return false }
+        guard send(2, 131073, payload) else {
+            if accessorySession {
+                let request = accessoryVideo.refused(now: clock())
+                diagnostic("ea_video_backpressure failures=\(accessoryVideo.failures) pause_ms=500 waiting_for_idr=true session_preserved=true")
+                if request { host?.sessionRequestsKeyframe() }
+            }
+            return false
+        }
+        if accessorySession { accessoryVideo.written(payload) }
+        sent += 1
+        if sent == 1 {
+            stage("streaming")
+            report(.streaming)
+        }
+        return true
+    }
+
+    /// Keepalives, keyframe refresh and the unasked auth result all run from here.
+    func tick() {
+        guard version, isActive else { return }
+        // A repeat of HU_VERSION no longer re-fires startup, so a refused presence pair or a
+        // refused MD_INFO needs its own retry. sendNativeStartupIfNeeded is idempotent, so
+        // this sends nothing once both have landed and never rebuilds a sent identity.
+        if nativeUSBV2, !phoneRejected, !presenceSent || !deviceSent {
+            sendNativeStartupIfNeeded()
+        }
+        if nativeUSBV2, !initialModulesSent, !phoneRejected, let sentAt = deviceSentAt,
+           clock() - sentAt >= 500_000_000 {
+            var modules = CarLifeProtoWriter().number(1, 7)
+            for module in [1, 2, 3, 4, 6, 8, 9] {
+                modules = modules.data(2, CarLifeProtoWriter().number(1, Int64(module))
+                    .number(2, module == 2 && navigationAnnounced ? 1 : 0).build())
+            }
+            initialModulesSent = send(1, 65574, modules.build())
+        }
+        if accessorySession {
+            tickAccessoryKeepalives()
+            guard isActive else { return }
+        } else if clock() - lastSent > 1_000_000_000 {
+            let delivered = send(channels[2] != nil ? 2 : 1, 131074)
+            if keepaliveWatchdog.record(sent: delivered) {
+                diagnostic("link_lost reason=keepalive_refused failures=\(keepaliveWatchdog.failures)")
+                close(cause: "keepalive_refused")
+                return
+            }
+            if !delivered { diagnostic("keepalive_refused failures=\(keepaliveWatchdog.failures)") }
+        }
+        // A long drive without a new keyframe leaves a head unit with nothing to recover from
+        // after one dropped frame, so an IDR is requested on a fixed interval while streaming.
+        let refreshNs: Int64 = accessorySession ? 2_000_000_000 : Self.keyframeRefreshIntervalNs
+        if streaming, accessorySession || sent > 0, clock() - lastKeyframeRequestAt >= refreshNs {
+            lastKeyframeRequestAt = clock()
+            host?.sessionRequestsKeyframe()
+        }
+        if let sentAt = deviceSentAt,
+           !nativeUSBV2, !accessorySession, !phoneRejected,
+           profile?.challenges == true,
+           !authenticated, !authAnswered, !authAccepted,
+           clock() - sentAt >= CarLifeSession.unsolicitedAuthAfterNs {
+            authAccepted = true
+            diagnostic("auth unsolicited_result=true reason=no_challenge_after_device_info")
+            _ = send(1, 65611, CarLifeProtoWriter().number(1, 1).build())
+        }
+        if streaming, sent > 0 { report(.streaming) }
+    }
+
+    private func tickAccessoryKeepalives() {
+        guard accessoryHandshakeComplete else { return }
+        let now = clock()
+        var attempted = false, delivered = true
+        if now - lastAccessoryKeepaliveAt >= 1_000_000_000 {
+            lastAccessoryKeepaliveAt = now
+            attempted = true
+            delivered = send(2, 131074)
+        }
+        if now - lastAccessoryProgressAt >= 1_000_000_000 {
+            lastAccessoryProgressAt = now
+            attempted = true
+            // tickOnQueue @0x10026cd44 / 0x10026cda4: +200, protobuf field1,
+            // packetType=2, scope=1, command=0x36. No static song title/USB PCM is added.
+            accessoryHeartbeatCounter += 200
+            let accepted = send(1, 0x10036,
+                CarLifeProtoWriter().number(1, accessoryHeartbeatCounter).build())
+            delivered = accepted && delivered
+            if accessoryHeartbeatCounter == 200 || accessoryHeartbeatCounter % 2000 == 0 || !delivered {
+                diagnostic("ea_keepalive counter=\(accessoryHeartbeatCounter) queued=\(delivered) peer_acceptance=unconfirmed")
+            }
+        }
+        if attempted, keepaliveWatchdog.record(sent: delivered) {
+            diagnostic("link_lost reason=keepalive_refused failures=\(keepaliveWatchdog.failures)")
+            close(cause: "keepalive_refused")
+        }
+    }
+
+    private func publishCapabilitiesIfNeeded() {
+        guard frameWidth > 0 else { return }
+        host?.sessionDidNegotiateVideo(
+            width: width, height: height, fps: fps, frameWidth: frameWidth, frameHeight: frameHeight
+        )
+    }
+
+    private func releaseTouches() {
+        guard previousTouchCount > 0 || !activeContacts.isEmpty else { return }
+        previousTouchCount = 0
+        activeContacts = []
+        host?.sessionDidTouch(CarLifeTouchEvent(contacts: []))
+    }
+
+    @discardableResult
+    private func send(_ channel: Int, _ id: Int, _ payload: Data = Data()) -> Bool {
+        write(CarLifeMessage(channel: channel, id: id, payload: payload))
+    }
+
+    /// Writes a fully described message. The EA encoder uses `controlChannel`,
+    /// `controlSubtype` and `timestamp`; TCP framing ignores those fields.
+    @discardableResult
+    private func write(_ source: CarLifeMessage) -> Bool {
+        guard isActive, let transport = channels[source.channel] else { return false }
+        let message: CarLifeMessage
+        do {
+            message = try crypto.transform(
+                source, encrypt: true
+            )
+        } catch {
+            diagnostic("encrypt_failed id=\(source.id)")
+            return false
+        }
+        writeLock.lock()
+        defer { writeLock.unlock() }
+        guard transport.write(message) else {
+            diagnostic("tx_refused channel=\(source.channel) id=\(source.id)")
+            return false
+        }
+        lastSent = clock()
+        if !CarLifeSession.quietTxIds.contains(source.id) {
+            diagnostic("tx channel=\(source.channel) id=\(source.id) bytes=\(message.payload.count) delivery=\(transport.isUsb ? "queued" : "written")")
+        }
+        return true
+    }
+
+    private func require(_ condition: Bool, _ code: String) throws {
+        if !condition { throw CarLifeProtocolError.code(code) }
+    }
+
+    private func report(_ state: CarLifeState, reason: String? = nil) {
+        status(CarLifeStatus(
+            state: state, peer: peer, width: width, height: height,
+            fps: fps, frames: sent, reason: reason
+        ))
+    }
+
+    private func stage(_ next: String) {
+        phase = next
+        diagnostic("phase_changed phase=\(next)")
+    }
+
+    private func diagnostic(_ event: String) {
+        diagnosticSink("session peer=\(peer) phase=\(phase) \(event)")
+    }
+}

@@ -1,0 +1,337 @@
+import Foundation
+
+/// Main-queue session for the direct accessory transport.
+final class SameDeviceProbe {
+    var nowPlayingEnabled = false
+    var onNowPlaying: ((IAP2NowPlayingState) -> Void)?
+    private var nowPlayingState = IAP2NowPlayingState()
+    private let transport = DirectAccessoryTransport()
+    private var parser = IAP2Parser()
+    private var generation = UUID()
+    private var active = false
+    private var linked = false
+    private var authenticated = false
+    private var identified = false
+    private var sequence: UInt8 = 0x10
+    private var acknowledgement: UInt8 = 0
+    private var lastPayloadSequence: UInt8?
+    private var session: UInt8 = 1
+    private var identity: AccessoryIdentity?
+    private var configuration: ReceiverConfiguration?
+    private var messageBytes = Data()
+    private var requested = false
+    private var controlConnected = false
+    private var expectsLocalControl = true
+    private var routeState = IAP2RouteState()
+    /// 0x5200 is retried until the first real route message arrives, because a navigation app
+    /// may only start sending once it has a route.
+    private var routeRetryAttempts = 0
+    private var routeSubscribed = false
+    /// Maneuver types seen this session, so one drive reveals which Apple types a navigation app
+    /// actually sends and which fall outside the safe CarLife mapping.
+    private var maneuverTypeCounts: [Int: Int] = [:]
+    private var unmappedTypeCounts: [Int: Int] = [:]
+    private var announcedSources = Set<String>()
+    private var announcedRefusals = Set<String>()
+    var onLog: ((String) -> Void)?
+    var onFinished: ((String) -> Void)?
+    var onStage: ((String) -> Void)?
+    /// The joined route state, so the CarLife side can forward guidance to the head unit.
+    var onRouteChanged: ((IAP2RouteState) -> Void)?
+
+    func start(configuration: ReceiverConfiguration, identity: AccessoryIdentity, expectsLocalControl: Bool = true) {
+        stop(); active = true; self.identity = identity; self.configuration = configuration
+        self.expectsLocalControl = expectsLocalControl
+        let run = generation
+        transport.onData = { [weak self] data in self?.receive(data) }
+        do {
+            // Use transport type 2 for a Wi-Fi accessory connection.
+            try transport.start(withIdentifier: configuration.deviceID, transportType: 2)
+            stage(CWL("已创建本机配件端点（传输类型 2），正在建立 iAP2"))
+            try transport.send(IAP2Packet.presence)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
+                guard let self, self.active, self.generation == run else { return }
+                do {
+                    let syn = IAP2Packet(control: 0x80, sequence: self.sequence, acknowledgement: 0, session: 0,
+                        payload: Data([1, 5, 8, 0, 7, 0xd0, 0, 0xfa, 3, 3, 1, 0, 1]))
+                    try self.transport.send(syn.encoded())
+                } catch { self.finish(CWL("本机传输写入失败：{1}", [String(describing: error.localizedDescription)])) }
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 20) { [weak self] in
+                guard let self, self.active, self.generation == run, !self.requested else { return }
+                // Older iPhones may finish identification before announcing CarPlay availability.
+                // Keep the existing outer deadline and wait for the real availability notification.
+                if self.linked && self.authenticated && self.identified { return }
+                self.finish(CWL("会话启动超时（链路={1}，认证={2}，识别={3}）", [String(describing: self.linked), String(describing: self.authenticated), String(describing: self.identified)]))
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 45) { [weak self] in
+                guard let self, self.active, self.generation == run else { return }
+                if !self.requested {
+                    self.finish(CWL("配件识别已完成，iPhone 尚未允许启动 CarPlay。"))
+                } else if self.expectsLocalControl && !self.controlConnected {
+                    self.finish(CWL("未收到 CarPlay 控制连接，请检查 Wi-Fi 名称和密码后重试。兼容信道通常可保持默认值。"))
+                }
+            }
+        } catch { finish(CWL("本机传输失败：{1}", [String(describing: error.localizedDescription)])) }
+    }
+    func stop() {
+        // Tell iOS the subscription is over before the transport goes away, so it stops
+        // streaming 0x5201/0x5202 for an accessory that is no longer listening.
+        if active, routeSubscribed { try? send(IAP2RouteGuidance.stopUpdatesMessage()) }
+        active = false; generation = UUID(); transport.stop(); transport.onData = nil; parser = IAP2Parser()
+        identity = nil; configuration = nil; messageBytes = Data(); sequence = 0x10; acknowledgement = 0
+        session = 1; lastPayloadSequence = nil; linked = false; authenticated = false; identified = false; requested = false; controlConnected = false
+        routeState.reset(); routeRetryAttempts = 0; routeSubscribed = false
+        logManeuverHistogram()
+        maneuverTypeCounts.removeAll(); unmappedTypeCounts.removeAll()
+        announcedSources.removeAll(); announcedRefusals.removeAll()
+    }
+    func didConnectControl() {
+        guard active else { return }
+        controlConnected = true
+        stage(CWL("CarPlay 控制连接已建立，正在协商会话"))
+    }
+    private func requestSession(_ configuration: ReceiverConfiguration) throws {
+        let wifi = try AccessoryMessages.WiFi(ssid: configuration.ssid, password: configuration.password, channel: configuration.wifiChannel)
+        try send(AccessoryMessages.startSession(address: configuration.address, port: configuration.port,
+            deviceID: configuration.deviceID, wifi: wifi))
+    }
+    private func stage(_ message: String) { onLog?(message); onStage?(message) }
+    private func finish(_ message: String) { onLog?(message); stop(); onFinished?(message) }
+    private func ack() throws {
+        try transport.send(IAP2Packet(control: 0x40, sequence: sequence, acknowledgement: acknowledgement, session: 0).encoded())
+    }
+    private func send(_ message: IAP2Message) throws {
+        sequence &+= 1
+        try transport.send(IAP2Packet(control: 0x40, sequence: sequence, acknowledgement: acknowledgement,
+            session: session, payload: message.encoded()).encoded())
+        onLog?(String(format: CWL("发送 iAP2 消息 0x%04X"), message.id))
+    }
+    private func receive(_ data: Data) {
+        guard active else { return }
+        do {
+            for event in try parser.append(data) {
+                switch event {
+                case .presence: onLog?(CWL("本机 iOS 服务已响应 iAP2 在线探测"))
+                case .packet(let packet):
+                    acknowledgement = packet.sequence
+                    if packet.control & 0x20 != 0 { throw ProtocolError.malformed(CWL("iOS 重置了 iAP2 链路")) }
+                    if packet.control & 0x80 != 0 {
+                        guard packet.payload.count >= 13 else { throw ProtocolError.malformed(CWL("iAP2 SYN 长度不足")) }
+                        session = packet.payload[packet.payload.startIndex + 10]
+                        linked = true; try ack(); stage(CWL("本机 iAP2 链路已连接，正在等待配件认证"))
+                        continue
+                    }
+                    guard linked, packet.session == session, !packet.payload.isEmpty else { continue }
+                    try ack()
+                    if lastPayloadSequence == packet.sequence { continue }
+                    lastPayloadSequence = packet.sequence
+                    guard messageBytes.count + packet.payload.count <= 65535 else { throw ProtocolError.limitExceeded(CWL("iAP2 控制消息重组")) }
+                    messageBytes.append(packet.payload)
+                    while messageBytes.count >= 6 {
+                        let count = Int(messageBytes[messageBytes.startIndex + 2]) * 256 + Int(messageBytes[messageBytes.startIndex + 3])
+                        guard count >= 6 else { throw ProtocolError.malformed(CWL("控制消息长度")) }
+                        guard messageBytes.count >= count else { break }
+                        let message = try IAP2Message.parse(Data(messageBytes.prefix(count)))
+                        messageBytes = Data(messageBytes.dropFirst(count))
+                        try handle(message)
+                        if !active { return }
+                    }
+                }
+            }
+        } catch { finish(CWL("本机配件会话失败：{1}", [String(describing: error.localizedDescription)])) }
+    }
+    private func handle(_ message: IAP2Message) throws {
+        guard let identity, let configuration else { return }
+        onLog?(String(format: CWL("收到 iAP2 消息 0x%04X"), message.id))
+        if (0x5200...0x5204).contains(message.id) {
+            let fields = message.parameters.map { String(format: "%04x:%d", $0.id, $0.value.count) }.joined(separator: ",")
+            onLog?(String(format: "navi_iap2_rx id=0x%04X tlv_id_bytes=[%@]", message.id, fields))
+        }
+        switch message.id {
+        case 0xaa00:
+            try send(IAP2Message(id: 0xaa01, parameters: [IAP2Parameter(id: 0, value: identity.certificateChain)]))
+        case 0xaa02:
+            guard let challenge = message.parameters.first(where: { $0.id == 0 })?.value else { throw ProtocolError.malformed(CWL("缺少认证挑战")) }
+            try send(IAP2Message(id: 0xaa03, parameters: [IAP2Parameter(id: 0, value: identity.sign(challenge: challenge))]))
+        case 0xaa04: finish(CWL("iOS 拒绝了配件认证（0xAA04）"))
+        case 0xaa05: authenticated = true; stage(CWL("iOS 已接受配件认证"))
+        case 0x1d00: try send(AccessoryMessages.identification(name: configuration.name, deviceID: configuration.deviceID, nowPlaying: nowPlayingEnabled))
+        case 0x1d02:
+            identified = true
+            if nowPlayingEnabled {
+                nowPlayingState = IAP2NowPlayingState()
+                try send(IAP2NowPlayingState.subscription())
+                onLog?("now_playing_subscribed id=0x5000")
+            }
+            stage(CWL("iOS 已接受配件识别，正在等待 CarPlay 可用通知"))
+            // Identification is complete, so the iPhone will now accept 0x5200.
+            subscribeRouteGuidance()
+            scheduleRouteRetries()
+        case 0x1d03:
+            let rejected = message.parameters.map { String(format: "%04X:%@", $0.id, $0.value.prefix(32).map { String(format: "%02X", $0) }.joined()) }.joined(separator: ",")
+            finish(CWL("iOS 拒绝了配件识别（0x1D03）：{1}", [String(describing: rejected)]))
+        case 0x4300:
+            guard authenticated, identified else { throw ProtocolError.malformed(CWL("认证或识别完成前收到 CarPlay 可用通知")) }
+            for group in message.parameters {
+                let nested = try IAP2Parameter.parse(group.value)
+                if let value = nested.first(where: { $0.id == 0 })?.value.first {
+                    onLog?(CWL("CarPlay 可用传输 {1}：{2}", [String(describing: group.id), String(describing: value)]))
+                }
+            }
+            if controlConnected || (!expectsLocalControl && requested) { return }
+            try requestSession(configuration)
+            if !requested && expectsLocalControl {
+                let run = generation
+                for delay in [3.0, 6.0, 9.0] {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                        guard let self, self.active, self.generation == run, !self.controlConnected else { return }
+                        do { try self.requestSession(configuration) }
+                        catch { self.finish(CWL("会话重试失败：{1}", [String(describing: error)])) }
+                    }
+                }
+            }
+            requested = true
+            stage(expectsLocalControl
+                ? CWL("已请求在 {1}:{2} 启动 CarPlay，会话正在等待 TCP 连接", [String(describing: configuration.address), String(describing: configuration.port)])
+                : CWL("已向 {1}（{2}:{3}）请求 CarPlay。请保持此 App 运行并查看 iPad 画面。", [String(describing: configuration.name), String(describing: configuration.address), String(describing: configuration.port)]))
+        case 0x5001:
+            guard nowPlayingEnabled else { break }
+            try nowPlayingState.apply(message.parameters)
+            onLog?("now_playing_update count=\(nowPlayingState.updates) title=\(nowPlayingState.title) artist=\(nowPlayingState.artist) duration_ms=\(nowPlayingState.durationMS) elapsed_ms=\(nowPlayingState.elapsedMS) status=\(nowPlayingState.playbackState.map(String.init) ?? "unknown") timed_lyrics=not_declared")
+            onNowPlaying?(nowPlayingState)
+        case IAP2RouteGuidance.update:
+            let route = try IAP2RouteGuidanceParser.parseRouteUpdate(message.parameters.reduce(into: Data()) { $0.append(try $1.encoded()) })
+            // A route that ended must not leave its maneuvers cached: the next route's indices
+            // can collide with them and the cluster would show the previous road.
+            if let state = route.state, state.endsRoute {
+                routeState.reset()
+                routeSubscribed = false
+            }
+            routeState.apply(route)
+            logRouteUpdate(route)
+            announceSourceIfNeeded(route)
+            // A route that starts after a previous one ended needs a fresh 0x5200: iOS rebuilds
+            // its per-route state on a new start rather than on a new audio SETUP.
+            if route.state == .routeSet, !routeSubscribed { subscribeRouteGuidance() }
+            announceRefusalIfNeeded()
+            onRouteChanged?(routeState)
+        case IAP2RouteGuidance.maneuverUpdate:
+            let maneuver = try IAP2RouteGuidanceParser.parseManeuver(message.parameters.reduce(into: Data()) { $0.append(try $1.encoded()) })
+            routeState.apply(maneuver)
+            recordManeuverType(maneuver)
+            onLog?(CWL("路线机动 {1}", [maneuverSummary(maneuver)]))
+            announceRefusalIfNeeded()
+            onRouteChanged?(routeState)
+        case IAP2RouteGuidance.laneGuidance:
+            let lanes = try IAP2RouteGuidanceParser.parseLaneGuidance(message.parameters.reduce(into: Data()) { $0.append(try $1.encoded()) })
+            routeState.apply(lanes)
+            onLog?(CWL("车道引导 index={1} lanes={2}",
+                [String(describing: lanes.laneGuidanceIndex.map(String.init) ?? "?"),
+                 String(describing: lanes.lanes.count)]))
+            onRouteChanged?(routeState)
+        default: onLog?(String(format: CWL("未处理的配件消息 0x%04X"), message.id))
+        }
+    }
+
+    /// Sends 0x5200 once the accessory is authenticated and identified.
+    private func subscribeRouteGuidance() {
+        guard active, authenticated, identified, !routeSubscribed else { return }
+        routeSubscribed = true
+        do {
+            try send(IAP2RouteGuidance.startUpdatesMessage())
+            onLog?(CWL("已订阅路线引导（0x5200），等待 iPhone 回传"))
+        } catch {
+            routeSubscribed = false
+            onLog?(CWL("路线引导订阅失败：{1}", [String(describing: error.localizedDescription)]))
+        }
+    }
+
+    private func logRouteUpdate(_ route: IAP2RouteUpdate) {
+        var parts: [String] = []
+        if let state = route.state { parts.append("state=\(state.rawValue)") }
+        if let supports = route.sourceSupportsRouteGuidance { parts.append("supports=\(supports)") }
+        if let source = route.sourceName { parts.append("source=\(source)") }
+        if let road = route.currentRoadName { parts.append("road=\(road)") }
+        if let distance = route.distanceToNextManeuver { parts.append("toManeuver=\(distance)m") }
+        if let distance = route.distanceRemaining { parts.append("remaining=\(distance)m") }
+        if !route.maneuverList.isEmpty { parts.append("maneuvers=\(route.maneuverList)") }
+        if !route.unrecognised.isEmpty {
+            parts.append("unknown=" + route.unrecognised.map { String(format: "0x%04X(%d)", $0.id, $0.length) }.joined(separator: ","))
+        }
+        onLog?(CWL("路线更新 {1}", [parts.joined(separator: " ")]))
+    }
+
+    /// One line per maneuver, including the fields that decide whether a mapping is safe.
+    private func maneuverSummary(_ maneuver: IAP2Maneuver) -> String {
+        var parts: [String] = []
+        parts.append("index=" + (maneuver.index.map(String.init) ?? "?"))
+        parts.append("type=" + String(maneuver.type?.rawValue ?? -1))
+        parts.append("road=" + (maneuver.afterRoadName ?? "-"))
+        parts.append("junction=" + String(maneuver.junctionType ?? -1))
+        parts.append("angles=" + (maneuver.junctionElementAngles.isEmpty
+            ? "none" : maneuver.junctionElementAngles.map(String.init).joined(separator: "/")))
+        parts.append("exitAngle=" + String(maneuver.junctionExitAngle ?? -1))
+        parts.append("drivingSide=" + String(maneuver.drivingSide?.rawValue ?? -1))
+        if !maneuver.unrecognised.isEmpty {
+            parts.append("unknown=" + maneuver.unrecognised.map { String(format: "0x%04X(%d)", $0.id, $0.length) }.joined(separator: ","))
+        }
+        return parts.joined(separator: " ")
+    }
+
+    /// Counts every maneuver type, and separately the ones with no safe CarLife mapping.
+    private func recordManeuverType(_ maneuver: IAP2Maneuver) {
+        let raw = maneuver.type?.rawValue ?? 255
+        maneuverTypeCounts[raw, default: 0] += 1
+        if CarLifeTurnKind.fromAppleManeuver(raw, leftHandTraffic: maneuver.drivingSide == .left) == nil {
+            unmappedTypeCounts[raw, default: 0] += 1
+        }
+    }
+
+    /// Logs the navigation app's name and whether it opts in to route guidance, once per app.
+    private func announceSourceIfNeeded(_ route: IAP2RouteUpdate) {
+        guard let source = route.sourceName, !announcedSources.contains(source) else { return }
+        announcedSources.insert(source)
+        onLog?(CWL("route_source_detected source={1} supports={2}",
+            [source, String(describing: route.sourceSupportsRouteGuidance.map(String.init) ?? "unknown")]))
+    }
+
+    /// Logs why nothing is being forwarded, once per distinct reason.
+    private func announceRefusalIfNeeded() {
+        guard let refusal = RouteGuidanceBridge.refusal(for: routeState) else { return }
+        let key = String(describing: refusal)
+        guard !announcedRefusals.contains(key) else { return }
+        announcedRefusals.insert(key)
+        onLog?(CWL("maneuver_unmapped reason={1}", [key]))
+    }
+
+    /// Prints the maneuver type distribution when the session ends.
+    private func logManeuverHistogram() {
+        guard !maneuverTypeCounts.isEmpty else { return }
+        let seen = maneuverTypeCounts.keys.sorted().map { "type\($0)=\(maneuverTypeCounts[$0]!)" }.joined(separator: " ")
+        onLog?(CWL("maneuver_type_histogram {1}", [seen]))
+        if !unmappedTypeCounts.isEmpty {
+            let unmapped = unmappedTypeCounts.keys.sorted().map { "type\($0)=\(unmappedTypeCounts[$0]!)" }.joined(separator: " ")
+            onLog?(CWL("maneuver_type_unmapped {1}", [unmapped]))
+        }
+    }
+
+    /// Retries 0x5200 until the first real route message arrives: a navigation app may only
+    /// start streaming once it has a route, and iOS ignores a request made too early.
+    private func scheduleRouteRetries() {
+        let run = generation
+        for delay in [2.0, 4.0, 6.0, 8.0, 10.0] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                guard let self, self.active, self.generation == run,
+                      self.routeState.update == nil, self.routeState.cachedManeuverCount == 0 else { return }
+                self.routeRetryAttempts += 1
+                do {
+                    try self.send(IAP2RouteGuidance.startUpdatesMessage())
+                    self.onLog?(CWL("路线引导订阅重试 {1}", [String(describing: self.routeRetryAttempts)]))
+                } catch {
+                    self.onLog?(CWL("路线引导重试失败：{1}", [String(describing: error.localizedDescription)]))
+                }
+            }
+        }
+    }
+}

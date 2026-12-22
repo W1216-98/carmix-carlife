@@ -1,0 +1,4 @@
+module CTDSCarKitCrypto {
+    header "TDSCarKitCrypto.h"
+    export *
+}

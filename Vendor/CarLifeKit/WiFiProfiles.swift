@@ -1,0 +1,69 @@
+import Foundation
+
+/// Non-secret configuration only. Passwords remain in WiFiCredentials/Keychain, keyed by SSID.
+struct CarLifeWiFiProfile: Codable, Equatable, Identifiable {
+    let id: UUID
+    var ssid: String
+    var channel: UInt8
+}
+
+enum CarLifeWiFiProfileError: Error, LocalizedError {
+    case invalidName, invalidChannel, duplicateName
+    var errorDescription: String? {
+        switch self {
+        case .invalidName: return "请输入 1～32 字节的 Wi-Fi 名称。"
+        case .invalidChannel: return "请输入有效信道，例如 36。"
+        case .duplicateName: return "该 Wi-Fi 已保存，请先选择已有配置。"
+        }
+    }
+}
+
+/// Single-record persistence keeps profile list and selection consistent across relaunches.
+final class CarLifeWiFiProfileStore {
+    private struct Record: Codable { var profiles: [CarLifeWiFiProfile]; var selectedID: UUID? }
+    private let defaults: UserDefaults
+    private let key = ["xingge", "saved", "wirelessProfiles", "v1"].joined(separator: ".")
+    private(set) var profiles: [CarLifeWiFiProfile] = []
+    private(set) var selectedID: UUID?
+    var selected: CarLifeWiFiProfile? { profiles.first { $0.id == selectedID } }
+
+    init(defaults: UserDefaults) {
+        self.defaults = defaults
+        if let data = defaults.data(forKey: key), let record = try? JSONDecoder().decode(Record.self, from: data) {
+            var ids = Set<UUID>(), names = Set<String>()
+            profiles = record.profiles.filter {
+                Self.validName($0.ssid) && $0.channel > 0 && ids.insert($0.id).inserted && names.insert($0.ssid).inserted
+            }
+            selectedID = profiles.contains { $0.id == record.selectedID } ? record.selectedID : profiles.first?.id
+        }
+    }
+    private static func validName(_ name: String) -> Bool {
+        !name.isEmpty && name.utf8.count <= 32 && !name.contains("\n") && !name.contains("\r")
+    }
+    func prepare(id: UUID? = nil, ssid: String, channel: UInt8) throws -> CarLifeWiFiProfile {
+        let name = ssid.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard Self.validName(name) else { throw CarLifeWiFiProfileError.invalidName }
+        guard channel > 0 else { throw CarLifeWiFiProfileError.invalidChannel }
+        let existing = profiles.first { $0.ssid == name }
+        if let id, let existing, existing.id != id { throw CarLifeWiFiProfileError.duplicateName }
+        return CarLifeWiFiProfile(id: id ?? existing?.id ?? UUID(), ssid: name, channel: channel)
+    }
+    func commit(_ profile: CarLifeWiFiProfile) {
+        if let index = profiles.firstIndex(where: { $0.id == profile.id }) { profiles[index] = profile }
+        else { profiles.append(profile) }
+        selectedID = profile.id; persist()
+    }
+    @discardableResult func select(_ id: UUID) -> Bool {
+        guard profiles.contains(where: { $0.id == id }) else { return false }
+        selectedID = id; persist(); return true
+    }
+    @discardableResult func remove(_ id: UUID) -> CarLifeWiFiProfile? {
+        guard let index = profiles.firstIndex(where: { $0.id == id }) else { return nil }
+        let removed = profiles.remove(at: index)
+        if selectedID == id { selectedID = profiles.first?.id }
+        persist(); return removed
+    }
+    private func persist() {
+        if let data = try? JSONEncoder().encode(Record(profiles: profiles, selectedID: selectedID)) { defaults.set(data, forKey: key) }
+    }
+}

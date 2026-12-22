@@ -1,0 +1,1201 @@
+import Foundation
+import UIKit
+#if os(iOS)
+import ExternalAccessory
+#endif
+
+@MainActor
+final class ProbeModel: NSObject, ObservableObject {
+    @Published private(set) var selection: CarLifeConnectionSelection
+    @Published private(set) var status = CarLifeStatus(state: .closed)
+    @Published private(set) var logs: [String] = []
+    @Published private(set) var touches: [CarLifeTouchContact] = []
+    @Published private(set) var lastKey: CarLifeKey?
+    @Published private(set) var negotiated = "未协商"
+    @Published private(set) var stats = CarLifeTelemetrySnapshot()
+    @Published private(set) var localAddress = ""
+    @Published private(set) var gatewayAddress = ""
+    private let wifiPath = CarLifeWiFiPathMonitor()
+    @Published private(set) var addresses: [(name: String, address: String)] = []
+    @Published private(set) var discovery = "未启动"
+    @Published private(set) var hotspotStatus = "请在系统设置中加入车机热点"
+    @Published private(set) var lastTouch: CarLifeTouchContact?
+    @Published private(set) var lastTouchAt: Date?
+    @Published private(set) var hotspotNeedsManualJoin = false
+    @Published private(set) var phaseTitle = "未启动"
+    @Published private(set) var sourceReady = false
+    @Published private(set) var receiverFeatures: [CarLifeReceiverFeature] = []
+    @Published private(set) var navigationStatus = "尚未收到 iPhone 路线引导（0x5200 已订阅，等待 0x5201/0x5202）"
+    @Published private(set) var navigationDetail = ""
+    /// Why nothing is being forwarded, or empty when guidance is flowing.
+    @Published private(set) var navigationRefusal = ""
+    @Published private(set) var navigationForwarded = 0
+    @Published private(set) var navigationSubscribed: [CarLifeDataModule] = []
+    @Published private(set) var navigationStreaming: [CarLifeDataModule] = []
+    @Published var forwardNavigation = true {
+        didSet { defaults.set(forwardNavigation, forKey: "navigation.forward") }
+    }
+    /// Re-send the official navigation module start once at the first turn card. Some Honda
+    /// head units only focus the cluster card after the module is announced again.
+    @Published var navigationFocusNudge = true {
+        didSet { defaults.set(navigationFocusNudge, forKey: "navigation.focusNudge") }
+    }
+    @Published private(set) var steeringStatus = "等待车机按键；桌边预览不代表方向盘链路已验证"
+    @Published private(set) var routingStatus = "按当前 Wi-Fi 生成精确本机分流；公司节点、DNS 和其他规则保持原样"
+    @Published private(set) var routingFragment = ""
+    @Published var steeringMode: CarLifeLateralKeyMode = .tracks { didSet { defaults.set(steeringMode.rawValue, forKey: "steering.mode"); keyRouter.reset() } }
+    @Published var useFactoryBluetoothKeys = false { didSet { defaults.set(useFactoryBluetoothKeys, forKey: "steering.factoryBluetooth"); keyRouter.reset() } }
+    @Published var backgroundEnabled = true {
+        didSet {
+            defaults.set(backgroundEnabled, forKey: "backgroundEnabled")
+            carPlay.setBackgroundEnabled(backgroundEnabled)
+        }
+    }
+    @Published var economyMode = true {
+        didSet { defaults.set(economyMode, forKey: "economyMode"); applyPreviewPolicy() }
+    }
+    @Published var detailedLogging = false {
+        didSet { defaults.set(detailedLogging, forKey: "detailedLogging"); diagnosticPolicy.detailed = detailedLogging }
+    }
+    @Published private(set) var diagnosticsVisible = false
+    @Published var audioRoute: CarLifeAudioRoute = .bluetooth {
+        didSet {
+            defaults.set(audioRoute.rawValue, forKey: "audio.output.route")
+            restartLyricMarquee()
+        }
+    }
+    /// The USB media card draws a fixed-width title. 汽水 publishes the current lyric line as
+    /// that title, so the app slides a window over it instead of sending one truncated line.
+    @Published var usbLyricScroll = true {
+        didSet {
+            defaults.set(usbLyricScroll, forKey: "usbLyric.scroll")
+            restartLyricMarquee()
+        }
+    }
+    @Published var usbLyricWidth = CarLifeLyricMarquee.defaultWidth {
+        didSet {
+            let clamped = max(4, min(24, usbLyricWidth))
+            if clamped != usbLyricWidth { usbLyricWidth = clamped; return }
+            defaults.set(usbLyricWidth, forKey: "usbLyric.width")
+            restartLyricMarquee()
+        }
+    }
+    private var mediaMetadata: CarLifeMediaMetadata?
+    private var lyricTimer: Timer?
+    private var lyricMarquee: CarLifeLyricMarquee?
+    private var lyricPauseTicks = 0
+    private var lyricLastWindow = ""
+    private var diagnosticPolicy = CarLifeDiagnosticPolicy()
+    private var foreground = true
+    private var settingsVisible = false
+    private var temporaryPreviewUntil = -Double.infinity
+    private var lastNavigationSentAt = -Double.infinity
+    /// Set after a route-end hide is queued. MODULE_STATUS stop waits one tick so the hide is
+    /// written first; the Honda head unit otherwise stops the navigation module before it
+    /// processes the hide and keeps the last turn card on the cluster.
+    private var connectWhenReady = false
+    /// DEBUG ONLY. Forces the native protocol-2 handshake over TCP so tools/hu_sim/hu_sim.py
+    /// can drive the USB v2 path at a desk. Always false in a Release build, and the library
+    /// default stays false so production behaviour is byte-identical.
+    @Published var forceNativeV2 = false {
+        didSet { defaults.set(forceNativeV2, forKey: "debug.forceNativeV2") }
+    }
+    private var keyRouter = CarLifeKeyRouter()
+    private var receivedKeys = 0
+    private var routedKeys = 0
+    private var navigationTimer: Timer?
+    private var lastForwardedTurn: CarLifeNextTurnInfo?
+    private var lastNavigationDiagnostic = ""
+    /// A transport that is stopped and started again within a couple of seconds never gives the
+    /// head unit a window to finish a handshake, so mode changes are rate limited.
+    private static let modeChangeCooldown: Double = 3
+    private var lastModeChangeAt: Double = -ProbeModel.modeChangeCooldown
+    private func now() -> Double { ProcessInfo.processInfo.systemUptime }
+
+    @Published var targetAddress = "" { didSet { defaults.set(targetAddress, forKey: "targetAddress") } }
+    @Published var automaticDiscovery = true { didSet { defaults.set(automaticDiscovery, forKey: "automaticDiscovery") } }
+    @Published var hotspotSSID = "" { didSet { defaults.set(hotspotSSID, forKey: "hotspotSSID") } }
+    @Published var hotspotPassword = ""
+    @Published private(set) var wifiProfiles: [CarLifeWiFiProfile] = []
+    @Published private(set) var selectedWiFiProfileID: UUID?
+    @Published private(set) var wifiProfileStatus = ""
+    @Published private(set) var wifiProfileError = false
+    @Published var sourceChannel = "36" { didSet { defaults.set(sourceChannel, forKey: "localCarPlay.channel") } }
+    let carPlay = LocalCarPlaySource()
+    @Published var hotspotBand: CarLifeHotspot.Band = .any {
+        didSet { defaults.set(hotspotBand.rawValue, forKey: "hotspotBand") }
+    }
+    @Published var keepAwake = true {
+        didSet { defaults.set(keepAwake, forKey: "keepAwake"); applyIdleTimer() }
+    }
+    @Published var autoStart = false { didSet { defaults.set(autoStart, forKey: "autoStart") } }
+    /// Start the whole projection chain (local CarPlay + CarLife transport) when the app opens.
+    @Published var autoStartOnLaunch = true {
+        didSet { defaults.set(autoStartOnLaunch, forKey: "autoStartOnLaunch") }
+    }
+    /// Start when iOS reports a matching USB accessory. This covers a cold launch from the
+    /// accessory and a background app that was not already streaming.
+    @Published var autoStartOnAccessory = true {
+        didSet { defaults.set(autoStartOnAccessory, forKey: "autoStartOnAccessory") }
+    }
+
+    private let defaults: UserDefaults
+    private let wifiStore: CarLifeWiFiProfileStore
+    private var server: CarLifeServer?
+    private var wired: CarLifeWiredLink?
+    private var observer: ProbeTransportObserver?
+    /// The USB tethering listener observer, present only while wired mode runs both transports.
+    private var listenerObserver: ProbeTransportObserver?
+    private var accessoryWakeupObserver: NSObjectProtocol?
+    private var projectionRetry: DispatchWorkItem?
+    private var projectionRetryAttempt = 0
+    private var lastProjectionTrigger = CarLifeProjectionTrigger.manual.rawValue
+    private var uiTimer: Timer?
+    private var prepared = false
+    private var uiTick = 0
+    private var width = 0
+    private var height = 0
+    private var fps = 30
+    /// The transport that actually negotiated the picture. Wired mode runs the accessory stream
+    /// and the USB tethering listeners at once, so the selected mode alone cannot route a frame.
+    private var videoTransport: CarLifeConnectionMode?
+    /// Set when the accessory stream is the one that authenticated; cleared when it drops.
+    private var accessoryStreaming = false
+    private let telemetry = CarLifeTelemetry()
+    private let fileLog = CarLifeLogFile(
+        limitBytes: 8_000_000,
+        retainedBytes: 4_000_000,
+        retention: 2 * 24 * 60 * 60
+    )
+
+    var selectedMode: CarLifeConnectionMode { selection.selectedMode }
+    var isRunning: Bool { selection.activeMode != nil }
+    var hasWiFiAddress: Bool { addresses.contains { $0.name == "en0" && !$0.address.hasPrefix("169.254") } }
+    private var hasSavedWiFiProfile: Bool {
+        !hotspotSSID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+    private var declaredAccessoryProtocols: [String] {
+        Bundle.main.object(forInfoDictionaryKey: "UISupportedExternalAccessoryProtocols") as? [String] ?? []
+    }
+    private var connectedAccessoryProtocols: [String] {
+        #if os(iOS)
+        let declared = declaredAccessoryProtocols
+        return EAAccessoryManager.shared().connectedAccessories.flatMap { accessory in
+            CarLifeAccessoryProtocols.matching(declared: declared, reported: accessory.protocolStrings)
+        }
+        #else
+        return []
+        #endif
+    }
+    var statusTitle: String {
+        switch status.state {
+        case .closed: return "未启动"
+        case .listening: return selectedMode == .wired ? "等待 USB 车机" : "等待无线车机"
+        case .connected: return "握手中"
+        case .authenticated: return "已建立会话"
+        case .streaming: return "正在发送 CarPlay 画面"
+        case .failed: return "连接待重试"
+        }
+    }
+
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        wifiStore = CarLifeWiFiProfileStore(defaults: defaults)
+        let mode = defaults.string(forKey: "connectionMode").flatMap(CarLifeConnectionMode.init(rawValue:)) ?? .wired
+        selection = CarLifeConnectionSelection(mode: mode)
+        super.init()
+        targetAddress = defaults.string(forKey: "targetAddress") ?? ""
+        // Old saved guesses must not silently disable the new automatic discovery.
+        if defaults.object(forKey: "automaticDiscovery") != nil {
+            automaticDiscovery = defaults.bool(forKey: "automaticDiscovery")
+        }
+        hotspotSSID = defaults.string(forKey: "hotspotSSID") ?? ""
+        // Migrate the old probe's plaintext password once; never log or store a new one in defaults.
+        if let legacy = defaults.string(forKey: "hotspotPassword"), !legacy.isEmpty {
+            try? WiFiCredentials.save(legacy, for: hotspotSSID)
+            defaults.removeObject(forKey: "hotspotPassword")
+        }
+        hotspotPassword = (try? WiFiCredentials.password(for: hotspotSSID)) ?? ""
+        sourceChannel = defaults.string(forKey: "localCarPlay.channel") ?? "36"
+        // Import the existing network without rewriting or exposing its stored password.
+        if wifiStore.profiles.isEmpty, !hotspotSSID.isEmpty,
+           let old = try? wifiStore.prepare(ssid: hotspotSSID, channel: UInt8(sourceChannel) ?? 36) { wifiStore.commit(old) }
+        wifiProfiles = wifiStore.profiles
+        selectedWiFiProfileID = wifiStore.selectedID
+        if let profile = wifiStore.selected {
+            hotspotSSID = profile.ssid; sourceChannel = String(profile.channel)
+            hotspotPassword = (try? WiFiCredentials.password(for: profile.ssid)) ?? ""
+        }
+        hotspotBand = defaults.string(forKey: "hotspotBand").flatMap(CarLifeHotspot.Band.init(rawValue:)) ?? .any
+        if defaults.object(forKey: "keepAwake") != nil { keepAwake = defaults.bool(forKey: "keepAwake") }
+        autoStart = defaults.bool(forKey: "autoStart")
+        autoStartOnLaunch = defaults.object(forKey: "autoStartOnLaunch") == nil
+            ? true : defaults.bool(forKey: "autoStartOnLaunch")
+        autoStartOnAccessory = defaults.object(forKey: "autoStartOnAccessory") == nil
+            ? true : defaults.bool(forKey: "autoStartOnAccessory")
+        backgroundEnabled = CarLifeDrivingPolicy.backgroundEnabled(in: defaults)
+        if !defaults.bool(forKey: "performance.v094") {
+            defaults.set(true, forKey: "economyMode"); defaults.set(false, forKey: "keepAwake")
+            defaults.set(true, forKey: "performance.v094")
+        }
+        economyMode = defaults.object(forKey: "economyMode") == nil ? true : defaults.bool(forKey: "economyMode")
+        detailedLogging = defaults.bool(forKey: "detailedLogging")
+        audioRoute = defaults.string(forKey: "audio.output.route").flatMap(CarLifeAudioRoute.init(rawValue:)) ?? .bluetooth
+        usbLyricScroll = defaults.object(forKey: "usbLyric.scroll") == nil
+            ? true : defaults.bool(forKey: "usbLyric.scroll")
+        let savedLyricWidth = defaults.integer(forKey: "usbLyric.width")
+        usbLyricWidth = savedLyricWidth == 0
+            ? CarLifeLyricMarquee.defaultWidth : max(4, min(24, savedLyricWidth))
+        diagnosticPolicy.detailed = detailedLogging
+        #if DEBUG
+        // An environment override wins so the simulator can be scripted without the UI.
+        forceNativeV2 = CarLifeConfig.forceNativeV2FromEnvironment()
+            || defaults.bool(forKey: "debug.forceNativeV2")
+        #endif
+        useFactoryBluetoothKeys = defaults.bool(forKey: "steering.factoryBluetooth")
+        steeringMode = defaults.string(forKey: "steering.mode").flatMap(CarLifeLateralKeyMode.init(rawValue:)) ?? .tracks
+        if defaults.object(forKey: "navigation.forward") != nil {
+            forwardNavigation = defaults.bool(forKey: "navigation.forward")
+        }
+        if defaults.object(forKey: "navigation.focusNudge") != nil {
+            navigationFocusNudge = defaults.bool(forKey: "navigation.focusNudge")
+        }
+        #if os(iOS)
+        // Register at process start, not only after the user presses start. This is what lets
+        // an accessory connection wake an already-running app; iOS decides whether the
+        // declared ExternalAccessory protocol launches a stopped app.
+        EAAccessoryManager.shared().registerForLocalNotifications()
+        accessoryWakeupObserver = NotificationCenter.default.addObserver(
+            forName: .EAAccessoryDidConnect,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            Task { @MainActor in self?.handleAccessoryConnected(note) }
+        }
+        #endif
+        #if DEBUG
+        // Deterministic, stopped previews for simulator screenshots; absent from Release.
+        if ProcessInfo.processInfo.arguments.contains("--preview-wired") { selection.select(.wired); autoStart = false }
+        if ProcessInfo.processInfo.arguments.contains("--preview-wireless") { selection.select(.wireless); autoStart = false }
+        if ProcessInfo.processInfo.arguments.contains("--preview-wifi-profiles") {
+            for (name, channel) in [("桌边测试 Wi-Fi", UInt8(36)), ("车机热点测试", UInt8(149))] {
+                if let p = try? wifiStore.prepare(ssid: name, channel: channel) { wifiStore.commit(p) }
+            }
+            wifiProfiles = wifiStore.profiles
+            if let p = wifiProfiles.first {
+                wifiStore.select(p.id); selectedWiFiProfileID = p.id; hotspotSSID = p.ssid; sourceChannel = String(p.channel)
+            }
+            hotspotPassword = ""
+        }
+        #endif
+        wifiPath.onGateway = { [weak self] gateway in
+            Task { @MainActor in
+                guard let self else { return }
+                self.gatewayAddress = gateway ?? ""
+                self.server?.updateGateway(gateway)
+                self.refreshNetwork()
+                self.log("wifi_gateway_updated address=\(gateway ?? "unknown") discovery=\(self.automaticDiscovery ? "automatic" : "manual")")
+            }
+        }
+        carPlay.onLog = { [weak self] in self?.log($0) }
+        carPlay.onNowPlaying = { [weak self] state in
+            guard let self else { return }
+            let value = CarLifeMediaMetadata(source: state.app, title: state.title,
+                artist: state.artist, album: state.album, identifier: state.identifier,
+                durationMS: state.durationMS)
+            guard value != self.mediaMetadata else { return }
+            self.mediaMetadata = value
+            if self.audioRoute == .usbPCM { self.restartLyricMarquee() }
+        }
+        carPlay.onRouteChanged = { [weak self] state in
+            Task { @MainActor in self?.handleRoute(state) }
+        }
+        carPlay.bridge.onLog = { [weak self] line in
+            Task { @MainActor in
+                guard let self else { return }
+                self.log(line)
+                if line.hasPrefix("carplay_bridge_failed"), self.isRunning {
+                    self.stop()
+                    self.status = CarLifeStatus(state: .failed, reason: "CarPlay 画面转码启动失败，请分享日志。")
+                    self.phaseTitle = "画面转码启动失败"
+                }
+            }
+        }
+        carPlay.onReadyChanged = { [weak self] ready in
+            guard let self else { return }
+            self.sourceReady = ready
+            self.log("source_readiness ready=\(ready) active=\(self.carPlay.isActive) recovering=\(self.carPlay.isRecovering) transport_running=\(self.isRunning)")
+            // A phone-side source stop must not close the head unit's seven channels: the
+            // source restarts on its own and the car link keeps its negotiated picture.
+            if CarLifeSourceLinkPolicy.shouldStopTransport(sourceReady: ready, recovering: self.carPlay.isRecovering),
+               self.isRunning { self.stop() }
+            // Auto-start is the default for a drive; a restart during a drive must not start
+            // a second transport, only re-attach when the link had been stopped.
+            if CarLifeSourceLinkPolicy.shouldStartTransport(sourceReady: ready, autoStart: self.autoStart || self.connectWhenReady, running: self.isRunning) {
+                self.start()
+            }
+            // The car link survived a source restart, so re-attach the encoder to the size it
+            // already negotiated instead of waiting for a new handshake.
+            if CarLifeSourceLinkPolicy.shouldReattachEncoder(sourceReady: ready, running: self.isRunning,
+                                                             width: self.width, height: self.height) {
+                self.startEncoding()
+            }
+            self.applyIdleTimer()
+        }
+        carPlay.onRestarting = { [weak self] reason in
+            guard let self else { return }
+            self.phaseTitle = "本机 CarPlay 自动重启中（车机连接保持）"
+            self.log("source_restarting reason=\(reason) transport_running=\(self.isRunning)")
+            // Restart the video bridge as soon as real frames return; the CarLife session,
+            // its negotiated size and the navigation subscription all stay untouched.
+            if self.isRunning { self.stopVideo() }
+        }
+        // Preserve the previous drive on disk without restoring a live log list to the home UI.
+        log("app_version=\(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") ?? "?") mode=\(mode.rawValue) source=local_carplay")
+        log("driving_policy output=1280x720 background_enabled=\(backgroundEnabled) usb_video=passthrough_if_matching")
+        log("wifi_profiles_loaded count=\(wifiProfiles.count) selected=\(selectedWiFiProfileID != nil)")
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let check = WiFiCredentials.checkPersistence()
+            Task { @MainActor in self?.log("wifi_storage_check persistent=\(check.persistent) round_trip=\(check.roundTrip) error_code=\(check.errorCode)") }
+        }
+    }
+
+    func prepare() {
+        foreground = true
+        refreshNetwork()
+        wifiPath.start()
+        carPlay.resume()
+        applyPreviewPolicy()
+        if uiTimer == nil {
+            let timer = Timer(timeInterval: 2, repeats: true) { [weak self] _ in
+                Task { @MainActor in self?.refreshLiveNumbers() }
+            }
+            RunLoop.main.add(timer, forMode: .common)
+            uiTimer = timer
+        }
+        guard !prepared else { return }
+        prepared = true
+        if autoStart { start() }
+        if CarLifeLaunchPolicy.shouldAutoStartOnLaunch(
+            enabled: autoStartOnLaunch,
+            alreadyRunning: isRunning,
+            hasSavedWiFi: hasSavedWiFiProfile
+        ) {
+            log("auto_projection_launch enabled=true")
+            startProjection(trigger: .launch)
+        } else if CarLifeLaunchPolicy.shouldAutoStartOnAccessory(
+            enabled: autoStartOnAccessory,
+            alreadyRunning: isRunning,
+            hasSavedWiFi: hasSavedWiFiProfile,
+            matchedProtocols: connectedAccessoryProtocols
+        ) {
+            log("auto_projection_accessory_scan matched=true")
+            startProjection(trigger: .accessory)
+        }
+    }
+
+    func refreshNetwork() {
+        addresses = CarLifeDiscovery.interfaceAddresses()
+        // Do not label 127.0.0.1, cellular or a tunnel as the phone's Wi-Fi address.
+        localAddress = addresses.first { $0.name == "en0" }?.address ?? ""
+    }
+
+    func selectMode(_ mode: CarLifeConnectionMode) {
+        guard mode != selectedMode else { return }
+        // Rapid switching used to stop and restart the transport back to back, which left the
+        // head unit no window to complete a handshake. A minimum gap keeps a hand that taps
+        // through the segmented control from tearing down a link that is still settling.
+        guard now() - lastModeChangeAt >= ProbeModel.modeChangeCooldown else {
+            log("mode_change_ignored mode=\(mode.rawValue) reason=cooldown")
+            return
+        }
+        lastModeChangeAt = now()
+        let restart = isRunning
+        stop()
+        selection.select(mode)
+        defaults.set(mode.rawValue, forKey: "connectionMode")
+        log("mode_selected=\(mode.rawValue)")
+        if restart { start() }
+    }
+
+    func start() {
+        guard !isRunning else { return }
+        guard carPlay.isReady else {
+            phaseTitle = "请先启动本机 CarPlay 并确认预览画面"
+            log("carlife_start_waiting_real_carplay_source")
+            return
+        }
+        receiverFeatures = []; receivedKeys = 0; routedKeys = 0
+        let mode = selectedMode
+        let generation = selection.start()
+        status = CarLifeStatus(state: .listening)
+        phaseTitle = mode == .wired ? "等待配件通信授权" : "等待车机回连"
+        negotiated = "未协商"
+        telemetry.start()
+        stats = telemetry.snapshot()
+        // Wired mode needs one observer per transport: the accessory stream and the USB
+        // tethering listeners both answer the same head unit, and each event must be attributed.
+        let accessoryObserver = ProbeTransportObserver(origin: .wired) { [weak self] event in
+            Task { @MainActor in
+                guard let self, self.selection.accepts(mode: mode, generation: generation) else { return }
+                self.handle(event, from: .wired)
+            }
+        }
+        let listenerObserver = ProbeTransportObserver(origin: .wireless) { [weak self] event in
+            Task { @MainActor in
+                guard let self, self.selection.accepts(mode: mode, generation: generation) else { return }
+                self.handle(event, from: .wireless)
+            }
+        }
+        self.observer = mode == .wired ? accessoryObserver : listenerObserver
+        self.listenerObserver = mode == .wired ? listenerObserver : nil
+        log("connection_started mode=\(mode.rawValue) generation=\(generation)")
+        do {
+            switch mode {
+            case .wired:
+                // The Baidu vehicle app reaches an iPhone over USB by listening on UDP 7999 for
+                // the one-byte probe and then dialling the phone's TCP ports (`IphoneUsbTethering`).
+                // The accessory session alone never receives that dial, so wired mode now runs the
+                // CarLife listeners over the USB tethering link as well and keeps the accessory
+                // session for the head units that use the ExternalAccessory stream instead.
+                // The two transports are independent. A listener that cannot bind — another
+                // CarLife app already holds 7240 — used to throw out of this `do` block, and the
+                // catch called stop(), which tore down the accessory session too. The accessory
+                // session is the transport the Honda head unit actually answers, so it must
+                // start regardless of whether the tethering listeners could bind.
+                let link = CarLifeWiredLink(audioRoute: audioRoute)
+                link.delegate = accessoryObserver
+                wired = link
+                carPlay.audioBridge.setSink { [weak link] lane, bytes, stamp in
+                    link?.sendPCM(lane, data: bytes, timestamp: stamp)
+                }
+                link.setNavigationActive(forwardNavigation && RouteGuidanceBridge.navigationIsActive(from: carPlay.routeState))
+                link.start()
+                if audioRoute == .usbPCM {
+                    discovery = "USB PCM 使用配件通道，等待车机握手"
+                    startNavigationForwarding(); applyIdleTimer(); return
+                }
+                var listenerNote = ""
+                do {
+                    var config = CarLifeConfig()
+                    config.connectType = 2
+                    #if DEBUG
+                    config.forceNativeV2 = forceNativeV2
+                    #endif
+                    config.configureDiscovery(automatic: automaticDiscovery,
+                                              savedAddress: targetAddress.trimmingCharacters(in: .whitespacesAndNewlines),
+                                              gateway: gatewayAddress)
+                    let server = try CarLifeServer(config: config)
+                    server.delegate = listenerObserver
+                    self.server = server
+                    try server.start()
+                } catch {
+                    self.server?.delegate = nil
+                    self.server?.stop()
+                    self.server = nil
+                    listenerNote = "；USB 共享网络监听未启动（\(error)），仅使用配件会话"
+                    log("wired_listener_unavailable error=\(error) accessory_session=kept")
+                }
+                refreshNetwork()
+                discovery = "有线：USB 配件会话 + 共享网络监听，无需填写 IP" + listenerNote
+            case .wireless:
+                var config = CarLifeConfig()
+                #if DEBUG
+                config.forceNativeV2 = forceNativeV2
+                #endif
+                let target = targetAddress.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !automaticDiscovery, !CarLifeLocalRouting.isPrivateIPv4(target) {
+                    stop()
+                    phaseTitle = "请输入有效的局域网 IPv4 地址，或打开自动寻找车机"
+                    return
+                }
+                config.configureDiscovery(automatic: automaticDiscovery, savedAddress: target, gateway: gatewayAddress)
+                let server = try CarLifeServer(config: config)
+                server.delegate = listenerObserver
+                self.server = server
+                try server.start()
+                refreshNetwork()
+                discovery = config.targetAddress.map { "手动单播 \($0)" } ?? "自动寻找车机，无需填写 IP"
+            }
+            startNavigationForwarding()
+            applyIdleTimer()
+        } catch {
+            stop()
+            status = CarLifeStatus(state: .failed, reason: "启动失败：\(error)")
+            log("start_failed mode=\(mode.rawValue) error=\(error)")
+        }
+    }
+
+    func stop() {
+        cancelProjectionRetry()
+        stopLyricMarquee()
+        carPlay.audioBridge.setSink(nil)
+        connectWhenReady = false
+        keyRouter.reset()
+        stopNavigationForwarding()
+        navigationSubscribed = []
+        navigationStreaming = []
+        lastForwardedTurn = nil
+        navigationRefusal = ""
+        selection.stop() // Invalidate queued callbacks before closing either transport.
+        stopVideo()
+        wired?.delegate = nil
+        wired?.stop()
+        wired = nil
+        server?.delegate = nil
+        server?.stop()
+        server = nil
+        observer = nil
+        listenerObserver = nil
+        videoTransport = nil
+        accessoryStreaming = false
+        status = CarLifeStatus(state: .closed)
+        phaseTitle = "未启动"
+        discovery = "未启动"
+        negotiated = "未协商"
+        touches = []
+        lastTouch = nil
+        carPlay.releaseCarTouches()
+        applyIdleTimer()
+        stats = telemetry.snapshot()
+        log("connection_stopped")
+    }
+
+    func reconnect() {
+        // Same reason as the mode cooldown: a burst of restarts gives the head unit no window
+        // to answer, and the log shows the transport cycling several times a second.
+        guard now() - lastModeChangeAt >= ProbeModel.modeChangeCooldown else {
+            log("reconnect_ignored reason=cooldown")
+            return
+        }
+        lastModeChangeAt = now()
+        stop(); start()
+    }
+    private func applyIdleTimer() { UIApplication.shared.isIdleTimerDisabled = keepAwake && (isRunning || carPlay.isActive) }
+
+    private func handle(_ event: ProbeTransportObserver.Event, from origin: CarLifeConnectionMode) {
+        switch event {
+        case .status(let status):
+            if origin == .wired, status.state == .streaming, mediaMetadata != nil {
+                restartLyricMarquee()
+            }
+            // Two transports share wired mode, so a transport that never reached a session must
+            // not overwrite the state of the one that did.
+            let reached = [.connected, .authenticated, .streaming].contains(status.state)
+            let idle = [.listening, .failed, .closed].contains(status.state)
+            guard videoTransport == nil || videoTransport == origin else { return }
+            // A still-listening transport has no session, so it must not replace the status of
+            // the transport that already authenticated.
+            if reached || videoTransport == nil || videoTransport == origin {
+                if !(idle && videoTransport != nil && videoTransport != origin) {
+                    self.status = status
+                }
+            }
+            if let peer = status.peer, reached {
+                if videoTransport == nil || videoTransport == origin {
+                    let changed = videoTransport != origin
+                    videoTransport = origin
+                    accessoryStreaming = origin == .wired
+                    discovery = "车机已回连 \(peer)（\(origin == .wired ? "USB 配件会话" : "USB 共享网络")）"
+                    if changed { log("transport_selected origin=\(origin.rawValue) peer=\(peer)") }
+                    if origin == .wired { server?.setExternalAccessoryActive(true) }
+                }
+            }
+            // Only the transport that owned the picture may clear it. The other transport's
+            // listening state arrives constantly in wired mode and used to blank a live session.
+            if idle, videoTransport == origin {
+                videoTransport = nil
+                accessoryStreaming = false
+                stopVideo(); negotiated = "未协商"
+                discovery = "车机已断开，等待重新回连"
+                if origin == .wired { server?.setExternalAccessoryActive(false) }
+                lastForwardedTurn = nil
+            }
+        case .discovery(let progress):
+            if status.peer == nil, videoTransport == nil { discovery = progress.summary }
+        case .log(let line):
+            log(line)
+            if let phase = CarLifeHandshakePhase.parse(line) { phaseTitle = CarLifeHandshakePhase.title(phase) }
+        case .negotiate(let width, let height, let fps, let frameWidth, let frameHeight):
+            guard videoTransport == nil || videoTransport == origin else { return }
+            self.width = width; self.height = height; self.fps = fps
+            if videoTransport == nil || videoTransport == origin {
+                videoTransport = origin
+                accessoryStreaming = origin == .wired
+                log("transport_negotiated origin=\(origin.rawValue)")
+            }
+            negotiated = "\(width)×\(height) · \(fps) fps（请求 \(frameWidth)×\(frameHeight)）"
+            startEncoding()
+        case .touch(let event):
+            touches = event.contacts
+            if let contact = event.contacts.first(where: { $0.pressed }) ?? event.contacts.first {
+                lastTouch = contact; lastTouchAt = Date()
+            }
+            telemetry.recordTouch()
+            carPlay.carTouches(event.contacts, width: width, height: height)
+        case .features(let features): receiverFeatures = features
+        case .dataSubscription(let modules):
+            guard videoTransport == nil || videoTransport == origin else { return }
+            navigationSubscribed = modules
+            navigationStatus = "车机已询问导航数据（模块 \(modules.map { String($0.rawValue) }.joined(separator: ","))），已回复支持"
+        case .dataSubscriptionChange(let started, let modules):
+            guard videoTransport == nil || videoTransport == origin else { return }
+            navigationStreaming = started ? modules : []
+            lastForwardedTurn = nil
+            if started {
+                navigationStatus = "车机已开始接收导航数据（模块 \(modules.map { String($0.rawValue) }.joined(separator: ","))）"
+                startNavigationForwarding()
+            } else {
+                navigationStatus = "车机已停止接收导航数据"
+                // Continue watching the phone route; a new route may activate the MD module.
+                // The HU subscription gate still controls all actual HUD writes.
+            }
+        case .key(let key):
+            lastKey = key
+            receivedKeys += 1
+            if useFactoryBluetoothKeys, [.knobLeft, .knobRight, .previous, .next, .playPause].contains(key) {
+                steeringStatus = "收到 \(key.rawValue)；原厂蓝牙模式不再注入媒体按键"
+                log("steering_key received=\(key.rawValue) route=factory_bluetooth received_count=\(receivedKeys)")
+                break
+            }
+            guard let action = keyRouter.route(key, lateral: steeringMode, at: ProcessInfo.processInfo.systemUptime) else {
+                log("steering_key received=\(key.rawValue) duplicate_suppressed=true")
+                break
+            }
+            guard let control = CarPlayControl(rawValue: action.rawValue) else { break }
+            carPlay.press(control); routedKeys += 1
+            steeringStatus = "\(key.rawValue) → \(action.rawValue)；收到 \(receivedKeys)，提交 \(routedKeys)"
+            log("steering_key received=\(key.rawValue) routed=\(action.rawValue) submitted=\(routedKeys)")
+        case .keyframe:
+            carPlay.requestKeyFrame(); telemetry.recordKeyframeRequest()
+        case .videoWritten(let count): telemetry.recordFrame(size: count)
+        }
+    }
+
+    /// One entry point for the button, URL Scheme, App Intent and automatic triggers.
+    /// `connectWhenReady` keeps the transport start pending until the local CarPlay source
+    /// reports a real frame, which is the ordering the head unit already accepts.
+    func startProjection(trigger: CarLifeProjectionTrigger = .manual) {
+        lastProjectionTrigger = trigger.rawValue
+        connectWhenReady = true
+        if isRunning {
+            log("projection_start_ignored trigger=\(trigger.rawValue) reason=already_running")
+            return
+        }
+        guard hasSavedWiFiProfile else {
+            phaseTitle = "请先在设置中保存车机 Wi-Fi"
+            log("projection_waiting trigger=\(trigger.rawValue) reason=no_wifi_profile")
+            return
+        }
+        if carPlay.isReady {
+            log("projection_start trigger=\(trigger.rawValue) source=ready")
+            start()
+            return
+        }
+        if carPlay.isActive {
+            phaseTitle = "等待本机 CarPlay 画面就绪…"
+            log("projection_waiting trigger=\(trigger.rawValue) reason=source_starting")
+            return
+        }
+        if hasWiFiAddress {
+            log("projection_start trigger=\(trigger.rawValue) source=starting")
+            startLocalCarPlay()
+            return
+        }
+        scheduleProjectionRetry(trigger: trigger, attempt: 0)
+    }
+
+    func startLocalCarPlay() {
+        if audioRoute == .usbPCM, selectedMode != .wired {
+            phaseTitle = "USB PCM 需要先选择 USB 有线连接方式"; return
+        }
+        carPlay.audioRoute = audioRoute
+        guard let channel = UInt8(sourceChannel), channel > 0 else {
+            phaseTitle = "请输入有效的 Wi-Fi 信道，例如 36"; return
+        }
+        guard saveWiFiProfile() else { phaseTitle = wifiProfileStatus; return }
+        refreshNetwork()
+        log("projection_source_start trigger=\(lastProjectionTrigger) ssid_set=\(!hotspotSSID.isEmpty) address=\(localAddress.isEmpty ? "pending" : "ready")")
+        carPlay.start(ssid: hotspotSSID.trimmingCharacters(in: .whitespacesAndNewlines), password: hotspotPassword, channel: channel, backgroundEnabled: backgroundEnabled)
+        applyIdleTimer()
+    }
+
+    private func scheduleProjectionRetry(trigger: CarLifeProjectionTrigger, attempt: Int) {
+        projectionRetry?.cancel()
+        guard CarLifeLaunchPolicy.shouldWaitForWiFi(attempt: attempt, hasWiFiAddress: hasWiFiAddress) else {
+            phaseTitle = "等待手机 Wi-Fi 地址超时；请确认已加入车机 Wi-Fi"
+            log("projection_waiting trigger=\(trigger.rawValue) reason=wifi_timeout attempt=\(attempt)")
+            return
+        }
+        projectionRetryAttempt = attempt
+        phaseTitle = "等待手机 Wi-Fi 地址（\(attempt + 1)/\(CarLifeLaunchPolicy.maxWiFiWaitAttempts)）"
+        log("projection_waiting trigger=\(trigger.rawValue) reason=wifi_unavailable attempt=\(attempt + 1)")
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.connectWhenReady else { return }
+            self.refreshNetwork()
+            if self.hasWiFiAddress {
+                self.log("projection_wifi_ready trigger=\(trigger.rawValue) attempt=\(attempt + 1)")
+                self.startLocalCarPlay()
+            } else {
+                self.scheduleProjectionRetry(trigger: trigger, attempt: attempt + 1)
+            }
+        }
+        projectionRetry = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + CarLifeLaunchPolicy.wifiWaitInterval, execute: work)
+    }
+
+    private func cancelProjectionRetry() {
+        projectionRetry?.cancel()
+        projectionRetry = nil
+        projectionRetryAttempt = 0
+    }
+
+    private func handleAccessoryConnected(_ note: Notification) {
+        #if os(iOS)
+        let declared = declaredAccessoryProtocols
+        let reported = (note.userInfo?[EAAccessoryKey] as? EAAccessory)?.protocolStrings
+            ?? EAAccessoryManager.shared().connectedAccessories.flatMap(\.protocolStrings)
+        let matches = CarLifeAccessoryProtocols.matching(declared: declared, reported: reported)
+        log("accessory_wake event=attached matched=\(matches.count) protocols=\(reported)")
+        guard CarLifeLaunchPolicy.shouldAutoStartOnAccessory(
+            enabled: autoStartOnAccessory,
+            alreadyRunning: isRunning,
+            hasSavedWiFi: hasSavedWiFiProfile,
+            matchedProtocols: matches
+        ) else { return }
+        startProjection(trigger: .accessory)
+        #endif
+    }
+
+    @discardableResult
+    func saveWiFiProfile() -> Bool {
+        do {
+            guard let channel = UInt8(sourceChannel), channel > 0 else { throw CarLifeWiFiProfileError.invalidChannel }
+            let draft = try wifiStore.prepare(id: selectedWiFiProfileID, ssid: hotspotSSID, channel: channel)
+            let previousName = wifiStore.profiles.first { $0.id == draft.id }?.ssid
+            try WiFiCredentials.save(hotspotPassword, for: draft.ssid)
+            wifiStore.commit(draft)
+            wifiProfiles = wifiStore.profiles; selectedWiFiProfileID = draft.id
+            hotspotSSID = draft.ssid
+            if let previousName, previousName != draft.ssid { try? WiFiCredentials.forget(previousName) }
+            wifiProfileError = WiFiCredentials.isTemporary(for: draft.ssid)
+            wifiProfileStatus = wifiProfileError ? WiFiCredentials.temporaryNotice : "配置已保存，名称、密码和信道会在下次启动时恢复。"
+            log("wifi_profile_saved count=\(wifiProfiles.count) password_persistent=\(!wifiProfileError)")
+            return true
+        } catch {
+            wifiProfileError = true; wifiProfileStatus = "保存失败：\(error.localizedDescription)"; return false
+        }
+    }
+    func selectWiFiProfile(_ id: UUID) {
+        guard let profile = wifiStore.profiles.first(where: { $0.id == id }) else { return }
+        do {
+            let password = try WiFiCredentials.password(for: profile.ssid)
+            guard wifiStore.select(id) else { return }
+            selectedWiFiProfileID = id; hotspotSSID = profile.ssid; hotspotPassword = password ?? ""
+            sourceChannel = String(profile.channel); wifiProfileError = false
+            wifiProfileStatus = password == nil ? "已选择配置，请确认密码后保存。" : (carPlay.isActive ? "已选择配置，重新启动投屏后生效；当前连接保持。" : "已选择配置，可直接开始投屏。")
+        } catch { wifiProfileError = true; wifiProfileStatus = "读取密码失败，请解锁手机后重试。" }
+    }
+    func newWiFiProfile() {
+        selectedWiFiProfileID = nil; hotspotSSID = ""; hotspotPassword = ""; sourceChannel = "36"
+        wifiProfileError = false; wifiProfileStatus = "填写新网络后点保存。"
+    }
+    func deleteWiFiProfile() {
+        guard let id = selectedWiFiProfileID, let profile = wifiStore.profiles.first(where: { $0.id == id }) else { return }
+        do {
+            let next = wifiStore.profiles.first { $0.id != id }
+            let nextPassword = try next.flatMap { try WiFiCredentials.password(for: $0.ssid) }
+            try WiFiCredentials.forget(profile.ssid)
+            wifiStore.remove(id); wifiProfiles = wifiStore.profiles
+            if let next {
+                selectedWiFiProfileID = next.id; hotspotSSID = next.ssid
+                hotspotPassword = nextPassword ?? ""; sourceChannel = String(next.channel)
+            } else { newWiFiProfile() }
+            wifiProfileError = false; wifiProfileStatus = "已删除保存的配置，手机系统 Wi-Fi 不受影响。"
+            log("wifi_profile_deleted remaining=\(wifiProfiles.count)")
+        } catch { wifiProfileError = true; wifiProfileStatus = "删除密码失败，请解锁手机后重试。" }
+    }
+    func backgrounded() { carPlay.suspendLocalPreview() }
+    /// Leaving the foreground on a background-enabled run must not suspend the local preview
+    /// when the picture is being forwarded to the head unit: the bridge keeps decoding.
+    func backgroundedKeepingStream() {
+        foreground = false
+        guard isRunning else { carPlay.suspendLocalPreview(); return }
+        if !backgroundEnabled { backgroundEnabled = true }
+        carPlay.setBackgroundEnabled(true)
+        carPlay.suspendPreviewOnly()
+        log("local_preview_kept_alive background_keepalive=\(carPlay.backgroundIsRunning)")
+    }
+    func stopLocalCarPlay() {
+        cancelProjectionRetry()
+        connectWhenReady = false
+        stop()
+        carPlay.stop()
+        applyIdleTimer()
+    }
+
+    /// Restart the USB title window whenever the lyric line, route, width or link changes.
+    /// The full title stays in `mediaMetadata`; only the bytes sent to the head unit are windowed.
+    private func restartLyricMarquee() {
+        stopLyricMarquee()
+        guard audioRoute == .usbPCM, isRunning,
+              let metadata = mediaMetadata, !metadata.title.isEmpty else { return }
+        guard usbLyricScroll else {
+            wired?.sendMediaMetadata(metadata)
+            return
+        }
+        let marquee = CarLifeLyricMarquee(metadata.title, width: usbLyricWidth)
+        lyricMarquee = marquee
+        sendLyricWindow()
+        guard marquee.maxStart > 0 else { return }
+        let timer = Timer(timeInterval: CarLifeLyricMarquee.defaultInterval, repeats: true) {
+            [weak self] _ in
+            Task { @MainActor in self?.advanceLyricMarquee() }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        lyricTimer = timer
+        log("usb_lyric_marquee width=\(usbLyricWidth) chars=\(metadata.title.count) windows=\(marquee.maxStart + 1)")
+    }
+
+    private func stopLyricMarquee() {
+        lyricTimer?.invalidate()
+        lyricTimer = nil
+        lyricMarquee = nil
+        lyricPauseTicks = 0
+        lyricLastWindow = ""
+    }
+
+    private func sendLyricWindow() {
+        guard let metadata = mediaMetadata, let marquee = lyricMarquee else { return }
+        var value = metadata
+        value.title = marquee.current
+        guard value.title != lyricLastWindow else { return }
+        lyricLastWindow = value.title
+        wired?.sendMediaMetadata(value)
+    }
+
+    private func advanceLyricMarquee() {
+        guard var marquee = lyricMarquee, marquee.maxStart > 0 else { return }
+        if lyricPauseTicks > 0 {
+            lyricPauseTicks -= 1
+            return
+        }
+        marquee.advance()
+        lyricMarquee = marquee
+        if marquee.start == 0 { lyricPauseTicks = 3 }
+        sendLyricWindow()
+    }
+
+    private func stopVideo() { carPlay.bridge.stop() }
+
+    /// True while the wired accessory stream holds a live CarLife session.
+    private var wiredIsStreaming: Bool { accessoryStreaming }
+
+    // MARK: - Navigation forwarding
+
+    /// Describes the iPhone's current route without forwarding anything.
+    private func handleRoute(_ state: IAP2RouteState) {
+        if isRunning { forwardNavigationNow() }
+        guard let update = state.update else { return }
+        var parts: [String] = []
+        if let source = update.sourceName { parts.append("来源 \(source)") }
+        if let supports = update.sourceSupportsRouteGuidance {
+            parts.append(supports ? "该 App 支持路线引导" : "该 App 未提供路线引导")
+        }
+        if let road = update.currentRoadName { parts.append("当前 \(road)") }
+        if let distance = update.distanceToNextManeuver { parts.append("距下一路口 \(distance) m") }
+        if let maneuver = state.activeManeuver, let type = maneuver.type {
+            parts.append("机动 \(type.rawValue)")
+            if let kind = RouteGuidanceBridge.turnKind(for: type, drivingSide: maneuver.drivingSide) {
+                parts.append("→ CarLife \(kind.name)")
+            } else {
+                parts.append("→ 无安全映射，不转发")
+            }
+        }
+        if let destination = update.destinationName { parts.append("目的地 \(destination)") }
+        navigationDetail = parts.joined(separator: " · ")
+        // Name the exact reason nothing reaches the cluster, so one drive answers the question
+        // instead of leaving an empty cluster to be guessed at.
+        if let refusal = RouteGuidanceBridge.refusal(for: state) {
+            navigationRefusal = Self.describe(refusal)
+        } else {
+            navigationRefusal = ""
+        }
+        if navigationStreaming.isEmpty {
+            navigationStatus = update.sourceSupportsRouteGuidance == false
+                ? "当前导航 App 未向车机提供路线引导（非故障）"
+                : "已收到 iPhone 路线；车机尚未开始接收导航数据"
+        }
+    }
+
+    /// A user-facing explanation for each reason the bridge forwards nothing.
+    private static func describe(_ refusal: RouteGuidanceBridge.Refusal) -> String {
+        switch refusal {
+        case .noRouteYet:
+            return "等待 iPhone 发来路线"
+        case .staleRoute:
+            return "路线已停止更新（超过 \(Int(IAP2RouteState.staleRouteSeconds)) 秒），仪表已清除"
+        case .sourceProvidesNoGuidance:
+            return "当前导航 App 未提供路线引导（非故障；Apple 地图会提供，部分 App 不提供）"
+        case .routeEnded:
+            return "路线已结束"
+        case .noManeuverYet:
+            return "路线已收到，但还没有机动点详情"
+        case .emptyListPastGrace:
+            return "机动列表持续为空（重新规划中），仪表已清除"
+        case .unmappedManeuverType(let raw):
+            return "机动类型 \(raw) 没有安全的 CarLife 箭头映射，不转发（箭头画错比不画更糟）"
+        case .rejectedByEncoder:
+            return "引导信息未通过编码校验（道路名过长或数值非法）"
+        }
+    }
+
+    /// Every refusal message, for the DEBUG layout check.
+    static var refusalPreviews: [String] {
+        [
+            .noRouteYet, .staleRoute, .sourceProvidesNoGuidance, .routeEnded,
+            .noManeuverYet, .emptyListPastGrace, .unmappedManeuverType(8),
+            .unmappedManeuverType(51), .rejectedByEncoder,
+        ].map(describe)
+    }
+
+    /// Sends the current guidance point once per second while the head unit streams.
+    private func startNavigationForwarding() {
+        guard navigationTimer == nil else { return }
+        let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.forwardNavigationNow() }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        navigationTimer = timer
+        forwardNavigationNow()
+    }
+
+    private func stopNavigationForwarding() {
+        navigationTimer?.invalidate(); navigationTimer = nil
+    }
+
+    private func forwardNavigationNow() {
+        guard isRunning else { return }
+        let active = forwardNavigation && RouteGuidanceBridge.navigationIsActive(from: carPlay.routeState)
+        guard forwardNavigation else {
+            wired?.setNavigationActive(false)
+            lastForwardedTurn = nil
+            return
+        }
+        let diagnostic = "source_active=\(active) hu_started=\(!navigationStreaming.isEmpty) transport=\(videoTransport?.rawValue ?? "none") refusal=\(RouteGuidanceBridge.refusal(for: carPlay.routeState).map { String(describing: $0) } ?? "none")"
+        if diagnostic != lastNavigationDiagnostic {
+            lastNavigationDiagnostic = diagnostic
+            log("navigation_pipeline \(diagnostic)")
+        }
+        guard var info = RouteGuidanceBridge.nextTurn(from: carPlay.routeState) else {
+            if active {
+                // A route is still running but has no maneuver yet. Keep the navigation module
+                // alive; there is nothing to hide.
+                wired?.setNavigationActive(true)
+            } else {
+                // Session owns the wire order: hide the last card first, then MODULE_STATUS
+                // stop. Sending stop first lets the head unit discard the hide and keep the
+                // final route on the cluster.
+                wired?.setNavigationActive(false)
+                lastForwardedTurn = nil
+            }
+            // A route can go stale without any new message arriving, so the reason is refreshed
+            // on the same timer rather than only when 0x5201 lands.
+            if let refusal = RouteGuidanceBridge.refusal(for: carPlay.routeState) {
+                let text = Self.describe(refusal)
+                if text != navigationRefusal { navigationRefusal = text }
+            }
+            return
+        }
+        wired?.setNavigationActive(active)
+        if !navigationRefusal.isEmpty { navigationRefusal = "" }
+        info.action = lastForwardedTurn == nil || lastForwardedTurn?.action == .hide ? .show : .update
+        guard info != lastForwardedTurn || now() - lastNavigationSentAt >= 2 else { return }
+        sendNavigation(info)
+    }
+
+    @discardableResult
+    private func sendNavigation(_ info: CarLifeNextTurnInfo) -> Bool {
+        if navigationFocusNudge, info.action == .show, lastForwardedTurn == nil {
+            let nudged: Bool
+            switch videoTransport {
+            case .wired: nudged = wired?.nudgeNavigationFocus() ?? false
+            case .wireless: nudged = server?.nudgeNavigationFocus() ?? false
+            case nil: nudged = false
+            }
+            log("navi_focus_nudge transport=\(videoTransport?.rawValue ?? "none") sent=\(nudged)")
+        }
+        let sent: Bool
+        switch videoTransport {
+        case .wired: sent = wired?.sendNextTurn(info) ?? false
+        case .wireless: sent = server?.sendNextTurn(info) ?? false
+        case nil: return false
+        }
+        guard sent else {
+            log("navi_send_failed action=\(info.action.rawValue) transport=\(videoTransport?.rawValue ?? "none") hu_started=\(!navigationStreaming.isEmpty)")
+            return false
+        }
+        lastForwardedTurn = info
+        lastNavigationSentAt = now()
+        navigationForwarded += 1
+        log("navi_forwarded action=\(info.action.rawValue) turn=\(info.turn.code) road=\(info.roadName) remain=\(info.remainDistance)m total=\(info.totalDistance)m count=\(navigationForwarded)")
+        return true
+    }
+    private func startEncoding() {
+        guard width > 0, height > 0, carPlay.isReady else { return }
+        // Bind the negotiated link once. Per-frame main-actor tasks used to form an unbounded
+        // queue before USB's own bounded gate, then catch up when the app became active again.
+        // Bridge.stop invalidates its generation; stopped links also reject submissions.
+        let send: (Data, Bool) -> Void
+        switch videoTransport {
+        case .wired:
+            guard let link = wired else { return }
+            send = { [weak link] bytes, keyframe in link?.sendVideo(accessUnit: bytes, keyframe: keyframe) }
+        case .wireless:
+            guard let link = server else { return }
+            send = { [weak link] bytes, keyframe in link?.sendVideo(accessUnit: bytes, keyframe: keyframe) }
+        case nil: return
+        }
+        carPlay.bridge.start(width: width, height: height, fps: fps) { frame in
+            guard let bytes = frame.annexBAccessUnit() else { return }
+            send(bytes, frame.keyFrame)
+        }
+        // Counters advance only via videoWritten, after transport writes complete.
+    }
+
+    var routingFileURL: URL {
+        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("CarPlay-Shadowrocket-merge.txt")
+    }
+    func generateRoutingFragment() {
+        refreshNetwork()
+        do {
+            let target = targetAddress.trimmingCharacters(in: .whitespacesAndNewlines)
+            let car = target.isEmpty ? (gatewayAddress.isEmpty ? nil : gatewayAddress) : target
+            let rules = try CarLifeLocalRouting(phoneAddress: localAddress, headUnitAddress: car)
+            routingFragment = rules.fragment
+            try routingFragment.write(to: routingFileURL, atomically: true, encoding: .utf8)
+            routingStatus = "已生成 \(rules.addresses.count) 个精确地址及本机／mDNS 旁路。合并后在小火箭重连，再测试代理与 CarPlay 同时运行。"
+            log("proxy_fragment_generated host_count=\(rules.addresses.count) full_profile_replaced=false")
+        } catch {
+            routingFragment = ""
+            routingStatus = "请先加入 Wi-Fi；车机 IP 留空或填真实局域网地址，再重新生成。"
+        }
+    }
+    func copyRoutingFragment() {
+        generateRoutingFragment()
+        guard !routingFragment.isEmpty else { return }
+        UIPasteboard.general.string = routingFragment
+        routingStatus = "分流片段已复制。只合并对应字段，不把此片段当成完整公司配置导入。"
+    }
+
+    func joinHotspot() {
+        let ssid = hotspotSSID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !ssid.isEmpty else { hotspotStatus = "请先填写热点名称或到设置手动加入"; return }
+        hotspotStatus = "正在加入…"
+        Task { @MainActor in
+            do {
+                try await CarLifeHotspot.join(ssid: ssid, password: hotspotPassword, band: hotspotBand)
+                hotspotStatus = "热点配置已提交，请确认 Wi-Fi 地址"; hotspotNeedsManualJoin = false
+                refreshNetwork()
+            } catch let error as CarLifeHotspotError {
+                hotspotStatus = error.message; hotspotNeedsManualJoin = error.isEntitlementProblem
+            } catch { hotspotStatus = "请到设置手动加入热点：\(error)"; hotspotNeedsManualJoin = true }
+        }
+    }
+    func leaveHotspot() { CarLifeHotspot.disconnect(ssid: hotspotSSID); hotspotStatus = "热点配置已移除" }
+    func openWiFiSettings() {
+        // This supported URL opens the app's settings; iOS has no public Wi-Fi deep link.
+        guard let url = URL(string: UIApplication.openSettingsURLString) else { return }
+        UIApplication.shared.open(url)
+    }
+    private func refreshLiveNumbers() {
+        guard foreground else { return }
+        uiTick += 1
+        if diagnosticsVisible { stats = telemetry.snapshot() }
+        applyPreviewPolicy()
+        if uiTick % 15 == 0 { refreshNetwork() }
+    }
+    func setSettingsVisible(_ value: Bool) { settingsVisible = value; applyPreviewPolicy() }
+    func setDiagnosticsVisible(_ value: Bool) {
+        diagnosticsVisible = value
+        logs = value ? fileLog.tail(limit: 100) : []
+        if value { stats = telemetry.snapshot() }
+    }
+    func showTemporaryPreview() {
+        temporaryPreviewUntil = now() + 30
+        carPlay.showPreview()
+    }
+    private func applyPreviewPolicy() {
+        guard carPlay.isActive, foreground else { return }
+        if settingsVisible || (economyMode && status.state == .streaming && now() >= temporaryPreviewUntil) {
+            carPlay.suspendPreviewOnly()
+        } else if carPlay.previewIsPaused { carPlay.showPreview() }
+    }
+    var logFileURL: URL { fileLog.flush(); return fileLog.fileURL }
+
+    /// Clears the on-screen list and the file together, then records one marker line.
+    ///
+    /// Clearing both matters: the relaunch restore reads the file, so clearing only the screen
+    /// would bring the old run back on the next launch. The marker proves the clear happened and
+    /// gives the next log a starting point.
+    func clearLogs() {
+        fileLog.reset()
+        logs.removeAll()
+        log("log_cleared_by_user")
+    }
+
+    private func log(_ line: String) {
+        guard diagnosticPolicy.accepts(line, at: now()) else { return }
+        let stamp = Self.formatter.string(from: Date())
+        let text = "[\(stamp)] \(line)"
+        let urgent = line.contains("_error") || line.contains("_failed") || line.contains("session_end")
+        fileLog.append(text, urgent: urgent)
+        // No @Published mutation per log line. The diagnostics page loads a snapshot on entry.
+    }
+    private static let formatter: DateFormatter = {
+        let result = DateFormatter()
+        result.locale = Locale(identifier: "en_US_POSIX")
+        result.calendar = Calendar(identifier: .gregorian)
+        result.timeZone = .current
+        result.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        return result
+    }()
+}
+
+/// One observer per connection generation and per transport; old delegates never update a new
+/// mode's state. Wired mode runs two transports at once, so each event carries its origin and
+/// the model routes the picture to the link that actually negotiated it.
+private final class ProbeTransportObserver: CarLifeServerDelegate {
+    enum Event {
+        case status(CarLifeStatus), log(String)
+        case discovery(CarLifeDiscoveryProgress)
+        case negotiate(Int, Int, Int, Int, Int)
+        case touch(CarLifeTouchEvent), key(CarLifeKey), keyframe, videoWritten(Int)
+        case features([CarLifeReceiverFeature])
+        case dataSubscription([CarLifeDataModule])
+        case dataSubscriptionChange(Bool, [CarLifeDataModule])
+    }
+    let origin: CarLifeConnectionMode
+    private let receive: (Event) -> Void
+    init(origin: CarLifeConnectionMode, _ receive: @escaping (Event) -> Void) {
+        self.origin = origin
+        self.receive = receive
+    }
+    func serverDidUpdate(status: CarLifeStatus) { receive(.status(status)) }
+    func serverDidLog(_ line: String) { receive(.log(line)) }
+    func serverDidUpdateDiscovery(_ progress: CarLifeDiscoveryProgress) { receive(.discovery(progress)) }
+    func serverDidNegotiate(width: Int, height: Int, fps: Int, frameWidth: Int, frameHeight: Int) {
+        receive(.negotiate(width, height, fps, frameWidth, frameHeight))
+    }
+    func serverDidTouch(_ event: CarLifeTouchEvent) { receive(.touch(event)) }
+    func serverDidReceiveFeatures(_ features: [CarLifeReceiverFeature]) { receive(.features(features)) }
+    func serverDidRequestDataSubscription(_ modules: [CarLifeDataModule]) {
+        receive(.dataSubscription(modules))
+    }
+    func serverDidChangeDataSubscription(started: Bool, modules: [CarLifeDataModule]) {
+        receive(.dataSubscriptionChange(started, modules))
+    }
+    func serverDidKey(_ key: CarLifeKey) { receive(.key(key)) }
+    func serverRequestsKeyframe() { receive(.keyframe) }
+    func serverDidSendVideo(bytes: Int) { receive(.videoWritten(bytes)) }
+}

@@ -1,0 +1,355 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Minimal local receiver, adapted from CarWithin NativeReceiver (see ThirdParty/CarWithin).
+import Foundation
+import AVFoundation
+import Network
+
+/// Only the current phone may connect. Every socket/session mutation is queue-confined.
+final class LocalNativeReceiver {
+    var onUSBAudio: ((CarPlayPCMDescriptor, AVAudioPCMBuffer, UInt64) -> Void)?
+    var onUSBAudioEnd: ((UUID) -> Void)?
+    /// A defunct listener is rebuilt in place; only an exhausted budget stops the run.
+    private let queue = DispatchQueue(label: "xingge.carplay.receiver")
+    private var listener: NWListener?
+    private var sessions: [UUID: Session] = [:]
+    private var credentials: AirPlayCredentials?
+    /// The port iOS was told to use. A rebuild that keeps it needs no new accessory handshake.
+    private var listeningPort: UInt16?
+    private var listenerRecovery = CarLifeListenerRecovery()
+    private var rebuildToken = UUID()
+    /// Retained so a foreground revival can rebuild a listener iOS tore down while suspended.
+    private var lastConfiguration: ReceiverConfiguration?
+    private var lastIdentity: AccessoryIdentity?
+    private var generation = UUID()
+    private var touchSlots = TouchSlots(count: CarPlayInfo.touchContacts)
+    private var dimensions = (1280, 720)
+    private var lastKeyframeRequest = -Double.infinity
+    private var rejectedPeerCount = 0
+    var onLog: ((String) -> Void)?
+    var onListening: ((UInt16) -> Void)?
+    var onControlConnected: (() -> Void)?
+    var onVideo: ((Data, VideoCodec) -> Void)? // receiver queue, never the main queue
+    /// A structured stop reason. The source decides whether to restart; the receiver never does.
+    var onStopReason: ((CarLifeSourceStopReason) -> Void)?
+
+    private final class Session {
+        let connection: NWConnection
+        let verifiedStreams = CarPlayMediaSession.VerifiedMediaStreams()
+        var parser = RTSPParser()
+        var authenticated = false
+        let setup: PairSetup
+        let verify: PairVerify
+        var cipher: ControlCipher?
+        var media: CarPlayMediaSession?
+        let peer: String
+        init(_ connection: NWConnection, peer: String, credentials: AirPlayCredentials) {
+            self.connection = connection; self.peer = peer
+            setup = PairSetup(identifier: credentials.identifier, signingKey: credentials.signingKey) {
+                try credentials.saveController($0, key: $1)
+            }
+            verify = PairVerify(identifier: credentials.identifier, signingKey: credentials.signingKey) {
+                try? credentials.controller($0)
+            }
+        }
+    }
+    func start(configuration: ReceiverConfiguration, identity: AccessoryIdentity) {
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.stopOnQueue(); self.dimensions = (configuration.width, configuration.height)
+            // A preferred port is NOT an advertised port. stopOnQueue() cleared listeningPort:
+            // keep it nil until .ready so the FIRST listener always starts the accessory probe.
+            // Pre-filling it with 7000 suppressed onListening on every normal 0.7.4 start.
+            self.listenerRecovery.reset()
+            self.lastConfiguration = configuration; self.lastIdentity = identity
+            do {
+                self.credentials = try AirPlayCredentials()
+                try self.listen(configuration, identity: identity, port: configuration.port)
+            } catch { self.report(.startFailed(error.localizedDescription)) }
+        }
+    }
+    private func listen(_ config: ReceiverConfiguration, identity: AccessoryIdentity, port: UInt16?) throws {
+        let run = generation
+        // Preserve the upstream dual-stack listening/Bonjour publication behavior.
+        // Accept policy below still admits only this phone's current IPv4/loopback peer.
+        let candidate = try NWListener(using: .tcp, on: port.flatMap(NWEndpoint.Port.init(rawValue:)) ?? .any)
+        guard let credentials else { throw ProtocolError.malformed("CarPlay receiver identity missing") }
+        let txt = try CarPlayBonjourAdvertisement.record(deviceID: config.deviceID,
+            features: CarPlayInfo.features(audio: config.audioEnabled), identifier: credentials.identifier,
+            publicKey: credentials.signingKey.publicKey.rawRepresentation)
+        candidate.service = NWListener.Service(name: config.name, type: CarPlayBonjourAdvertisement.serviceType, txtRecord: NWTXTRecord(txt))
+        candidate.serviceRegistrationUpdateHandler = { [weak self] change in
+            self?.log("carplay_bonjour_registration \(change)")
+        }
+        // Capture callbacks, not their mutable slots, so an old ready event cannot start a new probe.
+        let listening = onListening, connected = onControlConnected
+        listener = candidate
+        candidate.stateUpdateHandler = { [weak self, weak candidate] state in
+            guard let self, let candidate, self.generation == run, self.listener === candidate else { return }
+            switch state {
+            case .ready:
+                // A replaced listener must not report readiness for the run that replaced it.
+                guard self.listener === candidate else { return }
+                guard let actual = candidate.port?.rawValue else { self.report(.listenerPortMissing); return }
+                self.log("carplay_listening address=\(config.address) port=\(actual)")
+                // First readiness always announces the actual bound port. Only a subsequent
+                // readiness for an already-advertised port may suppress the duplicate probe.
+                let initial = self.listeningPort == nil
+                let changed = self.listeningPort != actual
+                self.listeningPort = actual
+                if changed {
+                    self.log("carplay_listener_advertise initial=\(initial) port=\(actual)")
+                    DispatchQueue.main.async { listening?(actual) }
+                }
+                else { self.log("carplay_listener_recovered port=\(actual)") }
+            case .failed(let error):
+                // A listener that was already cancelled can still report `.failed`. Treating
+                // that as a real failure tore down whatever session had started since, which
+                // is what produced "本机监听失败：DefunctConnection" right after a normal stop.
+                guard self.listener === candidate else { return }
+                if port != nil, case .posix(.EADDRINUSE) = error {
+                    candidate.cancel(); self.listener = nil
+                    do { try self.listen(config, identity: identity, port: nil) }
+                    catch { self.report(.listenerFailed(error.localizedDescription)) }
+                } else {
+                    // -65569 DefunctConnection arrives when iOS suspends or re-routes the app.
+                    // Rebuilding keeps every established CarPlay socket alive.
+                    self.lostListener(detail: error.localizedDescription,
+                                      config: config, identity: identity, port: port)
+                }
+            case .waiting(let error): self.log("carplay_listener_waiting \(error)")
+            default: break
+            }
+        }
+        candidate.newConnectionHandler = { [weak self, weak candidate] connection in
+            guard let self, self.generation == run, self.listener === candidate,
+                  let credentials = self.credentials, self.sessions.count < 4,
+                  case .hostPort(let host, _) = connection.endpoint else { connection.cancel(); return }
+            let peer = String(describing: host)
+            // Accept every current Wi-Fi address of this phone, not only the one captured at
+            // start: a roam or a hotspot re-assignment changes it without ending the session.
+            let allowed = Set([config.address, "127.0.0.1"]
+                              + ReceiverConfiguration.localIPv4Addresses(interface: "en0"))
+            guard allowed.contains(peer) else {
+                self.rejectedPeerCount += 1
+                if self.rejectedPeerCount <= 3 || self.rejectedPeerCount % 10 == 0 {
+                    self.log("carplay_peer_rejected peer=\(peer) reason=not_current_phone count=\(self.rejectedPeerCount)")
+                }
+                connection.cancel(); return
+            }
+            let id = UUID(), session = Session(connection, peer: peer, credentials: credentials)
+            self.sessions[id] = session
+            connection.stateUpdateHandler = { [weak self, weak session] state in
+                guard let self, let session, self.generation == run, self.sessions[id] === session else { return }
+                switch state {
+                case .ready:
+                    self.log("carplay_control_connected")
+                    DispatchQueue.main.async { connected?() }
+                    self.receive(id, session: session, config: config, identity: identity, run: run)
+                case .failed, .cancelled: self.close(id, session: session)
+                default: break
+                }
+            }
+            connection.start(queue: self.queue)
+        }
+        candidate.start(queue: queue)
+    }
+    private func receive(_ id: UUID, session: Session, config: ReceiverConfiguration, identity: AccessoryIdentity, run: UUID) {
+        session.connection.receive(minimumIncompleteLength: 1, maximumLength: 32768) { [weak self, weak session] data, _, done, error in
+            guard let self, let session, self.generation == run, self.sessions[id] === session else { return }
+            do {
+                if let data, !data.isEmpty {
+                    var input = data
+                    while true {
+                        let plain = try session.cipher?.receive(input) ?? input
+                        guard let request = try session.parser.append(plain, maximumRequests: 1).first else { break }
+                        self.log("carplay_rtsp \(request.method) \(request.target.prefix(80)) bytes=\(request.body.count)")
+                        let response = try self.respond(request, session: session, config: config, identity: identity, run: run)
+                        let encoded = response.encoded(for: request)
+                        let wire = try session.cipher?.encrypt(encoded) ?? encoded
+                        session.connection.send(content: wire, completion: .contentProcessed { error in
+                            if error != nil { session.connection.cancel() }
+                        })
+                        input = Data()
+                        if session.cipher == nil, let keys = session.verify.keys {
+                            // M4 is sent in plaintext; any pipelined following bytes are encrypted.
+                            session.cipher = ControlCipher(readKey: keys.read, writeKey: keys.write)
+                            input = session.parser.takeBufferedData()
+                            self.log("carplay_pair_verify_accepted")
+                        }
+                    }
+                }
+                if done || error != nil { self.close(id, session: session) }
+                else { self.receive(id, session: session, config: config, identity: identity, run: run) }
+            } catch {
+                self.log("carplay_control_error \(error.localizedDescription)")
+                self.close(id, session: session)
+            }
+        }
+    }
+    private func respond(_ request: RTSPRequest, session: Session, config: ReceiverConfiguration, identity: AccessoryIdentity, run: UUID) throws -> RTSPResponse {
+        switch (request.method, request.target.components(separatedBy: "?")[0]) {
+        case ("OPTIONS", _): return RTSPResponse()
+        case ("GET", "/info"), ("POST", "/info"):
+            return RTSPResponse(body: try PropertyListSerialization.data(fromPropertyList: CarPlayInfo.build(config), format: .binary, options: 0), contentType: "application/x-apple-binary-plist")
+        case ("POST", "/auth-setup"):
+            let body = try MFiSAP.respond(to: request.body, identity: identity)
+            session.authenticated = true
+            return RTSPResponse(body: body)
+        case ("POST", "/pair-setup"):
+            guard session.cipher == nil else { throw ProtocolError.malformed("pair-setup 状态无效") }
+            return RTSPResponse(body: try session.setup.handle(request.body), contentType: "application/pairing+tlv8")
+        case ("POST", "/pair-verify"):
+            guard session.cipher == nil else { throw ProtocolError.malformed("pair-verify 状态无效") }
+            return RTSPResponse(body: try session.verify.handle(request.body), contentType: "application/pairing+tlv8")
+        case ("SETUP", _):
+            guard session.cipher != nil, session.authenticated, let secret = session.verify.mediaSecret else {
+                throw ProtocolError.malformed("会话通过验证前收到 SETUP")
+            }
+            if session.media == nil {
+                let media = CarPlayMediaSession(queue: queue, secret: secret, peerAddress: session.peer,
+                    audioEnabled: config.audioEnabled, hevc: false, verifiedStreams: session.verifiedStreams)
+                session.media = media
+                media.onUSBAudio = config.audioEnabled ? onUSBAudio : nil
+                media.onUSBAudioEnd = config.audioEnabled ? onUSBAudioEnd : nil
+                media.onLog = { [weak self] in self?.log($0) }
+                media.onVideo = { [weak self, weak session, weak media] data, codec in
+                    guard let self, let session, let media, self.generation == run, session.media === media else { return }
+                    self.onVideo?(data, codec)
+                }
+                media.onVideoSourceState = { [weak self] _, active in
+                    if !active { DispatchQueue.main.async { [weak self] in self?.onStopReason?(.videoEnded) } }
+                }
+            }
+            do { return RTSPResponse(body: try session.media!.setup(request.body), contentType: "application/x-apple-binary-plist") }
+            catch is CarPlayMediaSession.VerifiedMediaStreams.Refusal { return RTSPResponse(status: 455, reason: "Method Not Valid in This State") }
+        case ("RECORD", _):
+            guard session.media != nil else { throw ProtocolError.malformed("SETUP 前收到 RECORD") }
+            self.log("carplay_record_accepted waiting_real_video")
+            return RTSPResponse()
+        case ("POST", "/feedback"):
+            if let data = try session.media?.feedback() { return RTSPResponse(body: data, contentType: "application/x-apple-binary-plist") }
+            return RTSPResponse()
+        case ("POST", "/command"):
+            guard session.cipher != nil else { throw ProtocolError.malformed("验证前收到 command") }
+            return RTSPResponse()
+        case ("TEARDOWN", _):
+            if try session.media?.teardown(request.body) == true {
+                session.media = nil
+                DispatchQueue.main.async { [weak self] in self?.onStopReason?(.videoEnded) }
+            }
+            return RTSPResponse()
+        default: return RTSPResponse(status: 501, reason: "Not Implemented")
+        }
+    }
+    func touches(source: String, _ points: [TouchPoint]) {
+        queue.async { [weak self] in
+            guard let self else { return }
+            let contacts = self.touchSlots.update(source: source, points: points).map {
+                CarPlayInfo.TouchContact(slot: $0.slot,
+                    x: UInt16(clamping: Int((min(max($0.x, 0), 1) * Double(self.dimensions.0 - 1)).rounded())),
+                    y: UInt16(clamping: Int((min(max($0.y, 0), 1) * Double(self.dimensions.1 - 1)).rounded())), down: $0.down)
+            }
+            guard !contacts.isEmpty else { return }
+            for session in self.sessions.values { session.media?.touch(contacts) }
+        }
+    }
+    func press(_ control: CarPlayControl) {
+        queue.async { [weak self] in
+            guard let self else { return }
+            for session in self.sessions.values {
+                guard let media = session.media else { continue }
+                switch control {
+                case .home: media.pressHID(CarPlayInfo.HID.knob, CarPlayInfo.knobReport(home: true), release: CarPlayInfo.knobReport())
+                case .back: media.pressHID(CarPlayInfo.HID.knob, CarPlayInfo.knobReport(back: true), release: CarPlayInfo.knobReport())
+                case .select: media.pressHID(CarPlayInfo.HID.knob, CarPlayInfo.knobReport(select: true), release: CarPlayInfo.knobReport())
+                case .knobPrevious: media.pressHID(CarPlayInfo.HID.knob, CarPlayInfo.knobReport(wheel: -1), release: CarPlayInfo.knobReport())
+                case .knobNext: media.pressHID(CarPlayInfo.HID.knob, CarPlayInfo.knobReport(wheel: 1), release: CarPlayInfo.knobReport())
+                case .previous: media.pressHID(CarPlayInfo.HID.media, Data([CarPlayInfo.MediaKey.previous.rawValue]), release: Data([0]))
+                case .playPause: media.pressHID(CarPlayInfo.HID.media, Data([CarPlayInfo.MediaKey.playPause.rawValue]), release: Data([0]))
+                case .next: media.pressHID(CarPlayInfo.HID.media, Data([CarPlayInfo.MediaKey.next.rawValue]), release: Data([0]))
+                case .siri: media.requestSiri()
+                case .hookSwitch: media.pressHID(CarPlayInfo.HID.telephony, Data([1]), release: Data([0]))
+                }
+            }
+        }
+    }
+    func requestKeyFrame() {
+        queue.async { [weak self] in
+            guard let self else { return }
+            let now = ProcessInfo.processInfo.systemUptime
+            guard now - self.lastKeyframeRequest >= 0.2 else { return }
+            self.lastKeyframeRequest = now
+            for session in self.sessions.values { _ = session.media?.requestKeyFrame() }
+        }
+    }
+    func stop() { queue.async { [weak self] in self?.stopOnQueue() } }
+    /// Called when the app returns to the foreground.
+    ///
+    /// iOS can tear a listener down while the process is suspended without ever delivering its
+    /// `.failed` callback, so waiting for that callback is not enough: a dead or missing
+    /// listener is rebuilt here, keeping every established CarPlay socket.
+    func reviveIfNeeded() {
+        queue.async { [weak self] in
+            guard let self, let config = self.lastConfiguration, let identity = self.lastIdentity else { return }
+            let dead: Bool
+            switch self.listener?.state {
+            case .none, .some(.failed), .some(.cancelled): dead = true
+            // .setup is still starting, not dead. A foreground event immediately after Start
+            // must not cancel/replace that listener before its first .ready callback arrives.
+            default: dead = false
+            }
+            guard dead else { return }
+            self.log("carplay_listener_revive state=\(String(describing: self.listener?.state))")
+            self.listener?.cancel(); self.listener = nil
+            do { try self.listen(config, identity: identity, port: self.listeningPort) }
+            catch { self.report(.listenerFailed("前台重建失败：\(error.localizedDescription)")) }
+        }
+    }
+    private func close(_ id: UUID, session: Session) {
+        guard sessions[id] === session else { return }
+        let hadMedia = session.media != nil
+        session.media?.stop(); session.connection.cancel(); sessions.removeValue(forKey: id)
+        touchSlots.reset()
+        if hadMedia {
+            DispatchQueue.main.async { [weak self] in self?.onStopReason?(.videoEnded) }
+        } else if sessions.isEmpty {
+            // No media ever started on this control connection: iOS needs a fresh accessory
+            // handshake, so the source must rebuild the whole run instead of waiting.
+            DispatchQueue.main.async { [weak self] in self?.onStopReason?(.controlClosed) }
+        }
+    }
+    /// Rebuilds the listener in place. Established CarPlay sockets survive, so a defunct
+    /// listener no longer costs the user a new "连接 CarPlay 车载" prompt.
+    private func lostListener(detail: String, config: ReceiverConfiguration,
+                              identity: AccessoryIdentity, port: UInt16?) {
+        listener?.cancel(); listener = nil
+        guard let delay = listenerRecovery.next() else {
+            log("carplay_listener_lost detail=\(detail) rebuild=exhausted")
+            report(.listenerFailed(detail))
+            return
+        }
+        log("carplay_listener_lost detail=\(detail) rebuild=\(listenerRecovery.rebuilds)/\(CarLifeListenerRecovery.maxRebuilds) delay=\(delay)")
+        let token = rebuildToken
+        queue.asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self, self.rebuildToken == token, self.listener == nil else { return }
+            do { try self.listen(config, identity: identity, port: port) }
+            catch {
+                self.report(.listenerFailed("\(detail)；重建失败：\(error.localizedDescription)"))
+            }
+        }
+    }
+    private func stopOnQueue() {
+        generation = UUID(); rebuildToken = UUID(); rejectedPeerCount = 0
+        listener?.cancel(); listener = nil
+        listeningPort = nil; listenerRecovery.reset()
+        lastConfiguration = nil; lastIdentity = nil
+        for session in sessions.values { session.media?.stop(); session.connection.cancel() }
+        sessions.removeAll(); credentials = nil; touchSlots.reset()
+    }
+    private func report(_ reason: CarLifeSourceStopReason) {
+        stopOnQueue()
+        log("carplay_receiver_stop reason=\(CarLifeSourceRecoveryPolicy.describe(reason))")
+        DispatchQueue.main.async { [weak self] in self?.onStopReason?(reason) }
+    }
+    private func log(_ message: String) { DispatchQueue.main.async { [weak self] in self?.onLog?(message) } }
+}
