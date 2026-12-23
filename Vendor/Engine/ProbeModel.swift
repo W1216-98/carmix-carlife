@@ -1254,6 +1254,12 @@ final class ProbeModel: NSObject, ObservableObject {
     /// 之前只有「详细日志」开关被拨动时才填 logs，平时打开永远是空的。
     func refreshLogSnapshot() { fileLog.flush(); logs = fileLog.tail(limit: 400) }
 
+    /// 一键复制日志用：直接读文件内容，不经过分享面板（分享运行中的日志文件会闪退）。
+    func logText() -> String {
+        fileLog.flush()
+        return (try? String(contentsOf: fileLog.fileURL, encoding: .utf8)) ?? ""
+    }
+
     /// Clears the on-screen list and the file together, then records one marker line.
     ///
     /// Clearing both matters: the relaunch restore reads the file, so clearing only the screen

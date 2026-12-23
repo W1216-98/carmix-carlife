@@ -273,14 +273,16 @@ struct HomeView: View {
         if isLocal || store.target == .browser {
             if engine.carPlay.isActive {
                 BrowserCast.shared.stop()
+                BrowserCast.shared.stateProvider = nil
                 engine.carPlay.stop()
             } else {
+                // 声音路由必须先设好再起画面，否则本机 CarPlay 会话可能握不上、一帧都不出。
+                engine.carPlay.audioRoute = engine.audioRoute
                 engine.carPlay.start(ssid: engine.hotspotSSID, password: engine.hotspotPassword, channel: 36, backgroundEnabled: true)
                 if store.target == .browser {
                     engine.refreshNetwork()
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
-                        BrowserCast.shared.start(surface: engine.carPlay.surface)
-                    }
+                    // 等本机画面真的出帧再开 8080，不然网页只能一直转「重连中」。
+                    waitForPictureThenCast(attempt: 0)
                 }
             }
             return
@@ -304,6 +306,30 @@ struct HomeView: View {
             return
         }
         engine.startProjection()
+    }
+
+    /// 浏览器输出：本机画面出帧后才启动网页服务；30 秒还没画面就明确报错，不假装开启。
+    private func waitForPictureThenCast(attempt: Int) {
+        guard store.target == .browser else { return }
+        if engine.carPlay.isReady && engine.carPlay.frames > 0 {
+            BrowserCast.shared.stateProvider = { [weak engine] in
+                guard let engine else { return [:] }
+                return [
+                    "ready": engine.carPlay.isReady,
+                    "frames": engine.carPlay.frames,
+                    "status": engine.carPlay.status.isEmpty ? engine.statusTitle : engine.carPlay.status
+                ]
+            }
+            BrowserCast.shared.start(surface: engine.carPlay.surface)
+            return
+        }
+        guard attempt < 60 else {
+            alertText = "本机 CarPlay 30 秒内没出画面，网页才开不起来。先回「手机镜像」确认画面能出来，再来开浏览器输出。"
+            return
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+            waitForPictureThenCast(attempt: attempt + 1)
+        }
     }
 
     private func route(_ target: OutputTarget) {

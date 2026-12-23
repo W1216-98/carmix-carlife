@@ -23,6 +23,9 @@ final class BrowserCast: ObservableObject {
     private var timer: Timer?
     private let ciContext = CIContext(options: [.cacheIntermediates: false])
 
+    /// 首页给的实时状态，网页用来说明「为什么现在是黑的」。
+    var stateProvider: (() -> [String: Any])?
+
     func start(surface: H264Surface, port: UInt16 = 8080) {
         guard !isRunning else { return }
         self.surface = surface
@@ -142,6 +145,13 @@ final class BrowserCast: ObservableObject {
     }
 
     private func route(path: String, on connection: NWConnection) {
+        if path.hasPrefix("/state") {
+            let payload = stateProvider?() ?? [:]
+            let body = (try? JSONSerialization.data(withJSONObject: payload)).flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
+            let response = "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: \(body.utf8.count)\r\nConnection: close\r\n\r\n\(body)"
+            connection.send(content: response.data(using: .utf8), completion: .contentProcessed { _ in connection.cancel() })
+            return
+        }
         if path.hasPrefix("/stream") {
             let header = "HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary=frame\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
             connection.send(content: header.data(using: .utf8), completion: .contentProcessed { _ in })
@@ -224,7 +234,16 @@ final class BrowserCast: ObservableObject {
       img.addEventListener('pointerdown',e=>{e.preventDefault();const [x,y]=pos(e);send(x,y,1)});
       img.addEventListener('pointerup',e=>{e.preventDefault();const [x,y]=pos(e);send(x,y,0)});
       img.addEventListener('load',()=>{stat.textContent='画面已连上'});
-      setInterval(()=>{ if(img.complete===false){stat.textContent='重连中…'} },3000);
+      async function poll(){
+        try{
+          const r=await fetch('/state',{cache:'no-store'});
+          const s=await r.json();
+          if(!s.ready){ stat.textContent='手机端未就绪：'+(s.status||'本机 CarPlay 没出画面'); }
+          else if(!s.frames){ stat.textContent='等画面…'; }
+          else { stat.textContent='画面已连上（'+s.frames+' 帧）'; }
+        }catch(e){ stat.textContent='网页服务没响应'; }
+      }
+      poll(); setInterval(poll,1500);
       </script>
     </body></html>
     """

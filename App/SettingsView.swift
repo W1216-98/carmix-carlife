@@ -496,6 +496,7 @@ struct VehicleButtonsView: View {
 struct LogView: View {
     @EnvironmentObject private var engine: ProbeModel
     @Environment(\.dismiss) private var dismiss
+    @State private var copied = false
 
     var body: some View {
         NavigationStack {
@@ -519,12 +520,21 @@ struct LogView: View {
             }
             .navigationTitle("运行日志")
             .navigationBarTitleDisplayMode(.inline)
+            .alert("已复制", isPresented: $copied) {
+                Button("知道了", role: .cancel) {}
+            } message: {
+                Text("整份日志已放进剪贴板，直接粘贴发送即可。分享按钮偶尔会闪退，用这个更稳。")
+            }
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     Button("关闭") { dismiss() }
                 }
                 ToolbarItemGroup(placement: .topBarTrailing) {
                     ShareLink(item: engine.logFileURL) { Image(systemName: "square.and.arrow.up") }
+                    Button("复制") {
+                        UIPasteboard.general.string = engine.logText()
+                        copied = true
+                    }
                     Button("清空") { engine.clearLogs() }
                 }
             }
