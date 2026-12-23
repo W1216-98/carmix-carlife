@@ -16,7 +16,7 @@ struct HomeView: View {
 
     private var isLocal: Bool { store.target == .local }
     private var running: Bool {
-        if store.target == .browser { return engine.carPlay.isActive && cast.isRunning }
+        if store.target == .browser { return engine.carPlay.isActive }
         return isLocal ? engine.carPlay.isActive : engine.isRunning
     }
 
@@ -69,7 +69,8 @@ struct HomeView: View {
 
     private var statusLine: String {
         if store.target == .browser {
-            return cast.isRunning ? "浏览器输出已开启" : "浏览器输出未启动"
+            if cast.isRunning { return "浏览器输出已开启" }
+            return engine.carPlay.isActive ? "等本机画面就绪再开网页" : "浏览器输出未启动"
         }
         if isLocal { return engine.carPlay.isActive ? "手机镜像运行中" : "手机镜像未启动" }
         return engine.statusTitle
@@ -151,6 +152,15 @@ struct HomeView: View {
         .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
     }
 
+    /// 黑屏时必须说清是「没开始」还是「开始了但本机 CarPlay 没出画面」。
+    private var previewPlaceholder: String {
+        if !engine.carPlay.isActive {
+            return isLocal ? "点下面「开始」显示本机 CarPlay 画面" : "画面会跟随 \(store.target.title) 输出"
+        }
+        let detail = engine.carPlay.status.isEmpty ? engine.phaseTitle : engine.carPlay.status
+        return "本机 CarPlay 还没出画面：\(detail)"
+    }
+
     private func infoPair(_ title: String, _ value: String) -> some View {
         VStack(alignment: .leading, spacing: 2) {
             Text(title).font(.caption2).foregroundStyle(.secondary)
@@ -199,7 +209,7 @@ struct HomeView: View {
                     Image(systemName: "car.side")
                         .font(.system(size: 30, weight: .light))
                         .foregroundStyle(.white.opacity(0.6))
-                    Text(isLocal ? "点下面「开始」显示本机 CarPlay 画面" : "画面会跟随 \(store.target.title) 输出")
+                    Text(previewPlaceholder)
                         .font(.footnote)
                         .foregroundStyle(.white.opacity(0.65))
                         .multilineTextAlignment(.center)
@@ -273,15 +283,26 @@ struct HomeView: View {
         if isLocal || store.target == .browser {
             if engine.carPlay.isActive {
                 BrowserCast.shared.stop()
+                BrowserCast.shared.stateProvider = nil
                 engine.carPlay.stop()
             } else {
-                engine.carPlay.start(ssid: engine.hotspotSSID, password: engine.hotspotPassword, channel: 36, backgroundEnabled: true)
+                engine.prepare()
+                if engine.hotspotSSID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    engine.hotspotSSID = "CarPlay"
+                    _ = engine.saveWiFiProfile()
+                }
                 if store.target == .browser {
-                    engine.refreshNetwork()
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
-                        BrowserCast.shared.start(surface: engine.carPlay.surface)
+                    BrowserCast.shared.stateProvider = { [weak engine] in
+                        guard let engine else { return [:] }
+                        return [
+                            "ready": engine.carPlay.isReady,
+                            "frames": engine.carPlay.frames,
+                            "status": engine.carPlay.status.isEmpty ? engine.statusTitle : engine.carPlay.status
+                        ]
                     }
                 }
+                engine.startLocalCarPlay()
+                if store.target == .browser { startCastWhenReady(attempt: 0) }
             }
             return
         }
@@ -304,6 +325,20 @@ struct HomeView: View {
             return
         }
         engine.startProjection()
+    }
+
+    /// 浏览器输出必须等本机 CarPlay 真的出画面再开服务，否则网页永远是黑的。
+    private func startCastWhenReady(attempt: Int) {
+        guard store.target == .browser else { return }
+        if engine.carPlay.isReady {
+            engine.refreshNetwork()
+            BrowserCast.shared.start(surface: engine.carPlay.surface)
+            return
+        }
+        guard attempt < 60 else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+            startCastWhenReady(attempt: attempt + 1)
+        }
     }
 
     private func route(_ target: OutputTarget) {
