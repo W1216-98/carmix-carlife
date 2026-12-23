@@ -543,6 +543,15 @@ struct SoundView: View {
     var body: some View {
         List {
             Section {
+                Toggle(isOn: $engine.receiveCarPlayAudio) {
+                    Text("接收 CarPlay 音频")
+                }
+            } header: {
+                Text("声音")
+            } footer: {
+                Text("要用车机或平板扬声器放音乐，就打开这项再重新连接；关掉之后 CarMix 完全不收音频。开始播放后在 iPhone 控制中心确认输出还留在 CarPlay，音量在接收设备上调。")
+            }
+            Section {
                 ForEach(CarLifeAudioRoute.allCases, id: \.self) { route in
                     Button { engine.audioRoute = route } label: {
                         HStack(alignment: .top, spacing: 10) {

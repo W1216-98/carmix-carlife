@@ -15,6 +15,8 @@ final class LocalCarPlaySource: ObservableObject {
     let bridge = CarPlayVideoBridge()
     let audioBridge = CarLifeUSBAudioBridge()
     var audioRoute: CarLifeAudioRoute = .bluetooth
+    /// 是否向 CarPlay 接收音频。关掉就完全不收，声音留在 iPhone 系统层面。
+    var receiveAudio: Bool = true
     /// CarPlay 车辆列表里显示的名字。
     var vehicleName: String = "CarMix"
 
@@ -85,7 +87,7 @@ final class LocalCarPlaySource: ObservableObject {
             config.wifiChannel = channel
             // CarMix 改过：音频流一律向 CarPlay 要，具体往哪儿送由下面的输出偏好决定。
             // 以前只在 USB PCM 时才要音频，选蓝牙时根本拿不到音轨，声音只能留在手机扬声器。
-            config.audioEnabled = true
+            config.audioEnabled = receiveAudio
             if !vehicleName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 config.name = vehicleName.trimmingCharacters(in: .whitespacesAndNewlines)
             }

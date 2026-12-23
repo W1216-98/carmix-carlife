@@ -64,6 +64,13 @@ final class ProbeModel: NSObject, ObservableObject {
             restartLyricMarquee()
         }
     }
+    /// 接收 CarPlay 音频：关掉之后不向 CarPlay 要音轨，声音不经过 CarMix。
+    @Published var receiveCarPlayAudio: Bool = true {
+        didSet {
+            defaults.set(receiveCarPlayAudio, forKey: "carmix.receiveAudio")
+            carPlay.receiveAudio = receiveCarPlayAudio
+        }
+    }
     /// The USB media card draws a fixed-width title. 汽水 publishes the current lyric line as
     /// that title, so the app slides a window over it instead of sending one truncated line.
     @Published var usbLyricScroll = true {
@@ -295,6 +302,8 @@ final class ProbeModel: NSObject, ObservableObject {
         economyMode = defaults.object(forKey: "economyMode") == nil ? true : defaults.bool(forKey: "economyMode")
         detailedLogging = defaults.bool(forKey: "detailedLogging")
         audioRoute = defaults.string(forKey: "audio.output.route").flatMap(CarLifeAudioRoute.init(rawValue:)) ?? .bluetooth
+        receiveCarPlayAudio = defaults.object(forKey: "carmix.receiveAudio") as? Bool ?? true
+        carPlay.receiveAudio = receiveCarPlayAudio
         outputFrameCap = defaults.integer(forKey: "carmix.output.frameCap")
         outputWidthOverride = defaults.integer(forKey: "carmix.output.width")
         outputHeightOverride = defaults.integer(forKey: "carmix.output.height")
