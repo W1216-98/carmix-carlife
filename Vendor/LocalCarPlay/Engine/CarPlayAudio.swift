@@ -69,6 +69,8 @@ final class CarPlayAudio {
     private var packets = 0
     private var decoded = 0
     private var silentDecoded = 0
+    private var tinyPackets = 0
+    private var realPackets = 0
     private var startupFailures = 0
     private var lastPacketAt: Double = 0
     private var monitor: DispatchSourceTimer?
@@ -119,6 +121,8 @@ final class CarPlayAudio {
             let arrival = DispatchTime.now().uptimeNanoseconds / 1000
             // Decode every accepted compressed packet to preserve the codec's overlap state.
             packets += 1
+            // CarMix 加的：6 字节的 AAC 包是 iOS 的静音填充，大于 100 字节才是真音乐。
+            if packet.samples.count <= 8 { tinyPackets += 1 } else if packet.samples.count >= 100 { realPackets += 1 }
             if packets <= 10 || packets == 100 || packets == 1000 {
                 onLog?(CWL("音频包 #{1}：{2}，{3} 字节", [String(describing: packets), String(describing: format.name), String(describing: packet.samples.count)]))
             }
@@ -200,6 +204,10 @@ final class CarPlayAudio {
             [String(describing: packets), String(describing: decoded), String(describing: silentDecoded),
              String(describing: queuedFrames * 1000 / format.sampleRate), String(describing: underruns),
              String(describing: latePackets), String(describing: overflowPackets), String(describing: rejected)]))
+        onLog?(CWL("音频包分布：静音填充 {1}，真实音频 {2}", [String(describing: tinyPackets), String(describing: realPackets)]))
+        if realPackets == 0, tinyPackets > 50 {
+            onLog?(CWL("音频未混入：iOS 连续送了 {1} 个静音填充包、一个真实音频包都没有——音乐被它交给了车机蓝牙或其他路由，请断开 iPhone 与车机的蓝牙后重试", [String(describing: tinyPackets)]))
+        }
         if decoded > 0, silentDecoded == decoded {
             onLog?("音频全是静音帧：CarPlay 音频流是通的，但 iPhone 没把音乐混进来，声音还留在手机上")
         }
