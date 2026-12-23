@@ -10,6 +10,7 @@ struct HomeView: View {
     @State private var showSettings = false
     @State private var showLogs = false
     @State private var showOutputs = false
+    @State private var showMirror = false
     @State private var alertText: String?
 
     private var isLocal: Bool { store.target == .local }
@@ -41,6 +42,7 @@ struct HomeView: View {
             .sheet(isPresented: $showSettings) { SettingsView() }
             .sheet(isPresented: $showLogs) { LogView() }
             .sheet(isPresented: $showOutputs) { OutputPickerView() }
+            .fullScreenCover(isPresented: $showMirror) { MirrorView() }
             .alert("提示", isPresented: Binding(get: { alertText != nil }, set: { if !$0 { alertText = nil } })) {
                 Button("知道了", role: .cancel) { alertText = nil }
             } message: {
@@ -153,6 +155,8 @@ struct HomeView: View {
             }
         }
         .frame(height: 216)
+        .contentShape(Rectangle())
+        .onTapGesture { if engine.carPlay.frames > 0 { showMirror = true } }
         .overlay(alignment: .topTrailing) {
             if engine.carPlay.frames > 0 {
                 Text("\(engine.carPlay.frames) 帧")

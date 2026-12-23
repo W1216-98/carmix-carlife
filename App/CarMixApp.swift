@@ -4,12 +4,16 @@ import SwiftUI
 struct CarMixApp: App {
     @StateObject private var engine = ProbeModel()
     @StateObject private var store = OutputStore()
+    @StateObject private var display = DisplayStore()
+    @StateObject private var vehicles = VehicleStore()
 
     var body: some Scene {
         WindowGroup {
             HomeView()
                 .environmentObject(engine)
                 .environmentObject(store)
+                .environmentObject(display)
+                .environmentObject(vehicles)
                 .onAppear { engine.prepare() }
         }
     }

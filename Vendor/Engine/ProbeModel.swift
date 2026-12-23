@@ -157,9 +157,9 @@ final class ProbeModel: NSObject, ObservableObject {
     private var height = 0
     private var fps = 30
     /// CarMix 输出参数：车机协商结果之上的本地覆盖，0 表示跟随车机。
-    @Published var outputFrameCap = 0 { didSet { defaults.set(outputFrameCap, forKey: "carmix.output.frameCap") } }
-    @Published var outputWidthOverride = 0 { didSet { defaults.set(outputWidthOverride, forKey: "carmix.output.width") } }
-    @Published var outputHeightOverride = 0 { didSet { defaults.set(outputHeightOverride, forKey: "carmix.output.height") } }
+    @Published var outputFrameCap = 0 { didSet { defaults.set(outputFrameCap, forKey: "carmix.output.frameCap"); applyVideoPreferences() } }
+    @Published var outputWidthOverride = 0 { didSet { defaults.set(outputWidthOverride, forKey: "carmix.output.width"); applyVideoPreferences() } }
+    @Published var outputHeightOverride = 0 { didSet { defaults.set(outputHeightOverride, forKey: "carmix.output.height"); applyVideoPreferences() } }
     /// The transport that actually negotiated the picture. Wired mode runs the accessory stream
     /// and the USB tethering listeners at once, so the selected mode alone cannot route a frame.
     private var videoTransport: CarLifeConnectionMode?
@@ -1048,6 +1048,12 @@ final class ProbeModel: NSObject, ObservableObject {
         log("navi_forwarded action=\(info.action.rawValue) turn=\(info.turn.code) road=\(info.roadName) remain=\(info.remainDistance)m total=\(info.totalDistance)m count=\(navigationForwarded)")
         return true
     }
+    /// 改完帧率/分辨率后按新参数重开一次编码，不用断开重连。
+    func applyVideoPreferences() {
+        guard isRunning, carPlay.isReady, width > 0, height > 0 else { return }
+        startEncoding()
+    }
+
     private func startEncoding() {
         guard width > 0, height > 0, carPlay.isReady else { return }
         // Bind the negotiated link once. Per-frame main-actor tasks used to form an unbounded
@@ -1065,7 +1071,7 @@ final class ProbeModel: NSObject, ObservableObject {
         }
         let encWidth = outputWidthOverride > 0 ? outputWidthOverride : width
         let encHeight = outputHeightOverride > 0 ? outputHeightOverride : height
-        let encFPS = outputFrameCap > 0 ? min(outputFrameCap, max(fps, outputFrameCap)) : fps
+        let encFPS = outputFrameCap > 0 ? min(fps, outputFrameCap) : fps
         if encWidth != width || encHeight != height || encFPS != fps {
             log("carmix_output_override negotiated=\(width)x\(height)@\(fps) encode=\(encWidth)x\(encHeight)@\(encFPS)")
         }
