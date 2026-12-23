@@ -578,7 +578,7 @@ struct SoundView: View {
                 row(.phone)
                 row(.interconnect)
             } footer: {
-                Text("更改在下次启动 CarPlay 时生效。使用 Wi-Fi 伴音时，通话和 Siri 留在 iPhone。随画面传输走 CarLife 的音频通道，有线无线都支持，不占车机蓝牙；通道还没起来时会自动改由 iPhone 输出。")
+                Text("更改在下次启动 CarPlay 时生效。使用 Wi-Fi 伴音时，通话和 Siri 留在 iPhone。随画面传输走 CarLife 的音频通道，有线无线都支持；通道还没起来时会自动改由 iPhone 输出。\n\n注意：iPhone 若仍连着车机的蓝牙，音乐会被蓝牙抢走，投屏画面正常但没声音。出现这种情况请先到“设置-蓝牙”断开该车机，再重新开始投屏。")
             }
         }
         .navigationTitle("声音")

@@ -2,6 +2,9 @@
 import Foundation
 import UIKit
 import SwiftUI
+#if os(iOS)
+import AVFAudio
+#endif
 
 /// Desktop-first acceptance: a real, decrypted CarPlay stream, not a rendered imitation.
 @MainActor
@@ -225,6 +228,14 @@ final class LocalCarPlaySource: ObservableObject {
             let audioMode = usesUSB ? "interconnect" : "iphone_output"
             onLog?("carplay_source_start size=1280x720 fps=30 channel=\(channel) audio=\(audioMode) wifi_interface=\(ReceiverConfiguration.wifiInterfaceName())")
             if !config.audioEnabled { onLog?("audio_switch_off 接收 CarPlay 音频是关的，本次不会向 iPhone 请求任何音轨") }
+            #if os(iOS)
+            // CarMix 加的诊断：iPhone 若还连着车机蓝牙，音乐就被蓝牙接管，CarPlay 音频流只剩静音帧。
+            let route = AVAudioSession.sharedInstance().currentRoute.outputs
+            onLog?("audio_route outputs=[" + route.map { "\($0.portType.rawValue):\($0.portName)" }.joined(separator: ", ") + "]")
+            if route.contains(where: { $0.portType == .bluetoothA2DP || $0.portType == .bluetoothHFP || $0.portType == .bluetoothLE }) {
+                onLog?("audio_route_bluetooth 提醒：iPhone 还连着蓝牙音频，声音会被蓝牙抢走，CarPlay 这边只会收到静音帧。请到“设置-蓝牙”断开该车机，再重新点开始。")
+            }
+            #endif
             DispatchQueue.main.asyncAfter(deadline: .now() + 60) { [weak self] in
                 guard let self, self.run == epoch, self.isActive, !self.isReady else { return }
                 self.stopped(.noVideoTimeout)
