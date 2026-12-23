@@ -29,7 +29,7 @@ struct HomeView: View {
             .padding(.horizontal, 16)
             .padding(.top, 8)
             .background(Color(uiColor: .systemGroupedBackground))
-            .navigationTitle("CarMix 车连")
+            .navigationTitle("CarMix-互联")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {

@@ -206,6 +206,7 @@ struct AboutView: View {
         List {
             Section {
                 LabeledContent("版本", value: version)
+                LabeledContent("名称", value: "CarMix-互联")
                 LabeledContent("包名", value: "com.carmix.carlife")
                 LabeledContent("最低系统", value: "iOS 17.0")
             }
