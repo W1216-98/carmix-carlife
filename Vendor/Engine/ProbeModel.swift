@@ -206,6 +206,31 @@ final class ProbeModel: NSObject, ObservableObject {
 
     /// 当前 iPhone 的系统声音出口，声音页「当前音源」里显示。
     @Published private(set) var systemAudioRoute: String = "—"
+    private var audioRouteGuard: DispatchSourceTimer?
+    private var lastAudioRouteNote = ""
+
+    /// 蓝牙音源档：投屏期间每 4 秒看一次系统路由，被 iOS 抢回 CarPlay 车载就重新拉回车机蓝牙。
+    private func startAudioRouteGuard() {
+        #if os(iOS)
+        stopAudioRouteGuard()
+        guard audioRoute == .bluetooth else { systemAudioRoute = SystemAudioRoute.describe(); return }
+        let timer = DispatchSource.makeTimerSource(queue: .main)
+        timer.schedule(deadline: .now() + 1, repeating: 4, leeway: .milliseconds(400))
+        timer.setEventHandler { [weak self] in
+            guard let self, self.audioRoute == .bluetooth else { return }
+            let text = SystemAudioRoute.preferBluetooth()
+            if text != self.lastAudioRouteNote {
+                self.lastAudioRouteNote = text
+                self.systemAudioRoute = text
+                self.log("audio_watch mode=bluetooth outputs=\(text) bluetooth=\(SystemAudioRoute.isBluetooth())")
+            }
+        }
+        audioRouteGuard = timer; timer.resume()
+        #endif
+    }
+    private func stopAudioRouteGuard() {
+        audioRouteGuard?.setEventHandler {}; audioRouteGuard?.cancel(); audioRouteGuard = nil
+    }
     func refreshSystemAudioRoute() {
         #if os(iOS)
         systemAudioRoute = audioRoute == .bluetooth ? SystemAudioRoute.preferBluetooth() : SystemAudioRoute.describe()
@@ -504,6 +529,7 @@ final class ProbeModel: NSObject, ObservableObject {
     }
 
     func start() {
+        startAudioRouteGuard()
         guard !isRunning else { return }
         returnedToCarUI = false
         guard carPlay.isReady else {
@@ -627,6 +653,7 @@ final class ProbeModel: NSObject, ObservableObject {
     }
 
     func stop() {
+        stopAudioRouteGuard()
         cancelProjectionRetry()
         stopLyricMarquee()
         carPlay.audioBridge.setSink(nil)

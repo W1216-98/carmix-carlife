@@ -121,12 +121,14 @@ final class BackgroundKeepAlive {
                 onLog?(CWL("后台保持准备：类别 {1}，模式 {2}，选项 {3}，路由 {4}", [String(describing: session.category.rawValue), String(describing: session.mode.rawValue), String(describing: session.categoryOptions.rawValue), String(describing: session.currentRoute.outputs.map { $0.portType.rawValue }.joined(separator: ","))]))
             }
             if session.category != .playback && session.category != .playAndRecord {
-                try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+                // CarMix 改：静音保活也必须允许 A2DP。以前这里只给 .mixWithOthers，
+                // App 一激活，iOS 就把音乐从车机蓝牙挪回手机扬声器——车里没声、手机在响就是这么来的。
+                try session.setCategory(.playback, mode: .default, options: [.mixWithOthers, .allowBluetoothA2DP])
             } else if session.category == .playback && !session.categoryOptions.contains(.mixWithOthers) {
                 // CarPlay playback may have selected this category without mixing. Silent
                 // keep-alive must not request exclusive audio focus from the source iPhone.
                 try session.setCategory(.playback, mode: session.mode,
-                                        options: session.categoryOptions.union(.mixWithOthers))
+                                        options: session.categoryOptions.union([.mixWithOthers, .allowBluetoothA2DP]))
             }
             try session.setActive(true)
             let player = try player ?? AVAudioPlayer(data: Self.silentWAV)

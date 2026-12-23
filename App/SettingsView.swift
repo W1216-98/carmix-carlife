@@ -595,6 +595,13 @@ struct SoundView: View {
             Section {
                 LabeledContent("车机音源", value: engine.audioRoute.carHeadUnitSource)
                 LabeledContent("iPhone 输出", value: engine.systemAudioRoute)
+                if engine.audioRoute == .bluetooth {
+                    Text(engine.systemAudioRoute.contains("车机蓝牙")
+                         ? "已接上车机蓝牙，音乐直接从车机出"
+                         : "现在不是车机蓝牙：请在控制中心把声音输出选成车机蓝牙")
+                        .font(.footnote)
+                        .foregroundStyle(engine.systemAudioRoute.contains("车机蓝牙") ? .green : .red)
+                }
                 Button("刷新系统路由") { engine.refreshSystemAudioRoute() }
             } header: {
                 Text("当前音源")
