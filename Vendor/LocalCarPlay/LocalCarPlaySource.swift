@@ -19,6 +19,7 @@ final class LocalCarPlaySource: ObservableObject {
     var receiveAudio: Bool = true
     /// 互联通道是否真的能用：只有有线 CarLife 配件会话那条链路能把 PCM 送进车机。
     var interconnectReady: Bool = false
+    private var lastTouchLogAt: Double = 0
     /// 手机自己开热点给自己车机用：走「不报 Wi-Fi 加入」的启动方式。
     var hotspotMode: Bool = false
     /// CarPlay 车辆列表里显示的名字。
@@ -28,7 +29,7 @@ final class LocalCarPlaySource: ObservableObject {
     /// CarPlay 车辆按钮只接受正方形、边长不超过 192px 的 PNG，所以这里把 App 图标缩一份。
     static func defaultVehicleIconPNG() -> Data? {
         guard let image = UIImage(named: "CarButton") else { return nil }
-        let side: CGFloat = 180
+        let side: CGFloat = 120
         let format = UIGraphicsImageRendererFormat.default()
         format.scale = 1
         let renderer = UIGraphicsImageRenderer(size: CGSize(width: side, height: side), format: format)
@@ -124,6 +125,7 @@ final class LocalCarPlaySource: ObservableObject {
                 config.oemIconPNG = icon
                 config.oemIconLabel = config.name
             }
+            onLog?("oem_icon bytes=\(config.oemIconPNG?.count ?? 0) label=\(config.oemIconLabel)")
             // 通道决定音频往哪儿走：只有互联通道才把解码后的 PCM 交给 CarLife 的音频通道，
             // 蓝牙/外放都必须留在本机 AVAudioEngine 里播，否则声音会被 USB 桥吃掉。
             var route = audioRoute
@@ -385,9 +387,16 @@ final class LocalCarPlaySource: ObservableObject {
             guard let p = geometry.sourcePoint(x: contact.x, y: contact.y) else { return nil }
             return TouchPoint(id: contact.id, x: p.x, y: p.y)
         }
-        // CarPlay 首页左上角那个车辆按钮（我们放的 CarMix 图标）在 1280×720 画面上大约
-        // 落在 x 2%~20%、y 12%~36%。iOS 不一定会发 requestUI，所以这里直接兜住这一块点击。
-        if let first = points.first, first.x < 0.20, (0.12...0.36).contains(first.y) {
+        // 先把车机送来的触摸坐标记下来（限流），这样能看清那个图标到底在哪一格。
+        let now = ProcessInfo.processInfo.systemUptime
+        if !points.isEmpty, now - lastTouchLogAt > 0.2 {
+            lastTouchLogAt = now
+            let text = points.map { String(format: "%.3f/%.3f", $0.x, $0.y) }.joined(separator: ",")
+            onLog?("car_touch n=\(points.count) at=\(text)")
+        }
+        // CarPlay 首页左上角那个车辆按钮（我们放的 CarMix 图标）。iOS 不一定会发 requestUI，
+        // 所以这里直接兜住这一块点击。
+        if let first = points.first, first.x < 0.26, (0.08...0.40).contains(first.y) {
             onLog?("car_ui_tap 命中车辆按钮区域，回到车机界面")
             releaseCarTouches()
             onRequestCarUI?()
