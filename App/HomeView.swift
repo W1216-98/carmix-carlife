@@ -124,6 +124,18 @@ struct HomeView: View {
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
+            if engine.carPlay.isActive && !engine.carPlay.isReady {
+                Button {
+                    engine.carPlay.stop()
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
+                        engine.startLocalCarPlay()
+                    }
+                } label: {
+                    Label("本机 CarPlay 卡住了？点这里重启", systemImage: "arrow.clockwise")
+                        .font(.footnote.weight(.medium))
+                }
+                .buttonStyle(.bordered)
+            }
         }
         .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)

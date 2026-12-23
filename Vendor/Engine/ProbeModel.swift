@@ -257,6 +257,7 @@ final class ProbeModel: NSObject, ObservableObject {
             ? true : defaults.bool(forKey: "autoStartOnAccessory")
         backgroundEnabled = CarLifeDrivingPolicy.backgroundEnabled(in: defaults)
         phoneActsAsHotspot = defaults.object(forKey: "carmix.phoneActsAsHotspot") as? Bool ?? false
+        strictWiredOnly = defaults.bool(forKey: "carmix.strictWiredOnly")
         if !defaults.bool(forKey: "performance.v094") {
             defaults.set(true, forKey: "economyMode"); defaults.set(false, forKey: "keepAwake")
             defaults.set(true, forKey: "performance.v094")
@@ -733,7 +734,8 @@ final class ProbeModel: NSObject, ObservableObject {
         }
         if carPlay.isActive {
             phaseTitle = "等待本机 CarPlay 画面就绪…"
-            log("projection_waiting trigger=\(trigger.rawValue) reason=source_starting")
+            log("projection_waiting trigger=\(trigger.rawValue) reason=source_starting status=\(carPlay.status)")
+            startReadyWatchdog()
             return
         }
         if hasWiFiAddress {
@@ -742,6 +744,49 @@ final class ProbeModel: NSObject, ObservableObject {
             return
         }
         scheduleProjectionRetry(trigger: trigger, attempt: 0)
+    }
+
+    // MARK: - CarMix 加的：本机 CarPlay 起了却一直不出画面的看门狗
+
+    private var readyWatchdog: Timer?
+    private var readyWatchdogTicks = 0
+    private var readyWatchdogRestarts = 0
+
+    func startReadyWatchdog() {
+        readyWatchdog?.invalidate()
+        readyWatchdogTicks = 0
+        readyWatchdogRestarts = 0
+        let timer = Timer(timeInterval: 5, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.tickReadyWatchdog() }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        readyWatchdog = timer
+        log("ready_watchdog_start address=\(localAddress) ssid=\(hotspotSSID)")
+    }
+
+    private func tickReadyWatchdog() {
+        guard connectWhenReady else { readyWatchdog?.invalidate(); readyWatchdog = nil; return }
+        guard carPlay.isActive else { return }
+        if carPlay.isReady {
+            readyWatchdog?.invalidate(); readyWatchdog = nil
+            log("ready_watchdog_ok restarts=\(readyWatchdogRestarts)")
+            return
+        }
+        readyWatchdogTicks += 1
+        if readyWatchdogTicks % 2 == 0 {
+            log("ready_waiting ticks=\(readyWatchdogTicks) status=\(carPlay.status) address=\(localAddress)")
+        }
+        // 25 秒还没画面，大概率是第一次会话没握上，自己重启本机 CarPlay 一次。
+        if readyWatchdogTicks >= 5 && readyWatchdogRestarts < 1 {
+            readyWatchdogRestarts += 1
+            phaseTitle = "本机 CarPlay 没出画面，正在自动重启一次…"
+            log("ready_watchdog_restart status=\(carPlay.status)")
+            carPlay.stop()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+                guard let self, self.connectWhenReady else { return }
+                self.startLocalCarPlay()
+            }
+        }
     }
 
     func startLocalCarPlay() {
@@ -757,6 +802,7 @@ final class ProbeModel: NSObject, ObservableObject {
         log("projection_source_start trigger=\(lastProjectionTrigger) ssid_set=\(!hotspotSSID.isEmpty) address=\(localAddress.isEmpty ? "pending" : "ready")")
         carPlay.start(ssid: hotspotSSID.trimmingCharacters(in: .whitespacesAndNewlines), password: hotspotPassword, channel: channel, backgroundEnabled: backgroundEnabled)
         applyIdleTimer()
+        startReadyWatchdog()
     }
 
     private func scheduleProjectionRetry(trigger: CarLifeProjectionTrigger, attempt: Int) {
