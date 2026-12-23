@@ -71,6 +71,7 @@ final class CarPlayAudio {
     private var silentDecoded = 0
     private var startupFailures = 0
     private var lastPacketAt: Double = 0
+    private var monitor: DispatchSourceTimer?
     private var stallReported = false
     private var latePackets = 0
     private var overflowPackets = 0
@@ -103,6 +104,12 @@ final class CarPlayAudio {
             microphone = NativeMicrophone(secret: secret, connectionID: connectionID, address: peerAddress, port: microphonePort, format: format)
         }
         data.onPacket = { [weak self] in self?.receive($0) }
+        // 没有包也要定期看一眼：iPhone 停发音频时靠这个告警，不然日志里一片空白。
+        let timer = DispatchSource.makeTimerSource(queue: Self.renderQueue)
+        timer.schedule(deadline: .now() + 2, repeating: 2, leeway: .milliseconds(200))
+        timer.setEventHandler { [weak self] in self?.reportIfDue() }
+        monitor = timer
+        timer.resume()
     }
     private func receive(_ wire: Data) {
         guard active else { return }
@@ -320,6 +327,7 @@ final class CarPlayAudio {
     private func stopOnQueue() {
         guard active else { return }; active = false
         if let microphone { DispatchQueue.main.async { microphone.stop() } }; microphone = nil
+        monitor?.setEventHandler {}; monitor?.cancel(); monitor = nil
         data.stop(); control.stop(); player?.stop(); engine?.stop(); queuedFrames = 0
         if playing {
             playing = false; Self.playingStreams -= 1
