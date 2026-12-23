@@ -105,8 +105,8 @@ final class CarPlayAudio {
             let arrival = DispatchTime.now().uptimeNanoseconds / 1000
             // Decode every accepted compressed packet to preserve the codec's overlap state.
             packets += 1
-            if packets == 1 {
-                onLog?(CWL("音频收到首个数据包：{1}，长度 {2} 字节", [String(describing: format.name), String(describing: packet.samples.count)]))
+            if packets <= 5 {
+                onLog?(CWL("音频包 #{1}：{2}，{3} 字节", [String(describing: packets), String(describing: format.name), String(describing: packet.samples.count)]))
             }
             if let lastTimestamp, Int32(bitPattern: packet.timestamp &- lastTimestamp) <= 0 { latePackets += 1; return }
             lastTimestamp = packet.timestamp
@@ -314,6 +314,8 @@ final class NativeAudioDecoder {
     }
     func decode(_ payload: Data) throws -> AVAudioPCMBuffer? {
         guard !payload.isEmpty, payload.count <= 65507 else { throw ProtocolError.malformed(CWL("音频载荷大小")) }
+        // 声道同步/静音标记这类极小包不是真的音频帧，直接跳过，别当成解码失败。
+        if payload.count < 16 { return nil }
         if let converter, let compressed {
             let input = AVAudioCompressedBuffer(format: compressed, packetCapacity: 1, maximumPacketSize: payload.count)
             input.packetCount = 1; input.byteLength = UInt32(payload.count)
