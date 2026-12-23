@@ -220,6 +220,18 @@ struct HomeView: View {
                 .padding(10)
             }
         }
+        .overlay(alignment: .topLeading) {
+            // CarMix 加的：点视频里的车辆图标经常判不准，这里给一个确定能点的入口。
+            if engine.carPlay.frames > 0 && isLocal {
+                Button { engine.returnToCarUI() } label: {
+                    Label("回桌面", systemImage: "chevron.left")
+                        .font(.caption.weight(.semibold))
+                        .padding(.horizontal, 10).padding(.vertical, 6)
+                        .background(.ultraThinMaterial, in: Capsule())
+                }
+                .padding(10)
+            }
+        }
         .overlay(alignment: .topTrailing) {
             if engine.carPlay.frames > 0 {
                 Text("\(engine.carPlay.frames) 帧")

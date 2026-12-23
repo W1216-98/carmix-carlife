@@ -989,7 +989,7 @@ final class ProbeModel: NSObject, ObservableObject {
     /// CarPlay 首页车辆按钮：只停 CarLife 投屏，让车机回到自己的桌面；
     /// CarPlay 会话照常连着，所以这不是断开连接，随时可以恢复推画面。
     func returnToCarUI() {
-        guard !returnedToCarUI else { return }
+        // 允许重复点：第一次没真正断开时还能再点一次。
         returnedToCarUI = true
         stop()
         phaseTitle = "已回到车机桌面，CarPlay 仍保持连接；点「恢复投屏」把画面推回车机"

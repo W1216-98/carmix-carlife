@@ -403,7 +403,8 @@ final class LocalCarPlaySource: ObservableObject {
 
     /// CarPlay 首页左上角那个车辆按钮格子（我们放的 CarMix 图标）的位置。
     static func isVehicleButton(_ point: TouchPoint) -> Bool {
-        point.x < 0.26 && (0.08...0.40).contains(point.y)
+        // CarMix 放宽：手机预览有黑边、车机触摸坐标系也可能有偏差，只按“画面左上角那一块”判定。
+        point.x < 0.30 && point.y < 0.34
     }
 
     func carTouches(_ contacts: [CarLifeTouchContact], width: Int, height: Int) {
