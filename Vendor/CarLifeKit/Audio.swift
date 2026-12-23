@@ -1,26 +1,67 @@
 import Foundation
 
 enum CarLifeAudioRoute: String, CaseIterable {
-    /// 图二样式：只有两条，由 iPhone 输出 / 随画面传输（Wi-Fi）。
-    case phone, interconnect
+    /// 参考同类车载 App 的三条音源，底层只有两种：走车机蓝牙 A2DP，或走 CarLife 的 PCM 通道。
+    case bluetooth      // 原厂蓝牙：车机音源选蓝牙，iPhone 连车机蓝牙，音乐根本不进 CarLife
+    case usbPCM         // USB PCM：车机音源选 USB，PCM 走 CarLife 第 3 条音频道
+    case carPlay        // CarPlay 车载：车机音源选手机图标，PCM 同样走 CarLife 第 3 条音频道
 
     var title: String {
         switch self {
-        case .phone: return "由 iPhone 输出"
-        case .interconnect: return "随画面传输（Wi-Fi）"
+        case .bluetooth: return "原厂蓝牙"
+        case .usbPCM: return "USB PCM"
+        case .carPlay: return "CarPlay 车载"
+        }
+    }
+    var badge: String {
+        switch self {
+        case .bluetooth: return "无线"
+        case .usbPCM: return "推荐"
+        case .carPlay: return "稳定"
         }
     }
     var detail: String {
         switch self {
-        case .phone: return "用 iPhone 当前的声音输出。想让车机出声，请先配对并选中车机蓝牙。"
-        case .interconnect: return "由接收画面的设备播放，声音跟画面一起走互联链路（第 3 条音频道），不占用车机蓝牙。"
+        case .bluetooth: return "车机选蓝牙 + 手机蓝牙"
+        case .usbPCM: return "车机选 USB + Playback Inactive"
+        case .carPlay: return "车机选手机图标 + CarPlay 车载"
         }
     }
-    /// 旧版本存的是 auto/bluetooth/usbPCM/speaker，迁移到这两条上。
+    /// 车机那边应该把音源切成什么，用于「当前音源」面板。
+    var carHeadUnitSource: String {
+        switch self {
+        case .bluetooth: return "蓝牙"
+        case .usbPCM: return "USB"
+        case .carPlay: return "CarPlay 车载"
+        }
+    }
+    var explanation: String {
+        switch self {
+        case .bluetooth:
+            return "车机音源选蓝牙，手机连车机蓝牙，音乐不经过 CarLife；CarLife 只负责画面、触控和歌词。App 会重新激活车机蓝牙路由，请别在控制中心选 CarPlay 车载。"
+        case .usbPCM:
+            return "车机音源选 USB，CarPlay 的音频在手机上解成 PCM，逐包送进 CarLife 第 3 条音频道，声音更稳但要求链路别丢包。"
+        case .carPlay:
+            return "车机音源选手机图标 / CarPlay 车载，PCM 同样走 CarLife 第 3 条音频道，有线无线都能送。"
+        }
+    }
+    /// 是否要把声音塞进 CarLife 的 PCM 通道（第 3 条音频道）。
+    var usesCarLifeAudio: Bool { self != .bluetooth }
+    /// 是否向 CarPlay 要音轨。原厂蓝牙要不到也不能要：一要 iOS 就把音乐扣在 CarPlay 里。
+    var requestsCarPlayAudio: Bool { self != .bluetooth }
+    var icon: String {
+        switch self {
+        case .bluetooth: return "dot.radiowaves.left.and.right"
+        case .usbPCM: return "cable.connector"
+        case .carPlay: return "car.fill"
+        }
+    }
+    /// 旧版本存的是 auto/bluetooth/usbPCM/speaker/phone/interconnect。
     static func decode(_ raw: String?) -> CarLifeAudioRoute {
         switch raw {
-        case "usbPCM", "interconnect": return .interconnect
-        default: return .phone
+        case "usbPCM", "interconnect": return .usbPCM
+        case "carPlay", "carPlayOnboard": return .carPlay
+        default: return .bluetooth
         }
     }
 }

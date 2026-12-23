@@ -58,7 +58,7 @@ final class ProbeModel: NSObject, ObservableObject {
         didSet { defaults.set(detailedLogging, forKey: "detailedLogging"); diagnosticPolicy.detailed = detailedLogging }
     }
     @Published private(set) var diagnosticsVisible = false
-    @Published var audioRoute: CarLifeAudioRoute = .phone {
+    @Published var audioRoute: CarLifeAudioRoute = .bluetooth {
         didSet {
             defaults.set(audioRoute.rawValue, forKey: "audio.output.route")
             restartLyricMarquee()
@@ -203,6 +203,15 @@ final class ProbeModel: NSObject, ObservableObject {
     /// 点了车辆按钮回到车机桌面后，CarPlay 仍连着，只等用户恢复推画面。
     @Published private(set) var returnedToCarUI = false
     var resolvedAudioRoute: CarLifeAudioRoute { audioRoute }
+
+    /// 当前 iPhone 的系统声音出口，声音页「当前音源」里显示。
+    @Published private(set) var systemAudioRoute: String = "—"
+    func refreshSystemAudioRoute() {
+        #if os(iOS)
+        systemAudioRoute = audioRoute == .bluetooth ? SystemAudioRoute.preferBluetooth() : SystemAudioRoute.describe()
+        log("audio_route_refresh mode=\(audioRoute.rawValue) outputs=\(systemAudioRoute)")
+        #endif
+    }
 
     /// 兼容旧字段：解析出的通道名。
     var effectiveAudioRoute: CarLifeAudioRoute { audioRoute }
@@ -370,7 +379,7 @@ final class ProbeModel: NSObject, ObservableObject {
                 durationMS: state.durationMS)
             guard value != self.mediaMetadata else { return }
             self.mediaMetadata = value
-            if self.audioRoute == .interconnect { self.restartLyricMarquee() }
+            if self.audioRoute.usesCarLifeAudio { self.restartLyricMarquee() }
         }
         carPlay.onRequestCarUI = { [weak self] in
             Task { @MainActor in
@@ -548,7 +557,7 @@ final class ProbeModel: NSObject, ObservableObject {
                 }
                 link.setNavigationActive(forwardNavigation && RouteGuidanceBridge.navigationIsActive(from: carPlay.routeState))
                 link.start()
-                if audioRoute == .interconnect {
+                if audioRoute.usesCarLifeAudio {
                     discovery = "USB PCM 使用配件通道，等待车机握手"
                     startNavigationForwarding(); applyIdleTimer(); return
                 }
@@ -594,12 +603,12 @@ final class ProbeModel: NSObject, ObservableObject {
                     return
                 }
                 // 随画面传输要在无线下也出声：车机 7 条 TCP 通道的第 3 条就是音频道。
-                config.usbAudioEnabled = (audioRoute == .interconnect)
+                config.usbAudioEnabled = audioRoute.usesCarLifeAudio
                 config.configureDiscovery(automatic: automaticDiscovery, savedAddress: target, gateway: gatewayAddress)
                 let server = try CarLifeServer(config: config)
                 server.delegate = listenerObserver
                 self.server = server
-                if audioRoute == .interconnect {
+                if audioRoute.usesCarLifeAudio {
                     carPlay.audioBridge.setSink { [weak server] lane, bytes, stamp in
                         server?.sendPCM(lane, data: bytes, timestamp: stamp)
                     }
@@ -859,7 +868,7 @@ final class ProbeModel: NSObject, ObservableObject {
     func startLocalCarPlay() {
         carPlay.audioRoute = effectiveAudioRoute
         // 互联通道接 CarLife 第 3 条音频道，无线（7 条 TCP 通道）和有线都走这套消息。
-        carPlay.interconnectReady = true
+        carPlay.interconnectReady = effectiveAudioRoute.usesCarLifeAudio
         log("carplay_start_mode hotspot=\(phoneActsAsHotspot) iface=\(ReceiverConfiguration.wifiInterfaceName()) address=\(ReceiverConfiguration.wifiIPv4Address() ?? "none") audio=\(effectiveAudioRoute.rawValue)")
         carPlay.hotspotMode = phoneActsAsHotspot
         guard let channel = UInt8(sourceChannel), channel > 0 else {
@@ -1020,7 +1029,7 @@ final class ProbeModel: NSObject, ObservableObject {
     /// The full title stays in `mediaMetadata`; only the bytes sent to the head unit are windowed.
     private func restartLyricMarquee() {
         stopLyricMarquee()
-        guard audioRoute == .interconnect, isRunning,
+        guard audioRoute.usesCarLifeAudio, isRunning,
               let metadata = mediaMetadata, !metadata.title.isEmpty else { return }
         guard usbLyricScroll else {
             wired?.sendMediaMetadata(metadata)

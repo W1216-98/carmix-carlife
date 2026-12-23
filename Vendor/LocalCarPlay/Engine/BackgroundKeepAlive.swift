@@ -163,3 +163,48 @@ final class BackgroundKeepAlive {
 
     deinit { stop() }
 }
+
+#if os(iOS)
+/// CarMix 加的：原厂蓝牙音源支持。iOS 只有在 App 自己的音频会话允许 A2DP 时，
+/// 才会把音乐继续交给车机蓝牙；否则它会认为该交给 CarPlay，而 CarPlay 那边只收到静音帧。
+enum SystemAudioRoute {
+    static func describe() -> String {
+        let outs = AVAudioSession.sharedInstance().currentRoute.outputs
+        if outs.isEmpty { return "无输出" }
+        return outs.map { name(for: $0.portType) + "（" + $0.portName + "）" }.joined(separator: ", ")
+    }
+    static func isBluetooth() -> Bool {
+        AVAudioSession.sharedInstance().currentRoute.outputs.contains {
+            $0.portType == .bluetoothA2DP || $0.portType == .bluetoothHFP || $0.portType == .bluetoothLE
+        }
+    }
+    /// 蓝牙音源模式：重新激活到车机蓝牙的 A2DP 路由，返回当前路由描述。
+    static func preferBluetooth() -> String {
+        let session = AVAudioSession.sharedInstance()
+        do {
+            try session.setCategory(.playback, mode: .default, options: [.mixWithOthers, .allowBluetoothA2DP])
+            try session.setActive(true)
+        } catch {
+            return "设置失败：" + error.localizedDescription
+        }
+        if !isBluetooth() {
+            // 再试一次：iOS 有时要等一次路由变更才切到 A2DP。
+            try? session.setActive(false, options: .notifyOthersOnDeactivation)
+            try? session.setActive(true)
+        }
+        return describe()
+    }
+    static func name(for type: AVAudioSession.Port) -> String {
+        switch type {
+        case .builtInSpeaker: return "扬声器"
+        case .builtInReceiver: return "听筒"
+        case .bluetoothA2DP, .bluetoothHFP, .bluetoothLE: return "车机蓝牙"
+        case .carAudio: return "CarPlay 车载"
+        case .headphones, .headsetMic: return "耳机"
+        case .usbAudio: return "USB 音频"
+        case .airPlay: return "AirPlay"
+        default: return type.rawValue
+        }
+    }
+}
+#endif

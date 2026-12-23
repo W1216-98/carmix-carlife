@@ -543,17 +543,25 @@ struct SoundView: View {
     private func row(_ route: CarLifeAudioRoute) -> some View {
         Button {
             engine.audioRoute = route
+            engine.refreshSystemAudioRoute()
         } label: {
             HStack(alignment: .top, spacing: 12) {
-                Image(systemName: route == .phone ? "iphone" : "wifi")
+                Image(systemName: route.icon)
                     .font(.system(size: 18, weight: .semibold))
                     .foregroundStyle(.white)
                     .frame(width: 34, height: 34)
                     .background(Color.orange, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(route.title)
-                        .font(.body)
-                        .foregroundStyle(.primary)
+                    HStack(spacing: 6) {
+                        Text(route.title)
+                            .font(.body)
+                            .foregroundStyle(.primary)
+                        Text(route.badge)
+                            .font(.caption2.weight(.semibold))
+                            .padding(.horizontal, 6).padding(.vertical, 2)
+                            .background(Color.blue.opacity(0.12), in: Capsule())
+                            .foregroundStyle(.blue)
+                    }
                     Text(route.detail)
                         .font(.footnote)
                         .foregroundStyle(.secondary)
@@ -561,7 +569,7 @@ struct SoundView: View {
                 }
                 Spacer(minLength: 8)
                 if engine.audioRoute == route {
-                    Image(systemName: "checkmark")
+                    Image(systemName: "checkmark.circle.fill")
                         .font(.body.weight(.semibold))
                         .foregroundStyle(.blue)
                 }
@@ -575,14 +583,28 @@ struct SoundView: View {
     var body: some View {
         List {
             Section {
-                row(.phone)
-                row(.interconnect)
+                row(.bluetooth)
+                row(.usbPCM)
+                row(.carPlay)
+            } header: {
+                Text("音源")
             } footer: {
-                Text("更改在下次启动 CarPlay 时生效。使用 Wi-Fi 伴音时，通话和 Siri 留在 iPhone。随画面传输走 CarLife 的音频通道，有线无线都支持；通道还没起来时会自动改由 iPhone 输出。\n\n注意：iPhone 若仍连着车机的蓝牙，音乐会被蓝牙抢走，投屏画面正常但没声音。出现这种情况请先到“设置-蓝牙”断开该车机，再重新开始投屏。")
+                Text("切换后本机 CarPlay 会短暂重启，车机 CarLife 连接保持。")
+            }
+
+            Section {
+                LabeledContent("车机音源", value: engine.audioRoute.carHeadUnitSource)
+                LabeledContent("iPhone 输出", value: engine.systemAudioRoute)
+                Button("刷新系统路由") { engine.refreshSystemAudioRoute() }
+            } header: {
+                Text("当前音源")
+            } footer: {
+                Text(engine.audioRoute.explanation)
             }
         }
         .navigationTitle("声音")
         .navigationBarTitleDisplayMode(.inline)
+        .onAppear { engine.refreshSystemAudioRoute() }
     }
 }
 

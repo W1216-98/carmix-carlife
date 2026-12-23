@@ -17,7 +17,7 @@ final class LocalCarPlaySource: ObservableObject {
     let surface = H264Surface()
     let bridge = CarPlayVideoBridge()
     let audioBridge = CarLifeUSBAudioBridge()
-    var audioRoute: CarLifeAudioRoute = .phone
+    var audioRoute: CarLifeAudioRoute = .bluetooth
     /// 是否向 CarPlay 接收音频。关掉就完全不收，声音留在 iPhone 系统层面。
     var receiveAudio: Bool = true
     /// 互联通道是否真的能用：只有有线 CarLife 配件会话那条链路能把 PCM 送进车机。
@@ -121,7 +121,7 @@ final class LocalCarPlaySource: ObservableObject {
             // 「由 iPhone 输出」不能要音轨：一要音轨，iOS 就把音乐全塞进 CarPlay 音频流，
             // 我们拿到的是静音帧，手机扬声器和车机蓝牙同时都没声。不要音轨时 iOS 走系统默认
             // 路由（车机蓝牙或有线音频），音乐才真能从车机响出来。
-            config.audioEnabled = (audioRoute == .interconnect)
+            config.audioEnabled = audioRoute.requestsCarPlayAudio
             config.hotspotMode = hotspotMode
             if !vehicleName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 config.name = vehicleName.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -140,11 +140,11 @@ final class LocalCarPlaySource: ObservableObject {
             // 通道决定音频往哪儿走：只有互联通道才把解码后的 PCM 交给 CarLife 的音频通道，
             // 蓝牙/外放都必须留在本机 AVAudioEngine 里播，否则声音会被 USB 桥吃掉。
             var route = audioRoute
-            if route == .interconnect, !interconnectReady {
+            if route.usesCarLifeAudio, !interconnectReady {
                 onLog?("interconnect_unavailable 互联音频通道还没就绪，本次先由 iPhone 输出")
-                route = .phone
+                route = .bluetooth
             }
-            let usesUSB = (route == .interconnect)
+            let usesUSB = route.usesCarLifeAudio
             CarPlayAudio.outputPreference = .followSystem
             probe.nowPlayingEnabled = config.audioEnabled
             do { try config.validate() }
