@@ -92,6 +92,14 @@ final class SameDeviceProbe {
         stage(CWL("CarPlay 控制连接已建立，正在协商会话"))
     }
     private func requestSession(_ configuration: ReceiverConfiguration) throws {
+        // 手机当热点时，这个 Wi-Fi 本来就是 iPhone 自己在发，再报「加入某某网络 + 信道」
+        // 只会让 CarPlay 客户端去连一个它连不上的网络，所以这里只报地址和端口。
+        guard !configuration.hotspotMode else {
+            onLog?(CWL("热点模式：不报 Wi-Fi 加入信息，只报地址 {1}:{2}", [configuration.address, String(describing: configuration.port)]))
+            try send(AccessoryMessages.startSession(address: configuration.address, port: configuration.port,
+                deviceID: configuration.deviceID, wifi: nil))
+            return
+        }
         let wifi = try AccessoryMessages.WiFi(ssid: configuration.ssid, password: configuration.password, channel: configuration.wifiChannel)
         try send(AccessoryMessages.startSession(address: configuration.address, port: configuration.port,
             deviceID: configuration.deviceID, wifi: wifi))

@@ -17,6 +17,8 @@ struct ReceiverConfiguration {
     var wifiChannel: UInt8 = 36
     // Do not take over phone calls or microphone. Audio stays on the phone / its Bluetooth route.
     var audioEnabled = false
+    /// 手机自己开个人热点：iOS 就是 AP，不能再让它去“加入”这个 Wi-Fi。
+    var hotspotMode = false
     var rightHandDrive = false
     var widthPhysicalMM = CarPlayInfo.defaultWidthPhysicalMM
     var viewArea = DisplayViewArea.full

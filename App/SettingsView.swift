@@ -540,24 +540,37 @@ struct AppearanceView: View {
 struct SoundView: View {
     @EnvironmentObject private var engine: ProbeModel
 
-    private func routeToggle(_ route: CarLifeAudioRoute) -> some View {
-        Toggle(isOn: Binding(
-            get: { engine.audioRoute == route },
-            set: { on in
-                if on { engine.audioRoute = route }
-                else if engine.audioRoute == route { engine.audioRoute = .auto }
+    /// 单选样式：图标 + 标题 + 说明 + 右侧蓝色勾。同一时间只有一个生效。
+    private func routeRow(_ route: CarLifeAudioRoute) -> some View {
+        Button {
+            engine.audioRoute = route
+        } label: {
+            HStack(alignment: .top, spacing: 12) {
+                Image(systemName: route.symbol)
+                    .font(.system(size: 17, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: 34, height: 34)
+                    .background(route.tint, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(route.title)
+                        .font(.body)
+                        .foregroundStyle(.primary)
+                    Text(route.detail)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 8)
+                if engine.audioRoute == route {
+                    Image(systemName: "checkmark")
+                        .font(.body.weight(.semibold))
+                        .foregroundStyle(.blue)
+                }
             }
-        )) {
-            VStack(alignment: .leading, spacing: 4) {
-                Text(route.title)
-                    .font(.body)
-                Text(route.detail)
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            .padding(.vertical, 4)
+            .padding(.vertical, 6)
+            .contentShape(Rectangle())
         }
+        .buttonStyle(.plain)
     }
 
     var body: some View {
@@ -577,20 +590,14 @@ struct SoundView: View {
                 Text("要用车机或平板扬声器放音乐，就打开这项再重新连接；关掉之后 CarMix 完全不收音频。开始播放后在 iPhone 控制中心确认输出还留在 CarPlay，音量在接收设备上调。")
             }
             Section {
-                routeToggle(.usbPCM)
-                routeToggle(.bluetooth)
+                routeRow(.auto)
+                routeRow(.usbPCM)
+                routeRow(.bluetooth)
+                routeRow(.speaker)
             } header: {
                 Text("车音频传输方式")
             } footer: {
-                Text("互联通道：声音跟画面一起走 CarLife 链路，车机自己发声，不占车机蓝牙，需要插数据线；不满足条件会自动退回蓝牙通道。蓝牙通道：iPhone 通过车机蓝牙放声音，互联只传画面，延迟略高但最通用。两个开关互斥，打开一个会关掉另一个。")
-            }
-            Section {
-                routeToggle(.auto)
-                routeToggle(.speaker)
-            } header: {
-                Text("其它方式")
-            } footer: {
-                Text("自动：有线走互联通道、无线走蓝牙通道。手机外放：声音从 iPhone 出，车机只显示画面，用来验证画面/声音通路。")
+                Text("单选：点哪一项就走哪条通道，另一项自动取消，任何时候只有一个生效。互联通道＝声音跟画面一起走 CarLife 链路、车机自己发声（要插数据线）；蓝牙通道＝iPhone 走车机蓝牙 A2DP；手机外放＝声音只在 iPhone 上。更改在下次启动 CarPlay 时生效。")
             }
         }
         .navigationTitle("声音")
@@ -768,6 +775,26 @@ struct LogView: View {
                     Button("清空") { engine.clearLogs() }
                 }
             }
+        }
+    }
+}
+
+
+extension CarLifeAudioRoute {
+    var symbol: String {
+        switch self {
+        case .auto: return "wand.and.stars"
+        case .bluetooth: return "antenna.radiowaves.left.and.right"
+        case .usbPCM: return "link"
+        case .speaker: return "iphone.radiowaves.left.and.right"
+        }
+    }
+    var tint: Color {
+        switch self {
+        case .auto: return .gray
+        case .bluetooth: return .blue
+        case .usbPCM: return .green
+        case .speaker: return .orange
         }
     }
 }

@@ -153,7 +153,10 @@ final class ProbeModel: NSObject, ObservableObject {
     /// CarMix 加的：车机连手机个人热点（手机当路由）。iPhone 做 AP 时本地没有 en0 地址，
     /// 而且 bridge 接口要等车机连上才出现，所以不能按「等不到 Wi-Fi 就超时」处理。
     @Published var phoneActsAsHotspot: Bool = false {
-        didSet { defaults.set(phoneActsAsHotspot, forKey: "carmix.phoneActsAsHotspot") }
+        didSet {
+            defaults.set(phoneActsAsHotspot, forKey: "carmix.phoneActsAsHotspot")
+            carPlay.hotspotMode = phoneActsAsHotspot
+        }
     }
     @Published var strictWiredOnly = false {
         didSet { defaults.set(strictWiredOnly, forKey: "carmix.strictWiredOnly") }
@@ -849,6 +852,8 @@ final class ProbeModel: NSObject, ObservableObject {
         carPlay.audioRoute = effectiveAudioRoute
         // 互联通道要接到 CarLife 的音频 lane，只有有线配件会话有；无线自动退回蓝牙。
         carPlay.interconnectReady = (selectedMode == .wired)
+        log("carplay_start_mode hotspot=\(phoneActsAsHotspot) iface=\(ReceiverConfiguration.wifiInterfaceName()) address=\(ReceiverConfiguration.wifiIPv4Address() ?? "none") audio=\(effectiveAudioRoute.rawValue)")
+        carPlay.hotspotMode = phoneActsAsHotspot
         guard let channel = UInt8(sourceChannel), channel > 0 else {
             phaseTitle = "请输入有效的 Wi-Fi 信道，例如 36"; return
         }

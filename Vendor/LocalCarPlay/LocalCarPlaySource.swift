@@ -19,6 +19,8 @@ final class LocalCarPlaySource: ObservableObject {
     var receiveAudio: Bool = true
     /// 互联通道是否真的能用：只有有线 CarLife 配件会话那条链路能把 PCM 送进车机。
     var interconnectReady: Bool = false
+    /// 手机自己开热点给自己车机用：走「不报 Wi-Fi 加入」的启动方式。
+    var hotspotMode: Bool = false
     /// CarPlay 车辆列表里显示的名字。
     var vehicleName: String = "CarMix"
 
@@ -90,6 +92,7 @@ final class LocalCarPlaySource: ObservableObject {
             // CarMix 改过：音频流一律向 CarPlay 要，具体往哪儿送由下面的输出偏好决定。
             // 以前只在 USB PCM 时才要音频，选蓝牙时根本拿不到音轨，声音只能留在手机扬声器。
             config.audioEnabled = receiveAudio
+            config.hotspotMode = hotspotMode
             if !vehicleName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 config.name = vehicleName.trimmingCharacters(in: .whitespacesAndNewlines)
             }
