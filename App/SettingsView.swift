@@ -578,7 +578,7 @@ struct SoundView: View {
                 row(.phone)
                 row(.interconnect)
             } footer: {
-                Text("更改在下次启动 CarPlay 时生效。使用 Wi-Fi 伴音时，通话和 Siri 留在 iPhone。随画面传输需要插数据线的有线 CarLife 会话，不满足时会自动改由 iPhone 输出。")
+                Text("更改在下次启动 CarPlay 时生效。使用 Wi-Fi 伴音时，通话和 Siri 留在 iPhone。随画面传输走 CarLife 的音频通道，有线无线都支持，不占车机蓝牙；通道还没起来时会自动改由 iPhone 输出。")
             }
         }
         .navigationTitle("声音")

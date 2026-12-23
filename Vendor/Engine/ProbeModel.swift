@@ -199,10 +199,10 @@ final class ProbeModel: NSObject, ObservableObject {
     )
 
     var selectedMode: CarLifeConnectionMode { selection.selectedMode }
-    /// 「自动」按连接方式落成具体通道：有线走 USB 音频，无线走车机蓝牙。
+    /// 音频通道就两条：由 iPhone 输出、随画面传输（CarLife 音频道，有线无线都能送）。
     var resolvedAudioRoute: CarLifeAudioRoute { audioRoute }
 
-    /// 「自动」按连接方式落地：有线走 USB 音频，无线走车机蓝牙。
+    /// 兼容旧字段：解析出的通道名。
     var effectiveAudioRoute: CarLifeAudioRoute { audioRoute }
 
     /// CarMix 加的：CarPlay 车辆列表里显示的名字，以及是否显示车辆按钮。
