@@ -231,6 +231,15 @@ final class LocalNativeReceiver {
             return RTSPResponse()
         case ("POST", "/command"):
             guard session.cipher != nil else { throw ProtocolError.malformed("验证前收到 command") }
+            // CarPlay 的音频开关/音量/中断都走这条 command，把内容记下来才看得见它怎么处理音频。
+            if let plist = try? PropertyListSerialization.propertyList(from: request.body, format: nil),
+               let dict = plist as? [String: Any] {
+                let summary = dict.map { "\($0.key)=\(String(describing: $0.value).prefix(120))" }
+                    .sorted().joined(separator: " ")
+                log("carplay_command \(summary)")
+            } else {
+                log("carplay_command bytes=\(request.body.count)")
+            }
             return RTSPResponse()
         case ("TEARDOWN", _):
             if try session.media?.teardown(request.body) == true {

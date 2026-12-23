@@ -69,6 +69,9 @@ final class CarPlayAudio {
     private var packets = 0
     private var decoded = 0
     private var silentDecoded = 0
+    private var startupFailures = 0
+    private var lastPacketAt: Double = 0
+    private var stallReported = false
     private var latePackets = 0
     private var overflowPackets = 0
     private var underruns = 0
@@ -103,6 +106,7 @@ final class CarPlayAudio {
     }
     private func receive(_ wire: Data) {
         guard active else { return }
+        lastPacketAt = ProcessInfo.processInfo.systemUptime
         do {
             let packet = try cipher.receive(wire)
             let arrival = DispatchTime.now().uptimeNanoseconds / 1000
@@ -131,69 +135,8 @@ final class CarPlayAudio {
                 let now = ProcessInfo.processInfo.systemUptime
                 guard now >= retryPlaybackAt else { return }
                 retryPlaybackAt = now + 0.5
-                #if os(iOS)
-                let session = AVAudioSession.sharedInstance()
-                switch Self.outputPreference {
-                case .followSystem:
-                    // 由 iPhone 输出：跟随系统当前路由 —— 接了车机蓝牙就走 A2DP，没接就走扬声器。
-                    var options: AVAudioSession.CategoryOptions = [.allowBluetoothA2DP]
-                    if BackgroundKeepAlive.holdsAudioSession { options.insert(.mixWithOthers) }
-                    if Self.hasSpeakerOverride {
-                        try? session.overrideOutputAudioPort(.none)
-                        Self.hasSpeakerOverride = false
-                    }
-                    try session.setCategory(.playback, mode: .default, options: options)
-                    try session.setActive(true)
-                    var ports = session.currentRoute.outputs
-                    onLog?(CWL("音频输出路由：{1}", [ports.map { $0.portType.rawValue }.joined(separator: ", ")]))
-                    // carAudio 是本机这个接收端自己的虚拟路由，喂回去只有静音；这时退回扬声器并说明。
-                    if !ports.contains(where: { $0.portType == .bluetoothA2DP || $0.portType == .bluetoothLE }) {
-                        onLog?(CWL("车机蓝牙还没接上，声音先由 iPhone 扬声器出"))
-                        var fallback: AVAudioSession.CategoryOptions = [.defaultToSpeaker]
-                        if BackgroundKeepAlive.holdsAudioSession { fallback.insert(.mixWithOthers) }
-                        try? session.setCategory(.playAndRecord, mode: .default, options: fallback)
-                        try session.setActive(true)
-                        try? session.overrideOutputAudioPort(.speaker)
-                        Self.hasSpeakerOverride = true
-                        ports = session.currentRoute.outputs
-                        onLog?(CWL("音频输出路由：{1}", [ports.map { $0.portType.rawValue }.joined(separator: ", ")]))
-                    }
-                case .phoneSpeaker:
-                    // 手机外放：锁死 iPhone 扬声器，先把过期的 override 清掉再设。
-                    var options: AVAudioSession.CategoryOptions = [.defaultToSpeaker]
-                    if BackgroundKeepAlive.holdsAudioSession { options.insert(.mixWithOthers) }
-                    try? session.overrideOutputAudioPort(.none)
-                    try session.setCategory(.playAndRecord, mode: .default, options: options)
-                    try session.setActive(true)
-                    try? session.overrideOutputAudioPort(.speaker)
-                    Self.hasSpeakerOverride = true
-                    onLog?(CWL("音频输出：iPhone 扬声器"))
-                }
-                #endif
-                let engine: AVAudioEngine
-                if let existing = self.engine { engine = existing }
-                else {
-                    engine = AVAudioEngine()
-                    let player = AVAudioPlayerNode()
-                    engine.attach(player); engine.connect(player, to: engine.mainMixerNode, format: output)
-                    self.engine = engine; self.player = player
-                }
-                do { try engine.start() } catch {
-                    #if os(iOS)
-                    Self.deactivateSessionIfIdle()
-                    #endif
-                    throw error
-                }
-                playing = true; Self.playingStreams += 1
-                if let microphone {
-                    microphone.onLog = onLog
-                    DispatchQueue.main.async { microphone.start() }
-                }
-                firstTimestamp = packet.timestamp
-                onLog?(CWL("原生 {1} 播放已开始：{2} Hz，{3} 声道", [String(describing: format.name), String(describing: format.sampleRate), String(describing: format.channels)]))
-                #if os(iOS)
-                onLog?(CWL("音频输出路由：{1}", [String(describing: AVAudioSession.sharedInstance().currentRoute.outputs.map { $0.portType.rawValue }.joined(separator: ", "))]))
-                #endif
+                // 启动失败只影响这一包，不能把整条接收链路带崩。
+                if !startPlayback(packetTimestamp: packet.timestamp) { return }
             }
             guard let player else { return }
             queuedFrames += frames
@@ -231,6 +174,10 @@ final class CarPlayAudio {
     /// 每 5 秒一条：包数、解出的帧、静音包、队列、溢出、拒绝，没解出来也照打，方便判断卡在哪。
     private func reportIfDue() {
         let now = ProcessInfo.processInfo.systemUptime
+        if packets > 0, !stallReported, now - lastPacketAt > 3 {
+            stallReported = true
+            onLog?(CWL("音频停流：{1} 秒没有收到音频包，iPhone 那边把音频接到别处了", [String(describing: Int(now - lastPacketAt))]))
+        }
         guard now >= nextStatistics else { return }
         nextStatistics = now + 5
         onLog?(CWL("音频状态：数据包={1}，解码={2}，静音包={3}，队列={4}ms，欠载={5}，延迟={6}，溢出={7}，拒绝={8}",
@@ -239,6 +186,88 @@ final class CarPlayAudio {
              String(describing: latePackets), String(describing: overflowPackets), String(describing: rejected)]))
         if decoded > 0, silentDecoded == decoded {
             onLog?("音频全是静音帧：CarPlay 音频流是通的，但 iPhone 没把音乐混进来，声音还留在手机上")
+        }
+    }
+
+
+    /// 启动本机播放。每一步单独兜错并记日志，失败返回 false，下一包再试。
+    private func startPlayback(packetTimestamp: UInt32) -> Bool {
+        var step = "准备"
+        do {
+            #if os(iOS)
+            let session = AVAudioSession.sharedInstance()
+            switch Self.outputPreference {
+            case .followSystem:
+                // 由 iPhone 输出：跟随系统当前路由 —— 接了车机蓝牙就走 A2DP，没接就走扬声器。
+                step = "设置播放类别"
+                var options: AVAudioSession.CategoryOptions = [.allowBluetoothA2DP]
+                if BackgroundKeepAlive.holdsAudioSession { options.insert(.mixWithOthers) }
+                if Self.hasSpeakerOverride {
+                    try? session.overrideOutputAudioPort(.none)
+                    Self.hasSpeakerOverride = false
+                }
+                try session.setCategory(.playback, mode: .default, options: options)
+                step = "激活音频会话"
+                try session.setActive(true)
+                var ports = session.currentRoute.outputs
+                onLog?(CWL("音频输出路由：{1}", [ports.map { $0.portType.rawValue }.joined(separator: ", ")]))
+                // carAudio 是本机这个接收端自己的虚拟路由，喂回去只有静音；这时退回扬声器并说明。
+                if !ports.contains(where: { $0.portType == .bluetoothA2DP || $0.portType == .bluetoothLE }) {
+                    onLog?(CWL("车机蓝牙还没接上，声音先由 iPhone 扬声器出"))
+                    step = "退回扬声器"
+                    var fallback: AVAudioSession.CategoryOptions = [.defaultToSpeaker]
+                    if BackgroundKeepAlive.holdsAudioSession { fallback.insert(.mixWithOthers) }
+                    try? session.setCategory(.playAndRecord, mode: .default, options: fallback)
+                    try session.setActive(true)
+                    try? session.overrideOutputAudioPort(.speaker)
+                    Self.hasSpeakerOverride = true
+                    ports = session.currentRoute.outputs
+                    onLog?(CWL("音频输出路由：{1}", [ports.map { $0.portType.rawValue }.joined(separator: ", ")]))
+                }
+            case .phoneSpeaker:
+                // 手机外放：锁死 iPhone 扬声器，先把过期的 override 清掉再设。
+                step = "锁扬声器"
+                var options: AVAudioSession.CategoryOptions = [.defaultToSpeaker]
+                if BackgroundKeepAlive.holdsAudioSession { options.insert(.mixWithOthers) }
+                try? session.overrideOutputAudioPort(.none)
+                try session.setCategory(.playAndRecord, mode: .default, options: options)
+                try session.setActive(true)
+                try? session.overrideOutputAudioPort(.speaker)
+                Self.hasSpeakerOverride = true
+                onLog?(CWL("音频输出：iPhone 扬声器"))
+            }
+            #endif
+            step = "建播放图"
+            let engine: AVAudioEngine
+            if let existing = self.engine { engine = existing }
+            else {
+                engine = AVAudioEngine()
+                let player = AVAudioPlayerNode()
+                engine.attach(player); engine.connect(player, to: engine.mainMixerNode, format: output)
+                self.engine = engine; self.player = player
+            }
+            step = "启动 AVAudioEngine"
+            try engine.start()
+            playing = true; Self.playingStreams += 1
+            if let microphone {
+                microphone.onLog = onLog
+                DispatchQueue.main.async { microphone.start() }
+            }
+            firstTimestamp = packetTimestamp
+            onLog?(CWL("原生 {1} 播放已开始：{2} Hz，{3} 声道", [String(describing: format.name), String(describing: format.sampleRate), String(describing: format.channels)]))
+            #if os(iOS)
+            onLog?(CWL("音频输出路由：{1}", [String(describing: AVAudioSession.sharedInstance().currentRoute.outputs.map { $0.portType.rawValue }.joined(separator: ", "))]))
+            #endif
+            return true
+        } catch {
+            startupFailures += 1
+            if startupFailures <= 3 {
+                onLog?(CWL("音频播放启动失败（{1}）：{2}", [step, String(describing: error.localizedDescription)]))
+            }
+            #if os(iOS)
+            Self.deactivateSessionIfIdle()
+            #endif
+            return false
         }
     }
 
