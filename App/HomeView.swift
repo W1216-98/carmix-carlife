@@ -250,7 +250,7 @@ struct HomeView: View {
             Button {
                 toggle()
             } label: {
-                Text(running ? "停止" : "开始")
+                Text(running ? "停止" : (engine.returnedToCarUI ? "恢复投屏" : "开始"))
                     .font(.headline)
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 15)
@@ -286,6 +286,11 @@ struct HomeView: View {
                     waitForPictureThenCast(attempt: 0)
                 }
             }
+            return
+        }
+        if engine.returnedToCarUI {
+            // 车辆按钮回的是车机桌面，CarPlay 一直连着，这里只把画面重新推回去。
+            engine.resumeProjection()
             return
         }
         if engine.isRunning {

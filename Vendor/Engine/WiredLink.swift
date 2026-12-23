@@ -19,6 +19,7 @@ final class CarLifeWiredLink: NSObject, StreamDelegate, CarLifeSessionHost {
     weak var delegate: CarLifeServerDelegate?
     private let declaredProtocols: [String]
     private let audioRoute: CarLifeAudioRoute
+    private var pcmSent = 0
     private let audioInbox = CarLifeVideoGate()
     private var audioDropped = 0
     private let pipeline = CarLifePipelineStats()
@@ -421,6 +422,8 @@ final class CarLifeWiredLink: NSObject, StreamDelegate, CarLifeSessionHost {
     func sendPCM(_ lane: CarLifeAudioLane, data: Data?, timestamp: UInt32 = 0) {
         guard audioRoute == .interconnect else { return }
         if let data {
+            pcmSent += 1
+            if pcmSent == 1 || pcmSent % 500 == 0 { log("pcm_lane_sent count=\(pcmSent) bytes=\(data.count)") }
             let admitted = audioInbox.submit(keyframe: true)
             guard admitted.accepted else { return }
             if !worker.perform({ [weak self] in

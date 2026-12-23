@@ -200,6 +200,8 @@ final class ProbeModel: NSObject, ObservableObject {
 
     var selectedMode: CarLifeConnectionMode { selection.selectedMode }
     /// 音频通道就两条：由 iPhone 输出、随画面传输（CarLife 音频道，有线无线都能送）。
+    /// 点了车辆按钮回到车机桌面后，CarPlay 仍连着，只等用户恢复推画面。
+    @Published private(set) var returnedToCarUI = false
     var resolvedAudioRoute: CarLifeAudioRoute { audioRoute }
 
     /// 兼容旧字段：解析出的通道名。
@@ -494,6 +496,7 @@ final class ProbeModel: NSObject, ObservableObject {
 
     func start() {
         guard !isRunning else { return }
+        returnedToCarUI = false
         guard carPlay.isReady else {
             phaseTitle = "请先启动本机 CarPlay 并确认预览画面"
             log("carlife_start_waiting_real_carplay_source")
@@ -976,10 +979,26 @@ final class ProbeModel: NSObject, ObservableObject {
         carPlay.suspendPreviewOnly()
         log("local_preview_kept_alive background_keepalive=\(carPlay.backgroundIsRunning)")
     }
-    /// CarPlay 首页车辆按钮：像 CarPlay 那样回到车机自己的界面，投屏断开、会话结束。
+    /// CarPlay 首页车辆按钮：只停 CarLife 投屏，让车机回到自己的桌面；
+    /// CarPlay 会话照常连着，所以这不是断开连接，随时可以恢复推画面。
     func returnToCarUI() {
-        stopLocalCarPlay()
-        phaseTitle = "已回到车机界面；点「启动」可以重新投屏"
+        guard !returnedToCarUI else { return }
+        returnedToCarUI = true
+        stop()
+        phaseTitle = "已回到车机桌面，CarPlay 仍保持连接；点「恢复投屏」把画面推回车机"
+        status = CarLifeStatus(state: .closed)
+        log("car_ui_return 保持 CarPlay 会话，只停 CarLife 投屏")
+    }
+
+    /// 从车机桌面回到 CarPlay 画面：复用原有监听，等车机再次回连。
+    func resumeProjection() {
+        guard returnedToCarUI else { return }
+        returnedToCarUI = false
+        guard carPlay.isReady else {
+            phaseTitle = "CarPlay 画面还没就绪，请点「开始」重新建立"; return
+        }
+        start()
+        log("car_ui_resume 重新开始推画面")
     }
 
     func stopLocalCarPlay() {
