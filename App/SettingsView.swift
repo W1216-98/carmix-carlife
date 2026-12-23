@@ -496,6 +496,8 @@ struct VehicleButtonsView: View {
 struct LogView: View {
     @EnvironmentObject private var engine: ProbeModel
     @Environment(\.dismiss) private var dismiss
+    @State private var shareItem: LogShareItem?
+    @State private var hint: String?
 
     var body: some View {
         NavigationStack {
@@ -519,15 +521,54 @@ struct LogView: View {
             }
             .navigationTitle("运行日志")
             .navigationBarTitleDisplayMode(.inline)
+            .sheet(item: $shareItem) { item in
+                ActivityView(items: [item.url])
+                    .presentationDetents([.medium, .large])
+            }
+            .alert("提示", isPresented: Binding(get: { hint != nil }, set: { if !$0 { hint = nil } })) {
+                Button("知道了", role: .cancel) { hint = nil }
+            } message: {
+                Text(hint ?? "")
+            }
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     Button("关闭") { dismiss() }
                 }
                 ToolbarItemGroup(placement: .topBarTrailing) {
-                    ShareLink(item: engine.logFileURL) { Image(systemName: "square.and.arrow.up") }
+                    Button {
+                        if let url = engine.exportLogFile() {
+                            shareItem = LogShareItem(url: url)
+                        } else {
+                            UIPasteboard.general.string = engine.logText()
+                            hint = "导出失败，已把日志复制到剪贴板，直接粘贴发送即可。"
+                        }
+                    } label: {
+                        Image(systemName: "square.and.arrow.up")
+                    }
+                    Button("复制") {
+                        UIPasteboard.general.string = engine.logText()
+                        hint = "日志已复制，去微信/豆包粘贴发出去就行。"
+                    }
                     Button("清空") { engine.clearLogs() }
                 }
             }
         }
     }
+}
+
+
+struct LogShareItem: Identifiable {
+    let id = UUID()
+    let url: URL
+}
+
+/// 自己包的分享面板：分享一份复制出来的 txt，避免直接分享运行中的日志文件把 App 带崩。
+struct ActivityView: UIViewControllerRepresentable {
+    let items: [Any]
+
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: items, applicationActivities: nil)
+    }
+
+    func updateUIViewController(_ controller: UIActivityViewController, context: Context) {}
 }

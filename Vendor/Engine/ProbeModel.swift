@@ -1254,6 +1254,25 @@ final class ProbeModel: NSObject, ObservableObject {
     /// 之前只有「详细日志」开关被拨动时才填 logs，平时打开永远是空的。
     func refreshLogSnapshot() { fileLog.flush(); logs = fileLog.tail(limit: 400) }
 
+    /// 直接把日志读成字符串，给「复制」用，不经过分享面板。
+    func logText() -> String {
+        fileLog.flush()
+        return (try? String(contentsOf: fileLog.fileURL, encoding: .utf8)) ?? ""
+    }
+
+    /// 分享前先复制成一份稳定的 .txt：直接分享运行中的日志文件，分享面板偶尔会闪退。
+    func exportLogFile() -> URL? {
+        let text = logText()
+        let body = text.isEmpty ? "CarMix 没有记录到日志。\n" : text
+        let base = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+        let dir = base.appendingPathComponent("CarMixLogs", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let stamp = Self.formatter.string(from: Date()).replacingOccurrences(of: ":", with: "-")
+        let url = dir.appendingPathComponent("CarMix日志_\(stamp).txt")
+        do { try body.write(to: url, atomically: true, encoding: .utf8); return url } catch { return nil }
+    }
+
     /// Clears the on-screen list and the file together, then records one marker line.
     ///
     /// Clearing both matters: the relaunch restore reads the file, so clearing only the screen
