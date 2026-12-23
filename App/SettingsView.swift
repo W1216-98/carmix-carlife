@@ -48,15 +48,44 @@ struct SettingsView: View {
                     NavigationLink { VehicleButtonsView() } label: {
                         row("car.fill", .teal, "车辆名称与按钮", detail: nil)
                     }
+                    NavigationLink { HandlebarKeysView() } label: {
+                        row("gamecontroller.fill", .blue, "车把按键（实验）", detail: nil)
+                    }
                 }
 
-                Section {
-                    Text("CarMix 车连 " + version)
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                        .frame(maxWidth: .infinity, alignment: .center)
-                        .listRowBackground(Color.clear)
+                Section("电池") {
+                    NavigationLink { BatteryView() } label: {
+                        row("battery.100", .green, "电池与 BMS", detail: nil)
+                    }
                 }
+
+                Section("后台与画中画") {
+                    Toggle(isOn: $engine.backgroundEnabled) {
+                        row("lock.fill", .purple, "锁屏与后台继续运行", detail: nil)
+                    }
+                    NavigationLink { PiPTimingView() } label: {
+                        row("rectangle.on.rectangle", .indigo, "画中画开启时机", detail: "离开 App 时")
+                    }
+                }
+
+                Section("支持") {
+                    NavigationLink { AuthorView() } label: {
+                        row("heart.fill", .red, "关注作者", detail: "仓库")
+                    }
+                    NavigationLink { CoffeeView() } label: {
+                        row("cup.and.saucer.fill", .orange, "请我喝杯咖啡", detail: nil)
+                    }
+                    NavigationLink { DiagnosticsView() } label: {
+                        row("stethoscope", .mint, "诊断与实验", detail: nil)
+                    }
+                    NavigationLink { FeedbackView() } label: {
+                        row("bubble.left.and.text.bubble.right.fill", .blue, "反馈与建议", detail: nil)
+                    }
+                    NavigationLink { AboutView() } label: {
+                        row("info", .gray, "关于", detail: nil)
+                    }
+                }
+
             }
             .navigationTitle("设置")
             .navigationBarTitleDisplayMode(.inline)
@@ -74,12 +103,6 @@ struct SettingsView: View {
                 }
             }
         }
-    }
-
-    private var version: String {
-        let v = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.0"
-        let b = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "1"
-        return "v\(v) (\(b))"
     }
 
     private func row(_ symbol: String, _ color: Color, _ title: String, detail: String?) -> some View {

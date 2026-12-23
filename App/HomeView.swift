@@ -3,6 +3,8 @@ import SwiftUI
 struct HomeView: View {
     @EnvironmentObject private var engine: ProbeModel
     @EnvironmentObject private var store: OutputStore
+    @Environment(\.scenePhase) private var scenePhase
+    @AppStorage("carmix.pip.onLeave") private var pipOnLeave = true
 
     @State private var showSettings = false
     @State private var showLogs = false
@@ -46,6 +48,16 @@ struct HomeView: View {
             }
             .onAppear { route(store.target) }
             .onChange(of: store.target) { _, value in route(value) }
+            .onChange(of: scenePhase) { _, phase in
+                switch phase {
+                case .background:
+                    if pipOnLeave { engine.backgroundedKeepingStream() } else { engine.backgrounded() }
+                case .active:
+                    engine.prepare()
+                default:
+                    break
+                }
+            }
         }
     }
 
@@ -122,7 +134,7 @@ struct HomeView: View {
         ZStack {
             RoundedRectangle(cornerRadius: 18, style: .continuous)
                 .fill(Color.black)
-            if engine.carPlay.isActive {
+            if engine.carPlay.isActive && engine.carPlay.frames > 0 {
                 CarPlaySurfaceView(surface: engine.carPlay.surface)
                     .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
             } else {
@@ -188,9 +200,23 @@ struct HomeView: View {
         }
         if engine.isRunning {
             engine.stop()
-        } else {
-            engine.start()
+            engine.stopLocalCarPlay()
+            return
         }
+        // 这一步必须走 startProjection：它会先起本机 CarPlay，等画面就绪再自动接上 CarLife。
+        // 直接调 start() 会因为本机画面还没就绪被拦下来，表现就是「点了没反应」。
+        let profile = engine.hotspotSSID.trimmingCharacters(in: .whitespacesAndNewlines)
+        if profile.isEmpty {
+            if store.target == .wired {
+                engine.hotspotSSID = "CarLife"
+                _ = engine.saveWiFiProfile()
+                engine.startProjection()
+            } else {
+                alertText = "先去「设置 → Wi-Fi 预设」存一下车机热点名和密码（无线必须），再回来点开始。"
+            }
+            return
+        }
+        engine.startProjection()
     }
 
     private func route(_ target: OutputTarget) {
