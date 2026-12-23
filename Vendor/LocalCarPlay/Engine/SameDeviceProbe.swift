@@ -149,6 +149,9 @@ final class SameDeviceProbe {
             }
         } catch { finish(CWL("本机配件会话失败：{1}", [String(describing: error.localizedDescription)])) }
     }
+    /// 点了 CarPlay 首页的车辆按钮，iOS 会下发这条消息，我们要让车机回到自己的界面。
+    var onRequestCarUI: (() -> Void)?
+
     private func handle(_ message: IAP2Message) throws {
         guard let identity, let configuration else { return }
         onLog?(String(format: CWL("收到 iAP2 消息 0x%04X"), message.id))
@@ -238,7 +241,14 @@ final class SameDeviceProbe {
                 [String(describing: lanes.laneGuidanceIndex.map(String.init) ?? "?"),
                  String(describing: lanes.lanes.count)]))
             onRouteChanged?(routeState)
-        default: onLog?(String(format: CWL("未处理的配件消息 0x%04X"), message.id))
+        default:
+            // 车辆按钮的回退请求在 0x43xx 段里：命中就回退到车机自己的界面，其余只记录。
+            if (0x4302...0x43ff).contains(message.id) {
+                onLog?(String(format: "iap2_request_car_ui id=0x%04X", message.id))
+                onRequestCarUI?()
+            } else {
+                onLog?(String(format: "iap2_unknown id=0x%04X", message.id))
+            }
         }
     }
 

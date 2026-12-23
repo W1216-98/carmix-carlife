@@ -24,12 +24,26 @@ final class LocalCarPlaySource: ObservableObject {
     /// CarPlay 车辆列表里显示的名字。
     var vehicleName: String = "CarMix"
 
+
+    /// CarPlay 车辆按钮只接受正方形、边长不超过 192px 的 PNG，所以这里把 App 图标缩一份。
+    static func defaultVehicleIconPNG() -> Data? {
+        guard let image = UIImage(named: "CarButton") else { return nil }
+        let side: CGFloat = 180
+        let format = UIGraphicsImageRendererFormat.default()
+        format.scale = 1
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: side, height: side), format: format)
+        let square = renderer.image { _ in image.draw(in: CGRect(x: 0, y: 0, width: side, height: side)) }
+        return square.pngData()
+    }
+
     static var vehicleIconURL: URL {
         let base = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
             ?? URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
         return base.appendingPathComponent("vehicle-icon.png")
     }
     var onNowPlaying: ((IAP2NowPlayingState) -> Void)?
+    /// CarPlay 首页那个车辆按钮被点了：车机要回自己的界面。
+    var onRequestCarUI: (() -> Void)?
     private let receiver = LocalNativeReceiver()
     private let probe = SameDeviceProbe()
     private let keepAlive = BackgroundKeepAlive()
@@ -64,6 +78,9 @@ final class LocalCarPlaySource: ObservableObject {
         }
         audioBridge.onLog = { [weak self] line in DispatchQueue.main.async { self?.onLog?(line) } }
         probe.onNowPlaying = { [weak self] state in self?.onNowPlaying?(state) }
+        probe.onRequestCarUI = { [weak self] in
+            DispatchQueue.main.async { self?.onRequestCarUI?() }
+        }
         surface.onFrameEnqueued = { [weak self] in self?.checkDisplayReady() }
         surface.onLog = { [weak self] in self?.onLog?($0) }
         surface.onTouches = { [weak self] points in
@@ -98,7 +115,12 @@ final class LocalCarPlaySource: ObservableObject {
                 config.name = vehicleName.trimmingCharacters(in: .whitespacesAndNewlines)
             }
             // 用户从照片选的车辆图标：CarPlay 车辆列表里就用它。
+            // CarPlay 首页左上角那个空格就是车辆按钮位：没图标时它是个灰色空框。
+            // 有用户自选图标就用它，没有就用 App 自己的图标，点了由下面 requestCarUI 回退到车机界面。
             if let icon = try? Data(contentsOf: Self.vehicleIconURL), !icon.isEmpty {
+                config.oemIconPNG = icon
+                config.oemIconLabel = config.name
+            } else if let icon = Self.defaultVehicleIconPNG() {
                 config.oemIconPNG = icon
                 config.oemIconLabel = config.name
             }

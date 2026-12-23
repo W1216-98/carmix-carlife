@@ -370,6 +370,13 @@ final class ProbeModel: NSObject, ObservableObject {
             self.mediaMetadata = value
             if self.audioRoute == .interconnect { self.restartLyricMarquee() }
         }
+        carPlay.onRequestCarUI = { [weak self] in
+            Task { @MainActor in
+                guard let self else { return }
+                self.log("car_ui_requested 车辆按钮被点，已断开投屏回到车机界面")
+                self.returnToCarUI()
+            }
+        }
         carPlay.onRouteChanged = { [weak self] state in
             Task { @MainActor in self?.handleRoute(state) }
         }
@@ -972,6 +979,12 @@ final class ProbeModel: NSObject, ObservableObject {
         carPlay.suspendPreviewOnly()
         log("local_preview_kept_alive background_keepalive=\(carPlay.backgroundIsRunning)")
     }
+    /// CarPlay 首页车辆按钮：像 CarPlay 那样回到车机自己的界面，投屏断开、会话结束。
+    func returnToCarUI() {
+        stopLocalCarPlay()
+        phaseTitle = "已回到车机界面；点「启动」可以重新投屏"
+    }
+
     func stopLocalCarPlay() {
         cancelProjectionRetry()
         connectWhenReady = false
