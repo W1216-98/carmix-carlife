@@ -140,7 +140,7 @@ final class ProbeModel: NSObject, ObservableObject {
     /// 关了之后没插线就真的连不上，方便区分「USB 通了」还是「只是同一网段通了」。
     /// CarMix 加的：车机连手机个人热点（手机当路由）。iPhone 做 AP 时本地没有 en0 地址，
     /// 而且 bridge 接口要等车机连上才出现，所以不能按「等不到 Wi-Fi 就超时」处理。
-    @Published var phoneActsAsHotspot: Bool {
+    @Published var phoneActsAsHotspot: Bool = false {
         didSet { defaults.set(phoneActsAsHotspot, forKey: "carmix.phoneActsAsHotspot") }
     }
     @Published var strictWiredOnly = false {
