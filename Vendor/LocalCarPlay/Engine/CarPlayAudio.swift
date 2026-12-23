@@ -105,6 +105,9 @@ final class CarPlayAudio {
             let arrival = DispatchTime.now().uptimeNanoseconds / 1000
             // Decode every accepted compressed packet to preserve the codec's overlap state.
             packets += 1
+            if packets == 1 {
+                onLog?(CWL("音频收到首个数据包：{1}，长度 {2} 字节", [String(describing: format.name), String(describing: packet.samples.count)]))
+            }
             if let lastTimestamp, Int32(bitPattern: packet.timestamp &- lastTimestamp) <= 0 { latePackets += 1; return }
             lastTimestamp = packet.timestamp
             guard let buffer = try decoder.decode(packet.samples) else { return }

@@ -752,7 +752,16 @@ final class ProbeModel: NSObject, ObservableObject {
     /// One entry point for the button, URL Scheme, App Intent and automatic triggers.
     /// `connectWhenReady` keeps the transport start pending until the local CarPlay source
     /// reports a real frame, which is the ordering the head unit already accepts.
+    private var lastProjectionStartAt = Date.distantPast
+
     func startProjection(trigger: CarLifeProjectionTrigger = .manual) {
+        // 连点或界面重绘会连续调进来，以前每次都重建看门狗、把正在建立的会话打断。
+        let now = Date()
+        if now.timeIntervalSince(lastProjectionStartAt) < 1.5 {
+            log("projection_start_debounced trigger=\(trigger.rawValue)")
+            return
+        }
+        lastProjectionStartAt = now
         lastProjectionTrigger = trigger.rawValue
         connectWhenReady = true
         if isRunning {
@@ -795,6 +804,8 @@ final class ProbeModel: NSObject, ObservableObject {
     private var readyWatchdogRestarts = 0
 
     func startReadyWatchdog() {
+        // 会话已经在建立中就不要再把计时器清零，否则永远等不到 25 秒的重启。
+        if readyWatchdog != nil, carPlay.isActive { return }
         readyWatchdog?.invalidate()
         readyWatchdogTicks = 0
         readyWatchdogRestarts = 0

@@ -546,6 +546,11 @@ struct SoundView: View {
                 Toggle(isOn: $engine.receiveCarPlayAudio) {
                     Text("接收 CarPlay 音频")
                 }
+                if !engine.receiveCarPlayAudio {
+                    Label("已关闭：本次连接不会有任何声音", systemImage: "speaker.slash.fill")
+                        .font(.footnote)
+                        .foregroundStyle(.red)
+                }
             } header: {
                 Text("声音")
             } footer: {
