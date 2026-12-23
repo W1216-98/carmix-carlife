@@ -847,12 +847,9 @@ final class ProbeModel: NSObject, ObservableObject {
     }
 
     func startLocalCarPlay() {
-        if effectiveAudioRoute == .interconnect, selectedMode != .wired {
-            phaseTitle = "随画面传输要先选「有线 CarLife」并插数据线，无线时用「由 iPhone 输出」"; return
-        }
         carPlay.audioRoute = effectiveAudioRoute
-        // 互联通道要接到 CarLife 的音频 lane，只有有线配件会话有；无线自动退回蓝牙。
-        carPlay.interconnectReady = (selectedMode == .wired)
+        // 互联通道接 CarLife 第 3 条音频道，无线（7 条 TCP 通道）和有线都走这套消息。
+        carPlay.interconnectReady = true
         log("carplay_start_mode hotspot=\(phoneActsAsHotspot) iface=\(ReceiverConfiguration.wifiInterfaceName()) address=\(ReceiverConfiguration.wifiIPv4Address() ?? "none") audio=\(effectiveAudioRoute.rawValue)")
         carPlay.hotspotMode = phoneActsAsHotspot
         guard let channel = UInt8(sourceChannel), channel > 0 else {

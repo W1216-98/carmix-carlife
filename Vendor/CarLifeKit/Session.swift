@@ -753,7 +753,9 @@ final class CarLifeSession {
     /// Build-142 sends one mixed 48 kHz stereo lane; prompts and voice are mixed on the phone.
     @discardableResult
     func sendPCM(_ lane: CarLifeAudioLane, data: Data, timestamp: UInt32 = 0) -> Bool {
-        guard config.usbAudioEnabled, accessorySession, authenticated, streaming,
+        // CarMix 改过：音频 lane 不再要求 USB 配件会话，无线 CarLife 的 7 条 TCP 通道里
+        // 第 3 条就是音频道，同一套消息号照样能送，这样「随画面传输」在 Wi-Fi 下也能出声。
+        guard config.usbAudioEnabled, authenticated, streaming,
               lane == .music, data.count == lane.packetBytes else { return false }
         if !audioStreamOpen {
             guard write(CarLifeMessage(channel: lane.rawValue, id: lane.initID,
@@ -771,7 +773,7 @@ final class CarLifeSession {
         diagnostic("usb_audio_stopped channel=3")
     }
     func sendMediaMetadata(_ value: CarLifeMediaMetadata) -> Bool {
-        guard config.usbAudioEnabled, accessorySession else { return false }
+        guard config.usbAudioEnabled else { return false }
         pendingMediaMetadata = value
         guard authenticated, audioSequenceStarted else { return false }
         return write(CarLifeMessage(channel: 1, id: 0x35,

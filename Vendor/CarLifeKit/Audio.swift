@@ -13,7 +13,7 @@ enum CarLifeAudioRoute: String, CaseIterable {
     var detail: String {
         switch self {
         case .phone: return "用 iPhone 当前的声音输出。想让车机出声，请先配对并选中车机蓝牙。"
-        case .interconnect: return "由接收画面的设备播放，声音跟画面一起走互联链路，不占用车机蓝牙。"
+        case .interconnect: return "由接收画面的设备播放，声音跟画面一起走互联链路（第 3 条音频道），不占用车机蓝牙。"
         }
     }
     /// 旧版本存的是 auto/bluetooth/usbPCM/speaker，迁移到这两条上。

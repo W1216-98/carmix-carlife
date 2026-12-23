@@ -128,7 +128,7 @@ final class LocalCarPlaySource: ObservableObject {
             // 蓝牙/外放都必须留在本机 AVAudioEngine 里播，否则声音会被 USB 桥吃掉。
             var route = audioRoute
             if route == .interconnect, !interconnectReady {
-                onLog?("interconnect_unavailable 随画面传输需要有线 CarLife 会话，本次改由 iPhone 输出")
+                onLog?("interconnect_unavailable 互联音频通道还没就绪，本次先由 iPhone 输出")
                 route = .phone
             }
             let usesUSB = (route == .interconnect)
@@ -384,6 +384,14 @@ final class LocalCarPlaySource: ObservableObject {
         let points = contacts.filter(\.pressed).compactMap { contact -> TouchPoint? in
             guard let p = geometry.sourcePoint(x: contact.x, y: contact.y) else { return nil }
             return TouchPoint(id: contact.id, x: p.x, y: p.y)
+        }
+        // CarPlay 首页左上角那个车辆按钮（我们放的 CarMix 图标）在 1280×720 画面上大约
+        // 落在 x 2%~20%、y 12%~36%。iOS 不一定会发 requestUI，所以这里直接兜住这一块点击。
+        if let first = points.first, first.x < 0.20, (0.12...0.36).contains(first.y) {
+            onLog?("car_ui_tap 命中车辆按钮区域，回到车机界面")
+            releaseCarTouches()
+            onRequestCarUI?()
+            return
         }
         receiver.touches(source: "car", points)
     }
