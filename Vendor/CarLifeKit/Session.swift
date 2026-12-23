@@ -263,6 +263,8 @@ final class CarLifeSession {
                     if config.usbAudioEnabled { beginAudioSequence() }
                 }
                 streaming = true
+                // 无线也要走一遍音频声明序列，否则车机不认第 3 条通道上的音频包。
+                if config.usbAudioEnabled { beginAudioSequence() }
                 stage("video_requested")
                 lastKeyframeRequestAt = clock()
                 host?.sessionRequestsKeyframe()
@@ -729,7 +731,7 @@ final class CarLifeSession {
     /// channel 0, the 48 kHz / stereo / 16-bit declaration on audio channel 3, and a
     /// music MODULE_STATUS {1:1, 2:{moduleID:3, status:1}}.
     private func beginAudioSequence() {
-        guard config.usbAudioEnabled, accessorySession, !audioSequenceStarted else { return }
+        guard config.usbAudioEnabled, !audioSequenceStarted else { return }
         audioSequenceStarted = true
         let foreground = CarLifeMessage(channel: 1, id: 0x1B, payload: Data(),
             controlChannel: 3, controlSubtype: 0)

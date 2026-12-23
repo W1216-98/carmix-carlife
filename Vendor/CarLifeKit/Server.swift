@@ -298,6 +298,21 @@ final class CarLifeServer: CarLifeSessionHost {
     }
     var isStreaming: Bool { queue.sync { session?.streaming ?? false } }
 
+    /// 无线模式把 CarPlay 解出的 PCM 送进 CarLife 音频道。
+    /// 以前只有有线走 WiredLink.sendPCM，无线这条路根本没接汇点，所以「随画面传输」在 Wi-Fi 下必静音。
+    private var pcmSent = 0
+    func sendPCM(_ lane: CarLifeAudioLane, data: Data?, timestamp: UInt32 = 0) {
+        guard let data, !data.isEmpty else { return }
+        queue.async { [weak self] in
+            guard let self, self.running, let session = self.session,
+                  session.sendPCM(lane, data: data, timestamp: timestamp) else { return }
+            self.pcmSent += 1
+            if self.pcmSent == 1 || self.pcmSent % 500 == 0 {
+                self.log("pcm_lane_sent count=\(self.pcmSent) bytes=\(data.count) transport=wireless")
+            }
+        }
+    }
+
     /// NAVI_NEXT_TURN_INFO, written on the session queue like every other control message.
     func sendNextTurn(_ info: CarLifeNextTurnInfo) -> Bool {
         queue.sync { session?.sendNextTurn(info) ?? false }

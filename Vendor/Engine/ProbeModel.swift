@@ -593,10 +593,17 @@ final class ProbeModel: NSObject, ObservableObject {
                     phaseTitle = "请输入有效的局域网 IPv4 地址，或打开自动寻找车机"
                     return
                 }
+                // 随画面传输要在无线下也出声：车机 7 条 TCP 通道的第 3 条就是音频道。
+                config.usbAudioEnabled = (audioRoute == .interconnect)
                 config.configureDiscovery(automatic: automaticDiscovery, savedAddress: target, gateway: gatewayAddress)
                 let server = try CarLifeServer(config: config)
                 server.delegate = listenerObserver
                 self.server = server
+                if audioRoute == .interconnect {
+                    carPlay.audioBridge.setSink { [weak server] lane, bytes, stamp in
+                        server?.sendPCM(lane, data: bytes, timestamp: stamp)
+                    }
+                }
                 try server.start()
                 refreshNetwork()
                 discovery = config.targetAddress.map { "手动单播 \($0)" } ?? "自动寻找车机，无需填写 IP"
