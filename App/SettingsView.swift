@@ -510,6 +510,13 @@ struct LogView: View {
                     }
                 }
             }
+            .task {
+                engine.refreshLogSnapshot()
+                while !Task.isCancelled {
+                    try? await Task.sleep(nanoseconds: 1_500_000_000)
+                    engine.refreshLogSnapshot()
+                }
+            }
             .navigationTitle("运行日志")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

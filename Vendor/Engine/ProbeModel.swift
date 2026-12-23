@@ -394,6 +394,8 @@ final class ProbeModel: NSObject, ObservableObject {
     }
 
     func prepare() {
+
+        if !launchMarked { launchMarked = true; log("app_launch") }
         foreground = true
         refreshNetwork()
         wifiPath.start()
@@ -754,6 +756,7 @@ final class ProbeModel: NSObject, ObservableObject {
 
     // MARK: - CarMix 加的：本机 CarPlay 起了却一直不出画面的看门狗
 
+    private var launchMarked = false
     private var readyWatchdog: Timer?
     private var readyWatchdogTicks = 0
     private var readyWatchdogRestarts = 0
@@ -1228,7 +1231,7 @@ final class ProbeModel: NSObject, ObservableObject {
     func setSettingsVisible(_ value: Bool) { settingsVisible = value; applyPreviewPolicy() }
     func setDiagnosticsVisible(_ value: Bool) {
         diagnosticsVisible = value
-        logs = value ? fileLog.tail(limit: 100) : []
+        if value { refreshLogSnapshot() }
         if value { stats = telemetry.snapshot() }
     }
     func showTemporaryPreview() {
@@ -1247,6 +1250,9 @@ final class ProbeModel: NSObject, ObservableObject {
         } else if carPlay.previewIsPaused { carPlay.showPreview() }
     }
     var logFileURL: URL { fileLog.flush(); return fileLog.fileURL }
+    /// CarMix 加的：日志页每次打开都从文件里取一份真实内容。
+    /// 之前只有「详细日志」开关被拨动时才填 logs，平时打开永远是空的。
+    func refreshLogSnapshot() { fileLog.flush(); logs = fileLog.tail(limit: 400) }
 
     /// Clears the on-screen list and the file together, then records one marker line.
     ///
