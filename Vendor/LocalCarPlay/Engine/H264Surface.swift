@@ -29,6 +29,9 @@ final class H264Surface: UIView {
     private var awaitingKeyframe = false
     private var suspended = false
     private var inactive = false
+    /// CarMix 加的：手指拖动时若预览停住，用它判断多久没进新帧，然后自救。
+    private var carMixLastEnqueueAt: Double = 0
+    private var carMixStallCheck: DispatchWorkItem?
     private var flushOnNextKeyframe = false
     // One decoded frame, in memory only. It covers the renderer while iOS releases/recreates
     // its decoder; no extra video decoder or per-frame screenshot work is needed.
@@ -278,6 +281,7 @@ final class H264Surface: UIView {
         while display.isReadyForMoreMediaData, !pending.isEmpty {
             let (sample, bytes) = pending.removeFirst(); pendingBytes -= bytes
             display.enqueue(sample)
+            carMixLastEnqueueAt = ProcessInfo.processInfo.systemUptime
             hasEnqueuedFrame = true
             onFrameEnqueued?()
             checkForFreshDisplay()
@@ -410,8 +414,32 @@ final class H264Surface: UIView {
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) { publish() }
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
         touches.forEach { fingers.removeValue(forKey: ObjectIdentifier($0)) }; publish()
+        scheduleStallCheck()
     }
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
         touches.forEach { fingers.removeValue(forKey: ObjectIdentifier($0)) }; publish()
+        scheduleStallCheck()
+    }
+
+    // MARK: - CarMix 加的：拖动后手机预览卡住的兜底
+
+    /// 手指在车机上滑动时车机跟上了、手机预览却停住，多是 layer 进了 inactive/等待关键帧
+    /// 却没人再送帧。这里在抬手 1 秒后检查是否还在进帧，不进就复位并要一张关键帧。
+    private func scheduleStallCheck() {
+        carMixStallCheck?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, !self.suspended else { return }
+            let gap = ProcessInfo.processInfo.systemUptime - self.carMixLastEnqueueAt
+            guard gap > 1.0 else { return }
+            self.inactive = false
+            self.awaitingKeyframe = true
+            self.flushOnNextKeyframe = true
+            self.releaseHeldImage()
+            self.display.stopRequestingMediaData(); self.requesting = false
+            self.onLog?("preview_stall_recover gap=\(String(format: "%.2f", gap))")
+            self.onKeyframeNeeded?(CWL("预览卡住，重新要关键帧"))
+        }
+        carMixStallCheck = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0, execute: work)
     }
 }

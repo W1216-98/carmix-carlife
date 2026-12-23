@@ -138,6 +138,11 @@ final class ProbeModel: NSObject, ObservableObject {
     /// CarMix 加的：有线模式只走 USB 配件会话，不再起 Wi-Fi 监听。
     /// 默认关闭，因为上游的有线模式本来就同时跑 USB 共享网络监听；
     /// 关了之后没插线就真的连不上，方便区分「USB 通了」还是「只是同一网段通了」。
+    /// CarMix 加的：车机连手机个人热点（手机当路由）。iPhone 做 AP 时本地没有 en0 地址，
+    /// 而且 bridge 接口要等车机连上才出现，所以不能按「等不到 Wi-Fi 就超时」处理。
+    @Published var phoneActsAsHotspot: Bool {
+        didSet { defaults.set(phoneActsAsHotspot, forKey: "carmix.phoneActsAsHotspot") }
+    }
     @Published var strictWiredOnly = false {
         didSet { defaults.set(strictWiredOnly, forKey: "carmix.strictWiredOnly") }
     }
@@ -180,7 +185,14 @@ final class ProbeModel: NSObject, ObservableObject {
 
     var selectedMode: CarLifeConnectionMode { selection.selectedMode }
     var isRunning: Bool { selection.activeMode != nil }
-    var hasWiFiAddress: Bool { addresses.contains { $0.name == "en0" && !$0.address.hasPrefix("169.254") } }
+    /// CarMix 改过：除了 en0，也要认手机开热点时产生的 bridge/ap 接口，
+    /// 这样「车机连手机热点」这种用法才起得来（手机自己不开 Wi-Fi，路由器的地址不存在）。
+    var hasWiFiAddress: Bool { addresses.contains { Self.isUsableInterface($0.name, $0.address) } }
+    static func isUsableInterface(_ name: String, _ address: String) -> Bool {
+        guard !address.hasPrefix("169.254"), !address.hasPrefix("127.") else { return false }
+        if name == "en0" { return true }
+        return name.hasPrefix("bridge") || name.hasPrefix("ap") || name.hasPrefix("en")
+    }
     private var hasSavedWiFiProfile: Bool {
         !hotspotSSID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
@@ -244,7 +256,7 @@ final class ProbeModel: NSObject, ObservableObject {
         autoStartOnAccessory = defaults.object(forKey: "autoStartOnAccessory") == nil
             ? true : defaults.bool(forKey: "autoStartOnAccessory")
         backgroundEnabled = CarLifeDrivingPolicy.backgroundEnabled(in: defaults)
-        strictWiredOnly = defaults.bool(forKey: "carmix.strictWiredOnly")
+        phoneActsAsHotspot = defaults.object(forKey: "carmix.phoneActsAsHotspot") as? Bool ?? false
         if !defaults.bool(forKey: "performance.v094") {
             defaults.set(true, forKey: "economyMode"); defaults.set(false, forKey: "keepAwake")
             defaults.set(true, forKey: "performance.v094")
@@ -411,7 +423,9 @@ final class ProbeModel: NSObject, ObservableObject {
     func refreshNetwork() {
         addresses = CarLifeDiscovery.interfaceAddresses()
         // Do not label 127.0.0.1, cellular or a tunnel as the phone's Wi-Fi address.
-        localAddress = addresses.first { $0.name == "en0" }?.address ?? ""
+        localAddress = addresses.first { $0.name == "en0" && !$0.address.hasPrefix("169.254") }?.address
+            ?? addresses.first { Self.isUsableInterface($0.name, $0.address) }?.address
+            ?? ""
     }
 
     func selectMode(_ mode: CarLifeConnectionMode) {
@@ -703,9 +717,13 @@ final class ProbeModel: NSObject, ObservableObject {
             log("projection_start_ignored trigger=\(trigger.rawValue) reason=already_running")
             return
         }
+        if phoneActsAsHotspot && !hasSavedWiFiProfile && !hotspotSSID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            // 手机当热点时，热点名就是这套连接要用的 Wi-Fi 名，顺手存一份，省一步手动设置。
+            _ = saveWiFiProfile()
+        }
         guard hasSavedWiFiProfile else {
-            phaseTitle = "请先在设置中保存车机 Wi-Fi"
-            log("projection_waiting trigger=\(trigger.rawValue) reason=no_wifi_profile")
+            phaseTitle = phoneActsAsHotspot ? "请先填手机热点名称（要和系统里的个人热点名字一致）" : "请先在设置中保存车机 Wi-Fi"
+            log("projection_waiting trigger=\(trigger.rawValue) reason=no_wifi_profile ap=\(phoneActsAsHotspot)")
             return
         }
         if carPlay.isReady {
@@ -743,13 +761,20 @@ final class ProbeModel: NSObject, ObservableObject {
 
     private func scheduleProjectionRetry(trigger: CarLifeProjectionTrigger, attempt: Int) {
         projectionRetry?.cancel()
-        guard CarLifeLaunchPolicy.shouldWaitForWiFi(attempt: attempt, hasWiFiAddress: hasWiFiAddress) else {
-            phaseTitle = "等待手机 Wi-Fi 地址超时；请确认已加入车机 Wi-Fi"
-            log("projection_waiting trigger=\(trigger.rawValue) reason=wifi_timeout attempt=\(attempt)")
+        let waitingAllowed = phoneActsAsHotspot
+            ? attempt < 150
+            : CarLifeLaunchPolicy.shouldWaitForWiFi(attempt: attempt, hasWiFiAddress: hasWiFiAddress)
+        guard waitingAllowed else {
+            phaseTitle = phoneActsAsHotspot
+                ? "等太久没等到车机连上热点；请先在系统设置里打开「个人热点」，再让车机连它"
+                : "等待手机 Wi-Fi 地址超时；请在系统设置里加入车机 Wi-Fi，或打开首页「车机连我的热点」"
+            log("projection_waiting trigger=\(trigger.rawValue) reason=wifi_timeout attempt=\(attempt) ap=\(phoneActsAsHotspot)")
             return
         }
         projectionRetryAttempt = attempt
-        phaseTitle = "等待手机 Wi-Fi 地址（\(attempt + 1)/\(CarLifeLaunchPolicy.maxWiFiWaitAttempts)）"
+        phaseTitle = phoneActsAsHotspot
+            ? "等待车机连手机热点（第 \(attempt + 1) 次检查）"
+            : "等待手机 Wi-Fi 地址（\(attempt + 1)/\(CarLifeLaunchPolicy.maxWiFiWaitAttempts)）"
         log("projection_waiting trigger=\(trigger.rawValue) reason=wifi_unavailable attempt=\(attempt + 1)")
         let work = DispatchWorkItem { [weak self] in
             guard let self, self.connectWhenReady else { return }

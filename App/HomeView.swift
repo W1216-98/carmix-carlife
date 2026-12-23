@@ -95,9 +95,20 @@ struct HomeView: View {
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
             HStack(spacing: 18) {
-                infoPair("本机地址", engine.localAddress.isEmpty ? "未连接 Wi-Fi" : engine.localAddress)
+                infoPair("本机地址", engine.localAddress.isEmpty
+                         ? (engine.phoneActsAsHotspot ? "热点未接入" : "未连接 Wi-Fi")
+                         : engine.localAddress)
                 infoPair("网关", engine.gatewayAddress.isEmpty ? "—" : engine.gatewayAddress)
             }
+            Toggle(isOn: $engine.phoneActsAsHotspot) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("车机连我的热点").font(.subheadline.weight(.medium))
+                    Text("手机开个人热点、车机连它，手机不用连别人的 Wi-Fi")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .tint(.accentColor)
             if store.target == .browser {
                 HStack(spacing: 6) {
                     Image(systemName: "safari").font(.caption)

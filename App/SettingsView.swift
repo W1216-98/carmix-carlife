@@ -191,8 +191,8 @@ struct WiFiProfileView: View {
 
     var body: some View {
         List {
-            Section("车机热点") {
-                TextField("车机 Wi-Fi 名称", text: $engine.hotspotSSID)
+            Section {
+                TextField("Wi-Fi 名称", text: $engine.hotspotSSID)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
                 TextField("密码（没有就留空）", text: $engine.hotspotPassword)
@@ -200,6 +200,10 @@ struct WiFiProfileView: View {
                     .autocorrectionDisabled()
                 TextField("信道，例如 36", text: $engine.sourceChannel)
                     .keyboardType(.numberPad)
+            } header: {
+                Text("Wi-Fi 名称")
+            } footer: {
+                Text("车机开热点就用它的 Wi-Fi 名；反过来手机开热点让车机连，就填你 iPhone 的个人热点名（设置→个人热点里那个名字）。")
             }
             Section("保存") {
                 Button("保存当前热点") { _ = engine.saveWiFiProfile() }
