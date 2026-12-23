@@ -124,6 +124,15 @@ struct HomeView: View {
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
+            Toggle(isOn: $engine.keepPhonePreview) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("手机同时显示画面").font(.subheadline.weight(.medium))
+                    Text("投给车机时手机也实时显示，不停格；关掉更省电")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .tint(.accentColor)
             if engine.carPlay.isActive && !engine.carPlay.isReady {
                 Button {
                     engine.carPlay.stop()

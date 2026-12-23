@@ -138,6 +138,11 @@ final class ProbeModel: NSObject, ObservableObject {
     /// CarMix 加的：有线模式只走 USB 配件会话，不再起 Wi-Fi 监听。
     /// 默认关闭，因为上游的有线模式本来就同时跑 USB 共享网络监听；
     /// 关了之后没插线就真的连不上，方便区分「USB 通了」还是「只是同一网段通了」。
+    /// CarMix 加的：投给车机的同时，手机这一侧继续显示实时画面。
+    /// 上游默认开着省电模式会在推流后把本机预览挂起，表现就是「手机屏定格/黑屏、车机还在动」。
+    @Published var keepPhonePreview: Bool = true {
+        didSet { defaults.set(keepPhonePreview, forKey: "carmix.keepPhonePreview"); applyPreviewPolicy() }
+    }
     /// CarMix 加的：车机连手机个人热点（手机当路由）。iPhone 做 AP 时本地没有 en0 地址，
     /// 而且 bridge 接口要等车机连上才出现，所以不能按「等不到 Wi-Fi 就超时」处理。
     @Published var phoneActsAsHotspot: Bool = false {
@@ -256,6 +261,7 @@ final class ProbeModel: NSObject, ObservableObject {
         autoStartOnAccessory = defaults.object(forKey: "autoStartOnAccessory") == nil
             ? true : defaults.bool(forKey: "autoStartOnAccessory")
         backgroundEnabled = CarLifeDrivingPolicy.backgroundEnabled(in: defaults)
+        keepPhonePreview = defaults.object(forKey: "carmix.keepPhonePreview") as? Bool ?? true
         phoneActsAsHotspot = defaults.object(forKey: "carmix.phoneActsAsHotspot") as? Bool ?? false
         strictWiredOnly = defaults.bool(forKey: "carmix.strictWiredOnly")
         if !defaults.bool(forKey: "performance.v094") {
@@ -1231,6 +1237,11 @@ final class ProbeModel: NSObject, ObservableObject {
     }
     private func applyPreviewPolicy() {
         guard carPlay.isActive, foreground else { return }
+        // 手机端要一直看得见实时画面时，只在真的离开前台才挂起，推流期间一律不挂。
+        if keepPhonePreview {
+            if carPlay.previewIsPaused { carPlay.showPreview() }
+            return
+        }
         if settingsVisible || (economyMode && status.state == .streaming && now() >= temporaryPreviewUntil) {
             carPlay.suspendPreviewOnly()
         } else if carPlay.previewIsPaused { carPlay.showPreview() }
