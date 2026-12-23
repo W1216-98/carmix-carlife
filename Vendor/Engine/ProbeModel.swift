@@ -156,6 +156,10 @@ final class ProbeModel: NSObject, ObservableObject {
     private var width = 0
     private var height = 0
     private var fps = 30
+    /// CarMix 输出参数：车机协商结果之上的本地覆盖，0 表示跟随车机。
+    @Published var outputFrameCap = 0 { didSet { defaults.set(outputFrameCap, forKey: "carmix.output.frameCap") } }
+    @Published var outputWidthOverride = 0 { didSet { defaults.set(outputWidthOverride, forKey: "carmix.output.width") } }
+    @Published var outputHeightOverride = 0 { didSet { defaults.set(outputHeightOverride, forKey: "carmix.output.height") } }
     /// The transport that actually negotiated the picture. Wired mode runs the accessory stream
     /// and the USB tethering listeners at once, so the selected mode alone cannot route a frame.
     private var videoTransport: CarLifeConnectionMode?
@@ -241,6 +245,9 @@ final class ProbeModel: NSObject, ObservableObject {
         economyMode = defaults.object(forKey: "economyMode") == nil ? true : defaults.bool(forKey: "economyMode")
         detailedLogging = defaults.bool(forKey: "detailedLogging")
         audioRoute = defaults.string(forKey: "audio.output.route").flatMap(CarLifeAudioRoute.init(rawValue:)) ?? .bluetooth
+        outputFrameCap = defaults.integer(forKey: "carmix.output.frameCap")
+        outputWidthOverride = defaults.integer(forKey: "carmix.output.width")
+        outputHeightOverride = defaults.integer(forKey: "carmix.output.height")
         usbLyricScroll = defaults.object(forKey: "usbLyric.scroll") == nil
             ? true : defaults.bool(forKey: "usbLyric.scroll")
         let savedLyricWidth = defaults.integer(forKey: "usbLyric.width")
@@ -1056,7 +1063,13 @@ final class ProbeModel: NSObject, ObservableObject {
             send = { [weak link] bytes, keyframe in link?.sendVideo(accessUnit: bytes, keyframe: keyframe) }
         case nil: return
         }
-        carPlay.bridge.start(width: width, height: height, fps: fps) { frame in
+        let encWidth = outputWidthOverride > 0 ? outputWidthOverride : width
+        let encHeight = outputHeightOverride > 0 ? outputHeightOverride : height
+        let encFPS = outputFrameCap > 0 ? min(outputFrameCap, max(fps, outputFrameCap)) : fps
+        if encWidth != width || encHeight != height || encFPS != fps {
+            log("carmix_output_override negotiated=\(width)x\(height)@\(fps) encode=\(encWidth)x\(encHeight)@\(encFPS)")
+        }
+        carPlay.bridge.start(width: encWidth, height: encHeight, fps: encFPS) { frame in
             guard let bytes = frame.annexBAccessUnit() else { return }
             send(bytes, frame.keyFrame)
         }

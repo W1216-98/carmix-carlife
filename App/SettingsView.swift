@@ -308,15 +308,68 @@ struct VehiclePresetView: View {
 struct OutputDetailView: View {
     @EnvironmentObject private var engine: ProbeModel
 
+    private let fpsOptions = [0, 24, 30, 60]
+    private let resolutions: [(String, Int, Int)] = [
+        ("自动（跟随车机）", 0, 0),
+        ("1280 × 720", 1280, 720),
+        ("1920 × 720", 1920, 720),
+        ("1024 × 600", 1024, 600)
+    ]
+
+    private var resolutionKey: String {
+        if engine.outputWidthOverride == 0 { return "自动（跟随车机）" }
+        return "\(engine.outputWidthOverride) × \(engine.outputHeightOverride)"
+    }
+
     var body: some View {
         List {
-            Section("画面") {
-                LabeledContent("协商结果", value: engine.negotiated)
-                LabeledContent("帧率", value: "30 fps")
+            Section {
+                Text("画质由三项决定：分辨率决定画面有多少像素，帧率决定是否流畅，编码方式由车机决定能解多大的画面。压缩多少由 iPhone 决定，这里调不了。")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
             }
-            Section("后台") {
+
+            Section {
+                Picker("帧率上限", selection: $engine.outputFrameCap) {
+                    ForEach(fpsOptions, id: \.self) { value in
+                        Text(value == 0 ? "自动" : "\(value) fps").tag(value)
+                    }
+                }
+                .pickerStyle(.menu)
+            } footer: {
+                Text("车机要求更低的帧率时，按车机要求跑；这里只是封顶。")
+            }
+
+            Section {
+                Picker("分辨率", selection: Binding(
+                    get: { resolutionKey },
+                    set: { key in
+                        if let hit = resolutions.first(where: { $0.0 == key }) {
+                            engine.outputWidthOverride = hit.1
+                            engine.outputHeightOverride = hit.2
+                        }
+                    }
+                )) {
+                    ForEach(resolutions, id: \.0) { item in
+                        Text(item.0).tag(item.0)
+                    }
+                }
+                .pickerStyle(.menu)
+            } footer: {
+                Text("默认跟车机协商。强制低一档能救掉帧和老车机黑屏，属于实验项，改完重新点开始。")
+            }
+
+            Section {
+                LabeledContent("屏幕方向", value: "自动")
+                LabeledContent("画面尺寸", value: "自动")
+            } footer: {
+                Text("方向和尺寸都跟车机上报走，硬改会把画面拉歪，所以这里只显示不放开。")
+            }
+
+            Section("本机") {
                 Toggle("息屏后继续保持连接", isOn: $engine.backgroundEnabled)
                 Toggle("保持屏幕常亮", isOn: $engine.keepAwake)
+                LabeledContent("当前协商", value: engine.negotiated)
             }
         }
         .navigationTitle("输出设置")
@@ -342,20 +395,110 @@ struct HTTPSView: View {
 
 struct PictureView: View {
     @EnvironmentObject private var engine: ProbeModel
+    @AppStorage("carmix.carplay.iconSize") private var iconSize = 300
+    @AppStorage("carmix.carplay.dock") private var dock = "左侧"
+    @AppStorage("carmix.carplay.corner") private var corner = "圆角"
 
     var body: some View {
         List {
+            Section("按设备调") {
+                NavigationLink("浏览器") { PresetDetailView(kind: .browser) }
+                NavigationLink("有线车机") { PresetDetailView(kind: .wired) }
+                NavigationLink("无线车机") { PresetDetailView(kind: .wireless) }
+            }
             Section {
-                LabeledContent("缩放", value: "跟随车机")
-                LabeledContent("协商结果", value: engine.negotiated)
+                Picker("CarPlay 图标大小", selection: $iconSize) {
+                    Text("自动").tag(0)
+                    Text("250 mm").tag(250)
+                    Text("300 mm").tag(300)
+                    Text("350 mm").tag(350)
+                }
+                .pickerStyle(.menu)
+                Picker("Dock 栏位置", selection: $dock) {
+                    Text("左侧").tag("左侧")
+                    Text("右侧").tag("右侧")
+                    Text("底部").tag("底部")
+                }
+                .pickerStyle(.menu)
+                Picker("画面圆角", selection: $corner) {
+                    Text("圆角").tag("圆角")
+                    Text("直角").tag("直角")
+                }
+                .pickerStyle(.menu)
+            } footer: {
+                Text("圆角现在直接作用在本机预览上；图标大小和 Dock 位置属于车机端 CarPlay 的渲染，先把值记下来，下发接口还没接。")
+            }
+            Section("当前协商") {
+                LabeledContent("车机要求", value: engine.negotiated)
                 LabeledContent("已收帧数", value: "\(engine.carPlay.frames)")
             }
+        }
+        .navigationTitle("CarPlay 画质、尺寸、图标调整")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+enum PresetKind {
+    case browser, wired, wireless
+
+    var title: String {
+        switch self {
+        case .browser: return "浏览器"
+        case .wired: return "有线车机"
+        case .wireless: return "无线车机"
+        }
+    }
+    var width: Int {
+        switch self {
+        case .browser: return 1280
+        case .wired: return 1280
+        case .wireless: return 1280
+        }
+    }
+    var height: Int {
+        switch self {
+        case .browser: return 720
+        case .wired: return 720
+        case .wireless: return 720
+        }
+    }
+    var fps: Int {
+        switch self {
+        case .browser: return 24
+        case .wired, .wireless: return 30
+        }
+    }
+    var note: String {
+        switch self {
+        case .browser: return "网页端解码，帧率低一点更稳，带宽优先。"
+        case .wired: return "数据线带宽够，按车机协商跑，不合适再降。"
+        case .wireless: return "Wi-Fi 波动大，出现掉帧就把帧率上限调到 30。"
+        }
+    }
+}
+
+struct PresetDetailView: View {
+    @EnvironmentObject private var engine: ProbeModel
+    let kind: PresetKind
+
+    var body: some View {
+        List {
+            Section("这个预设") {
+                LabeledContent("分辨率", value: "\(kind.width) × \(kind.height)")
+                LabeledContent("帧率上限", value: "\(kind.fps) fps")
+                Text(kind.note).font(.footnote).foregroundStyle(.secondary)
+            }
             Section {
-                Text("画面按车机上报的尺寸等比铺满，不做拉伸。")
-                    .font(.footnote).foregroundStyle(.secondary)
+                Button("套用到输出设置") {
+                    engine.outputWidthOverride = kind.width
+                    engine.outputHeightOverride = kind.height
+                    engine.outputFrameCap = kind.fps
+                }
+            } footer: {
+                Text("套用后回首页重新点开始才生效；想恢复跟着车机走，去「输出设置」把它们改回自动。")
             }
         }
-        .navigationTitle("画面")
+        .navigationTitle(kind.title)
         .navigationBarTitleDisplayMode(.inline)
     }
 }

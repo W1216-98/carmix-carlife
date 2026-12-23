@@ -5,6 +5,7 @@ struct HomeView: View {
     @EnvironmentObject private var store: OutputStore
     @Environment(\.scenePhase) private var scenePhase
     @AppStorage("carmix.pip.onLeave") private var pipOnLeave = true
+    @AppStorage("carmix.carplay.corner") private var cornerStyle = "圆角"
 
     @State private var showSettings = false
     @State private var showLogs = false
@@ -16,17 +17,16 @@ struct HomeView: View {
 
     var body: some View {
         NavigationStack {
-            ScrollView {
-                VStack(spacing: 14) {
-                    statusCard
-                    outputRow
-                    previewCard
-                    controlBar
-                }
-                .padding(.horizontal, 16)
-                .padding(.top, 8)
-                .padding(.bottom, 32)
+            VStack(spacing: 14) {
+                statusCard
+                outputRow
+                previewCard
+                touchHint
+                controlBar
+                Spacer(minLength: 0)
             }
+            .padding(.horizontal, 16)
+            .padding(.top, 8)
             .background(Color(uiColor: .systemGroupedBackground))
             .navigationTitle("CarMix 车连")
             .navigationBarTitleDisplayMode(.inline)
@@ -130,13 +130,15 @@ struct HomeView: View {
 
     // MARK: - 画面
 
+    private var previewRadius: CGFloat { cornerStyle == "圆角" ? 18 : 4 }
+
     private var previewCard: some View {
         ZStack {
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
+            RoundedRectangle(cornerRadius: previewRadius, style: .continuous)
                 .fill(Color.black)
             if engine.carPlay.isActive && engine.carPlay.frames > 0 {
                 CarPlaySurfaceView(surface: engine.carPlay.surface)
-                    .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+                    .clipShape(RoundedRectangle(cornerRadius: previewRadius, style: .continuous))
             } else {
                 VStack(spacing: 8) {
                     Image(systemName: "car.side")
@@ -160,6 +162,18 @@ struct HomeView: View {
                     .padding(10)
             }
         }
+    }
+
+    private var touchHint: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "hand.tap")
+                .font(.caption)
+            Text(engine.carPlay.frames > 0 ? "直接在画面上点、滑，就是操作车机（触控会回传给 CarPlay）。" : "画面出来后，可以在这一块上直接点按、滑动，等于在车机上操作。")
+                .font(.caption)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .foregroundStyle(.secondary)
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     // MARK: - 控制
