@@ -54,7 +54,7 @@ final class CarLifeWiredLink: NSObject, StreamDelegate, CarLifeSessionHost {
 
     init(declaredProtocols: [String] = Bundle.main.object(
         forInfoDictionaryKey: "UISupportedExternalAccessoryProtocols"
-    ) as? [String] ?? [], audioRoute: CarLifeAudioRoute = .bluetooth) {
+    ) as? [String] ?? [], audioRoute: CarLifeAudioRoute = .phone) {
         self.declaredProtocols = declaredProtocols
         self.audioRoute = audioRoute
         super.init()
@@ -198,7 +198,7 @@ final class CarLifeWiredLink: NSObject, StreamDelegate, CarLifeSessionHost {
         firstReadHeader = ""
         var config = CarLifeConfig()
         config.externalAccessoryProtocol = true
-        config.usbAudioEnabled = audioRoute == .usbPCM
+        config.usbAudioEnabled = audioRoute == .interconnect
         var deviceInfo = CarLifeDeviceInfo()
         deviceInfo.model = UIDevice.current.model
         var machine = utsname()
@@ -419,7 +419,7 @@ final class CarLifeWiredLink: NSObject, StreamDelegate, CarLifeSessionHost {
         worker.value { self.carlife?.nudgeNavigationFocus() ?? false } ?? false
     }
     func sendPCM(_ lane: CarLifeAudioLane, data: Data?, timestamp: UInt32 = 0) {
-        guard audioRoute == .usbPCM else { return }
+        guard audioRoute == .interconnect else { return }
         if let data {
             let admitted = audioInbox.submit(keyframe: true)
             guard admitted.accepted else { return }
