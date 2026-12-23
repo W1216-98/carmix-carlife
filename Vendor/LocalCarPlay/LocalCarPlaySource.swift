@@ -114,10 +114,11 @@ final class LocalCarPlaySource: ObservableObject {
             guard let address = ReceiverConfiguration.wifiIPv4Address() else { throw SourceStartError.wifiUnavailable }
             var config = ReceiverConfiguration(address: address, ssid: ssid, password: password, deviceID: ReceiverConfiguration.persistentDeviceID())
             config.wifiChannel = channel
-            // CarMix 改过：音频流一律向 CarPlay 要，具体往哪儿送由下面的输出偏好决定。
-            // 以前只在 USB PCM 时才要音频，选蓝牙时根本拿不到音轨，声音只能留在手机扬声器。
-            // 两条通道都要音轨：由 iPhone 输出是本机播，随画面传输是转给车机。
-            config.audioEnabled = true
+            // CarMix 改过：只有「随画面传输」才向 CarPlay 要音轨（转给车机）。
+            // 「由 iPhone 输出」不能要音轨：一要音轨，iOS 就把音乐全塞进 CarPlay 音频流，
+            // 我们拿到的是静音帧，手机扬声器和车机蓝牙同时都没声。不要音轨时 iOS 走系统默认
+            // 路由（车机蓝牙或有线音频），音乐才真能从车机响出来。
+            config.audioEnabled = (audioRoute == .interconnect)
             config.hotspotMode = hotspotMode
             if !vehicleName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 config.name = vehicleName.trimmingCharacters(in: .whitespacesAndNewlines)
