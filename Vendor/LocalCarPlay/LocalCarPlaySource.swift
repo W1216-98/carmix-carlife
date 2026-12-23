@@ -230,9 +230,15 @@ final class LocalCarPlaySource: ObservableObject {
             if !config.audioEnabled { onLog?("audio_switch_off 接收 CarPlay 音频是关的，本次不会向 iPhone 请求任何音轨") }
             #if os(iOS)
             // CarMix 加的诊断：iPhone 若还连着车机蓝牙，音乐就被蓝牙接管，CarPlay 音频流只剩静音帧。
-            let route = AVAudioSession.sharedInstance().currentRoute.outputs
-            onLog?("audio_route outputs=[" + route.map { "\($0.portType.rawValue):\($0.portName)" }.joined(separator: ", ") + "]")
-            if route.contains(where: { $0.portType == .bluetoothA2DP || $0.portType == .bluetoothHFP || $0.portType == .bluetoothLE }) {
+            let outs = AVAudioSession.sharedInstance().currentRoute.outputs
+            var names: [String] = []
+            var bluetoothBusy = false
+            for o in outs {
+                names.append(o.portType.rawValue + ":" + o.portName)
+                if o.portType == .bluetoothA2DP || o.portType == .bluetoothHFP || o.portType == .bluetoothLE { bluetoothBusy = true }
+            }
+            onLog?("audio_route outputs=[" + names.joined(separator: ", ") + "]")
+            if bluetoothBusy {
                 onLog?("audio_route_bluetooth 提醒：iPhone 还连着蓝牙音频，声音会被蓝牙抢走，CarPlay 这边只会收到静音帧。请到“设置-蓝牙”断开该车机，再重新点开始。")
             }
             #endif
