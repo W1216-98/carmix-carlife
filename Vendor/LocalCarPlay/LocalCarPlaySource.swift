@@ -17,6 +17,8 @@ final class LocalCarPlaySource: ObservableObject {
     var audioRoute: CarLifeAudioRoute = .bluetooth
     /// 是否向 CarPlay 接收音频。关掉就完全不收，声音留在 iPhone 系统层面。
     var receiveAudio: Bool = true
+    /// 互联通道是否真的能用：只有有线 CarLife 配件会话那条链路能把 PCM 送进车机。
+    var interconnectReady: Bool = false
     /// CarPlay 车辆列表里显示的名字。
     var vehicleName: String = "CarMix"
 
@@ -96,10 +98,15 @@ final class LocalCarPlaySource: ObservableObject {
                 config.oemIconPNG = icon
                 config.oemIconLabel = config.name
             }
-            // 通道决定音频往哪儿走：只有 USB PCM 才把解码后的 PCM 交给 CarLife 的音频通道，
-            // 车机蓝牙/手机外放都必须留在本机 AVAudioEngine 里播，否则声音会被 USB 桥吃掉。
-            let usesUSB = (audioRoute == .usbPCM)
-            CarPlayAudio.outputPreference = (audioRoute == .bluetooth) ? .carBluetooth : .phoneSpeaker
+            // 通道决定音频往哪儿走：只有互联通道才把解码后的 PCM 交给 CarLife 的音频通道，
+            // 蓝牙/外放都必须留在本机 AVAudioEngine 里播，否则声音会被 USB 桥吃掉。
+            var route = audioRoute
+            if route == .usbPCM, !interconnectReady {
+                onLog?("interconnect_unavailable 互联通道需要有线 CarLife 会话，本次改用蓝牙通道")
+                route = .bluetooth
+            }
+            let usesUSB = (route == .usbPCM)
+            CarPlayAudio.outputPreference = (route == .bluetooth) ? .carBluetooth : .phoneSpeaker
             probe.nowPlayingEnabled = config.audioEnabled
             do { try config.validate() }
             catch { throw SourceStartError.wifiUnavailable }
@@ -179,7 +186,7 @@ final class LocalCarPlaySource: ObservableObject {
                 } else { self.stopped(.accessoryFailed(message)) }
             }
             receiver.start(configuration: config, identity: identity)
-            let audioMode = !config.audioEnabled ? "off" : (usesUSB ? "usb_pcm" : (audioRoute == .bluetooth ? "car_bluetooth" : "phone_speaker"))
+            let audioMode = !config.audioEnabled ? "off" : (usesUSB ? "interconnect" : (route == .bluetooth ? "bluetooth" : "phone_speaker"))
             onLog?("carplay_source_start size=1280x720 fps=30 channel=\(channel) audio=\(audioMode)")
             if !config.audioEnabled { onLog?("audio_switch_off 接收 CarPlay 音频是关的，本次不会向 iPhone 请求任何音轨") }
             DispatchQueue.main.asyncAfter(deadline: .now() + 60) { [weak self] in

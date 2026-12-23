@@ -844,9 +844,11 @@ final class ProbeModel: NSObject, ObservableObject {
 
     func startLocalCarPlay() {
         if effectiveAudioRoute == .usbPCM, selectedMode != .wired {
-            phaseTitle = "USB 有线音频要先选「有线 CarLife」，再插数据线"; return
+            phaseTitle = "互联通道要先选「有线 CarLife」并插数据线；无线请用蓝牙通道"; return
         }
         carPlay.audioRoute = effectiveAudioRoute
+        // 互联通道要接到 CarLife 的音频 lane，只有有线配件会话有；无线自动退回蓝牙。
+        carPlay.interconnectReady = (selectedMode == .wired)
         guard let channel = UInt8(sourceChannel), channel > 0 else {
             phaseTitle = "请输入有效的 Wi-Fi 信道，例如 36"; return
         }

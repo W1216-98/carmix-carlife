@@ -540,6 +540,26 @@ struct AppearanceView: View {
 struct SoundView: View {
     @EnvironmentObject private var engine: ProbeModel
 
+    private func routeToggle(_ route: CarLifeAudioRoute) -> some View {
+        Toggle(isOn: Binding(
+            get: { engine.audioRoute == route },
+            set: { on in
+                if on { engine.audioRoute = route }
+                else if engine.audioRoute == route { engine.audioRoute = .auto }
+            }
+        )) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(route.title)
+                    .font(.body)
+                Text(route.detail)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(.vertical, 4)
+        }
+    }
+
     var body: some View {
         List {
             Section {
@@ -557,29 +577,20 @@ struct SoundView: View {
                 Text("要用车机或平板扬声器放音乐，就打开这项再重新连接；关掉之后 CarMix 完全不收音频。开始播放后在 iPhone 控制中心确认输出还留在 CarPlay，音量在接收设备上调。")
             }
             Section {
-                ForEach(CarLifeAudioRoute.allCases, id: \.self) { route in
-                    Toggle(isOn: Binding(
-                        get: { engine.audioRoute == route },
-                        set: { on in
-                            if on { engine.audioRoute = route }
-                            else if engine.audioRoute == route { engine.audioRoute = .auto }
-                        }
-                    )) {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(route.title)
-                                .font(.body)
-                            Text(route.detail)
-                                .font(.footnote)
-                                .foregroundStyle(.secondary)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                        .padding(.vertical, 4)
-                    }
-                }
+                routeToggle(.usbPCM)
+                routeToggle(.bluetooth)
             } header: {
-                Text("声音通道")
+                Text("车音频传输方式")
             } footer: {
-                Text("同一时间只会开一个，打开新的会自动关掉旧的。下次连接后生效：车机蓝牙要先在系统设置里连上车机、车机音源选蓝牙音频；CarMix 直连要求插着数据线且车机支持音频通道。")
+                Text("互联通道：声音跟画面一起走 CarLife 链路，车机自己发声，不占车机蓝牙，需要插数据线；不满足条件会自动退回蓝牙通道。蓝牙通道：iPhone 通过车机蓝牙放声音，互联只传画面，延迟略高但最通用。两个开关互斥，打开一个会关掉另一个。")
+            }
+            Section {
+                routeToggle(.auto)
+                routeToggle(.speaker)
+            } header: {
+                Text("其它方式")
+            } footer: {
+                Text("自动：有线走互联通道、无线走蓝牙通道。手机外放：声音从 iPhone 出，车机只显示画面，用来验证画面/声音通路。")
             }
         }
         .navigationTitle("声音")

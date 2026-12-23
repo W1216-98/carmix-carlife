@@ -4,16 +4,16 @@ enum CarLifeAudioRoute: String, CaseIterable { case auto, bluetooth, usbPCM, spe
     var title: String {
         switch self {
         case .auto: return "自动，推荐"
-        case .bluetooth: return "车机蓝牙"
-        case .usbPCM: return "CarMix 直连"
+        case .bluetooth: return "蓝牙通道"
+        case .usbPCM: return "互联通道"
         case .speaker: return "手机外放"
         }
     }
     var detail: String {
         switch self {
         case .auto: return "按连接方式选常用的播放方式：有线走 USB，无线走车机蓝牙。"
-        case .bluetooth: return "车机蓝牙可用时，iPhone 通过它播放音乐、导航提示和通话。"
-        case .usbPCM: return "声音和画面都通过 CarMix 送到车机。车机蓝牙没声或被占用时可以试试。"
+        case .bluetooth: return "iPhone 通过车机蓝牙（A2DP）放声音，互联链路只传画面，延迟略高但最通用。"
+        case .usbPCM: return "声音跟画面一起走 CarLife 互联链路，由车机自己发声，不占用车机蓝牙。插数据线的有线连接才支持。"
         case .speaker: return "声音从 iPhone 扬声器出，车机只显示画面。车机没法出声时先用这个确认画面和声音通路。"
         }
     }
