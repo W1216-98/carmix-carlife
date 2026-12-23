@@ -1,7 +1,20 @@
 import Foundation
 
-enum CarLifeAudioRoute: String, CaseIterable { case bluetooth, usbPCM
-    var title: String { self == .bluetooth ? "原厂蓝牙" : "USB PCM" }
+enum CarLifeAudioRoute: String, CaseIterable { case bluetooth, usbPCM, speaker
+    var title: String {
+        switch self {
+        case .bluetooth: return "车机蓝牙"
+        case .usbPCM: return "USB 有线音频"
+        case .speaker: return "手机外放"
+        }
+    }
+    var detail: String {
+        switch self {
+        case .bluetooth: return "CarPlay 声音由 App 播到车机蓝牙，无线也有车音（延迟 100-300ms）"
+        case .usbPCM: return "音频随 USB 线一起送到车机，延迟最低，仅限有线且车机支持"
+        case .speaker: return "只用 iPhone 扬声器，不送车机也不用车机蓝牙"
+        }
+    }
 }
 
 /// Build-142 opens exactly one wired music lane: channel 3, 48 kHz, two channels,

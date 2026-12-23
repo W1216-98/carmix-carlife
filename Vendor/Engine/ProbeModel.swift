@@ -800,7 +800,7 @@ final class ProbeModel: NSObject, ObservableObject {
 
     func startLocalCarPlay() {
         if audioRoute == .usbPCM, selectedMode != .wired {
-            phaseTitle = "USB PCM 需要先选择 USB 有线连接方式"; return
+            phaseTitle = "USB 有线音频要先选「有线 CarLife」，再插数据线"; return
         }
         carPlay.audioRoute = audioRoute
         guard let channel = UInt8(sourceChannel), channel > 0 else {

@@ -75,7 +75,10 @@ final class LocalCarPlaySource: ObservableObject {
             guard let address = ReceiverConfiguration.wifiIPv4Address() else { throw SourceStartError.wifiUnavailable }
             var config = ReceiverConfiguration(address: address, ssid: ssid, password: password, deviceID: ReceiverConfiguration.persistentDeviceID())
             config.wifiChannel = channel
-            config.audioEnabled = audioRoute == .usbPCM
+            // CarMix 改过：音频流一律向 CarPlay 要，具体往哪儿送由下面的输出偏好决定。
+            // 以前只在 USB PCM 时才要音频，选蓝牙时根本拿不到音轨，声音只能留在手机扬声器。
+            config.audioEnabled = true
+            CarPlayAudio.outputPreference = audioRoute == .bluetooth ? .carBluetooth : .phoneSpeaker
             probe.nowPlayingEnabled = config.audioEnabled
             do { try config.validate() }
             catch { throw SourceStartError.wifiUnavailable }

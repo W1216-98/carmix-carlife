@@ -79,6 +79,9 @@ final class CarPlayAudio {
     private static var playingStreams = 0
     #if os(iOS)
     private static var hasSpeakerOverride = false
+    /// CarMix 加的：App 播 CarPlay 音频时往哪儿送。
+    enum OutputPreference { case phoneSpeaker, carBluetooth }
+    static var outputPreference: OutputPreference = .phoneSpeaker
     #endif
     var onLog: ((String) -> Void)?
     var onBrowserAudio: ((AVAudioPCMBuffer, UInt64) -> Void)?
@@ -117,6 +120,22 @@ final class CarPlayAudio {
                 retryPlaybackAt = now + 0.5
                 #if os(iOS)
                 let session = AVAudioSession.sharedInstance()
+                if Self.outputPreference == .carBluetooth {
+                    // 走车机蓝牙：用 .playback + A2DP，绝不 override 到扬声器。
+                    var btOptions: AVAudioSession.CategoryOptions = [.allowBluetoothA2DP]
+                    if BackgroundKeepAlive.holdsAudioSession { btOptions.insert(.mixWithOthers) }
+                    if Self.hasSpeakerOverride {
+                        try? session.overrideOutputAudioPort(.none)
+                        Self.hasSpeakerOverride = false
+                    }
+                    try session.setCategory(.playback, mode: .default, options: btOptions)
+                    try session.setActive(true)
+                    let ports = session.currentRoute.outputs.map { $0.portType.rawValue }
+                    onLog?(CWL("音频输出路由：{1}", [ports.joined(separator: ", ")]))
+                    if session.currentRoute.outputs.contains(where: { $0.portType == .carAudio }) {
+                        onLog?(CWL("车机蓝牙未接上，音频暂由 iPhone 出声"))
+                    }
+                } else {
                 let needsDuplexCategory = microphone != nil || Self.hasSpeakerOverride
                 var options: AVAudioSession.CategoryOptions = needsDuplexCategory ? [.defaultToSpeaker] : []
                 if BackgroundKeepAlive.holdsAudioSession { options.insert(.mixWithOthers) }
@@ -139,6 +158,7 @@ final class CarPlayAudio {
                         Self.deactivateSessionIfIdle()
                         throw error
                     }
+                }
                 }
                 #endif
                 let engine: AVAudioEngine

@@ -440,14 +440,18 @@ struct SoundView: View {
             Section("声音通道") {
                 Picker("输出", selection: $engine.audioRoute) {
                     ForEach(CarLifeAudioRoute.allCases, id: \.self) { route in
-                        Text(route.title).tag(route)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(route.title)
+                            Text(route.detail).font(.caption).foregroundStyle(.secondary)
+                        }
+                        .tag(route)
                     }
                 }
                 .pickerStyle(.inline)
                 .labelsHidden()
             }
             Section {
-                Text("原厂蓝牙：声音走车机蓝牙，最稳。USB PCM：声音跟画面一起走数据线，需要车机支持。")
+                Text("车机蓝牙：先在系统设置里让 iPhone 连上车机蓝牙、车机音源选蓝牙音频，声音才进车里。USB 有线音频：必须用数据线，车机不支持音频通道时无声。")
                     .font(.footnote).foregroundStyle(.secondary)
             }
         }
