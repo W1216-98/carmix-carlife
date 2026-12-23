@@ -72,13 +72,15 @@ enum CarPlayInfo {
             let profiles: [(Int, String, Int, Int)] = [
                 (100, "compatibility", 0x8854, 0x54),
                 (101, "compatibility", 0x8800, 0),
-                (100, "default", 0x30000050, 0x30000050),
+                // CarMix 改：main audio（媒体/Siri 走这条）以前声明的是 0x30000050，iOS 解析不出可用格式，
+                // 结果音乐只能走 102 媒体流拿到 6 字节静音填充。这里同时给 AAC-LC 44.1k 与 LPCM 48k/44.1k。
+                (100, "default", 0x408800, 0x408800),
                 (100, "media", 0x8800, 0),
                 (100, "alert", 0x40008800, 0),
                 (100, "telephony", 0x70000150, 0x70000150),
                 (100, "speechRecognition", 0x20000040, 0x20000040),
                 (101, "default", 0x40008800, 0),
-                (102, "media", 0xc00000, 0)]
+                (102, "media", 0xc08800, 0)]
             info["audioFormats"] = profiles.map { type, audioType, output, input -> [String: Any] in
                 var entry: [String: Any] = ["type": type, "audioType": audioType, "audioOutputFormats": output]
                 if input != 0 { entry["audioInputFormats"] = input }

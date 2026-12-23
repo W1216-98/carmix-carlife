@@ -27,9 +27,11 @@ public struct ReceiverAudioFormat {
             sampleRate = bits == 0x400000 ? 44100 : 48000; channels = 2; isAAC = true; isOpus = false
         } else if let rate = [UInt64(0x10000000): 16000, 0x20000000: 24000, 0x40000000: 48000][bits] {
             sampleRate = rate; channels = 1; isAAC = false; isOpus = true
-        } else {
-            let pcm = try PCMFormat(bits: bits)
+        } else if let pcm = try? PCMFormat(bits: bits) {
             sampleRate = pcm.sampleRate; channels = pcm.channels; isAAC = false; isOpus = false
+        } else {
+            // CarMix 加的兜底：不认识的位掩码不再整条 SETUP 抛错（会直接断会话），按 48k/2 声道 PCM 处理。
+            sampleRate = 48000; channels = 2; isAAC = false; isOpus = false
         }
     }
 }

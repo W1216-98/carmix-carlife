@@ -121,14 +121,15 @@ final class BackgroundKeepAlive {
                 onLog?(CWL("后台保持准备：类别 {1}，模式 {2}，选项 {3}，路由 {4}", [String(describing: session.category.rawValue), String(describing: session.mode.rawValue), String(describing: session.categoryOptions.rawValue), String(describing: session.currentRoute.outputs.map { $0.portType.rawValue }.joined(separator: ","))]))
             }
             if session.category != .playback && session.category != .playAndRecord {
-                // CarMix 改：静音保活也必须允许 A2DP。以前这里只给 .mixWithOthers，
-                // App 一激活，iOS 就把音乐从车机蓝牙挪回手机扬声器——车里没声、手机在响就是这么来的。
-                try session.setCategory(.playback, mode: .default, options: [.mixWithOthers, .allowBluetoothA2DP])
+                // CarMix：静音保活只要 mixWithOthers，不去碰 A2DP。
+                // 参考同类软件：App 自己的路由停在扬声器（Speaker），音乐由系统直接交给车机蓝牙即可。
+                // 带上 .allowBluetoothA2DP 反而会在 CarPlay 会话里报 OSStatus -50。
+                try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
             } else if session.category == .playback && !session.categoryOptions.contains(.mixWithOthers) {
                 // CarPlay playback may have selected this category without mixing. Silent
                 // keep-alive must not request exclusive audio focus from the source iPhone.
                 try session.setCategory(.playback, mode: session.mode,
-                                        options: session.categoryOptions.union([.mixWithOthers, .allowBluetoothA2DP]))
+                                        options: session.categoryOptions.union([.mixWithOthers]))
             }
             try session.setActive(true)
             let player = try player ?? AVAudioPlayer(data: Self.silentWAV)
@@ -184,10 +185,16 @@ enum SystemAudioRoute {
     static func preferBluetooth() -> String {
         let session = AVAudioSession.sharedInstance()
         do {
-            try session.setCategory(.playback, mode: .default, options: [.mixWithOthers, .allowBluetoothA2DP])
+            try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
             try session.setActive(true)
         } catch {
-            return "设置失败：" + error.localizedDescription
+            // -50 常出现在 CarPlay 会话已经占住音频类别时，退回不指定选项再试一次。
+            do {
+                try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+                try session.setActive(true)
+            } catch {
+                return "设置失败：" + error.localizedDescription
+            }
         }
         if !isBluetooth() {
             // 再试一次：iOS 有时要等一次路由变更才切到 A2DP。

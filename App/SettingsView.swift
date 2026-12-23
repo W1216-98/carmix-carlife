@@ -1,4 +1,5 @@
 import SwiftUI
+import MediaPlayer
 import PhotosUI
 
 struct SettingsView: View {
@@ -608,6 +609,20 @@ struct SoundView: View {
             } footer: {
                 Text(engine.audioRoute.explanation)
             }
+
+            Section {
+                SystemVolumeSlider()
+                    .frame(height: 32)
+                Text("iPhone 输出选车机蓝牙后，车机 / 方向盘音量和系统音量都有效")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                LabeledContent("系统声音路由", value: engine.systemAudioRoute)
+                Button("刷新系统路由") { engine.refreshSystemAudioRoute() }
+            } header: {
+                Text("系统音量与路由")
+            } footer: {
+                Text("原厂蓝牙用这里调音量；USB PCM 和 CarPlay 画面的音量由车机旋钮控制。")
+            }
         }
         .navigationTitle("声音")
         .navigationBarTitleDisplayMode(.inline)
@@ -789,4 +804,12 @@ struct LogView: View {
     }
 }
 
-
+/// 系统音量滑块：iOS 不允许直接改系统音量，只有 MPVolumeView 的原生滑块能做到。
+struct SystemVolumeSlider: UIViewRepresentable {
+    func makeUIView(context: Context) -> MPVolumeView {
+        let view = MPVolumeView(frame: .zero)
+        view.showsRouteButton = false
+        return view
+    }
+    func updateUIView(_ uiView: MPVolumeView, context: Context) {}
+}
