@@ -344,7 +344,7 @@ struct CustomVehicleView: View {
 
     var body: some View {
         List {
-            Section("自己填") {
+            Section {
                 TextField("品牌，例如 广汽本田", text: $brand)
                 TextField("型号，例如 型格", text: $name)
                 HStack {
@@ -355,6 +355,8 @@ struct CustomVehicleView: View {
                 Picker("帧率", selection: $fps) {
                     ForEach([24, 25, 30, 60], id: \.self) { Text("\($0) fps").tag($0) }
                 }
+            } header: {
+                Text("自己填")
             } footer: {
                 Text("车机屏幕多少就填多少，不确定就填 1280 × 720 / 30 fps，之后在「输出设置」里改。")
             }
