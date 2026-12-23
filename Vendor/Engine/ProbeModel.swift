@@ -135,6 +135,12 @@ final class ProbeModel: NSObject, ObservableObject {
     }
     /// Start when iOS reports a matching USB accessory. This covers a cold launch from the
     /// accessory and a background app that was not already streaming.
+    /// CarMix 加的：有线模式只走 USB 配件会话，不再起 Wi-Fi 监听。
+    /// 默认关闭，因为上游的有线模式本来就同时跑 USB 共享网络监听；
+    /// 关了之后没插线就真的连不上，方便区分「USB 通了」还是「只是同一网段通了」。
+    @Published var strictWiredOnly = false {
+        didSet { defaults.set(strictWiredOnly, forKey: "carmix.strictWiredOnly") }
+    }
     @Published var autoStartOnAccessory = true {
         didSet { defaults.set(autoStartOnAccessory, forKey: "autoStartOnAccessory") }
     }
@@ -238,6 +244,7 @@ final class ProbeModel: NSObject, ObservableObject {
         autoStartOnAccessory = defaults.object(forKey: "autoStartOnAccessory") == nil
             ? true : defaults.bool(forKey: "autoStartOnAccessory")
         backgroundEnabled = CarLifeDrivingPolicy.backgroundEnabled(in: defaults)
+        strictWiredOnly = defaults.bool(forKey: "carmix.strictWiredOnly")
         if !defaults.bool(forKey: "performance.v094") {
             defaults.set(true, forKey: "economyMode"); defaults.set(false, forKey: "keepAwake")
             defaults.set(true, forKey: "performance.v094")
@@ -481,6 +488,13 @@ final class ProbeModel: NSObject, ObservableObject {
                 if audioRoute == .usbPCM {
                     discovery = "USB PCM 使用配件通道，等待车机握手"
                     startNavigationForwarding(); applyIdleTimer(); return
+                }
+                if strictWiredOnly {
+                    refreshNetwork()
+                    discovery = "有线：仅 USB 配件会话（未开 Wi-Fi 监听）"
+                    startNavigationForwarding(); applyIdleTimer()
+                    log("wired_strict_only accessory_session_only=true")
+                    return
                 }
                 var listenerNote = ""
                 do {

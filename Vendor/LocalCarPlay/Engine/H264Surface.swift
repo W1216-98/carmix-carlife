@@ -381,6 +381,26 @@ final class H264Surface: UIView {
         fingers.removeAll(); onTouches?([])
     }
 
+    // MARK: - CarMix 加的：浏览器输出取帧与远程触摸
+
+    /// 取当前正在显示的一帧，给浏览器输出用。iOS 17.4 起可取已显示的画面。
+    func carMixSnapshot() -> CGImage? {
+        guard #available(iOS 17.4, *) else { return nil }
+        guard let pixel = display.sampleBufferRenderer.displayedPixelBuffer() else { return nil }
+        let image = CIImage(cvPixelBuffer: pixel, options: [.colorSpace: NSNull()])
+        return holdContext.createCGImage(image, from: image.extent, format: .RGBA8,
+                                         colorSpace: CGColorSpaceCreateDeviceRGB())
+    }
+
+    /// 浏览器点画面时走这里，坐标是 0~1 归一化的。
+    func carMixTouch(x: Double, y: Double, down: Bool) {
+        if down {
+            onTouches?([TouchPoint(id: 1, x: min(max(x, 0), 1), y: min(max(y, 0), 1))])
+        } else {
+            onTouches?([])
+        }
+    }
+
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
         for touch in touches {
             fingers[ObjectIdentifier(touch)] = (nextFingerID, touch); nextFingerID = (nextFingerID + 1) & 0xff

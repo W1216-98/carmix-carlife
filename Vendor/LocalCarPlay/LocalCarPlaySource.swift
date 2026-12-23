@@ -52,7 +52,11 @@ final class LocalCarPlaySource: ObservableObject {
         probe.onNowPlaying = { [weak self] state in self?.onNowPlaying?(state) }
         surface.onFrameEnqueued = { [weak self] in self?.checkDisplayReady() }
         surface.onLog = { [weak self] in self?.onLog?($0) }
-        surface.onTouches = { [weak self] points in self?.receiver.touches(source: "phone", points) }
+        surface.onTouches = { [weak self] points in
+            guard let self else { return }
+            self.receiver.touches(source: "phone", points)
+            if !points.isEmpty { self.onLog?("phone_touch n=\(points.count)") }
+        }
         surface.onKeyframeNeeded = { [weak self] _ in self?.receiver.requestKeyFrame() }
         bridge.onKeyframeNeeded = { [weak receiver] in receiver?.requestKeyFrame() }
     }

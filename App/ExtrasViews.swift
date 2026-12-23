@@ -116,7 +116,15 @@ struct DiagnosticsView: View {
                 Text("详细日志会把每一帧、每一次握手都记下来，排查问题再开，平时开着费电。")
                     .font(.footnote).foregroundStyle(.secondary)
             }
+            Section("浏览器输出") {
+                Text(BrowserCast.shared.addressHint)
+                    .font(.caption.monospaced())
+                    .textSelection(.enabled)
+                Text("手机和车机在同一 Wi-Fi 下，用浏览器打开上面这个地址就能看画面、点画面反控。约 5 帧/秒。")
+                    .font(.footnote).foregroundStyle(.secondary)
+            }
             Section("连接") {
+                Toggle("有线只走 USB（不开 Wi-Fi 监听）", isOn: $engine.strictWiredOnly)
                 Toggle("自动寻找车机", isOn: $engine.automaticDiscovery)
                 TextField("手动填车机 IP（自动寻找关掉才用）", text: $engine.targetAddress)
                     .keyboardType(.numbersAndPunctuation)

@@ -278,7 +278,7 @@ struct OutputPickerView: View {
                     .disabled(!target.isReady)
                 }
             } footer: {
-                Text("浏览器和 AirPlay 会在下一版接通；现在可用的有本机投屏、有线 CarLife、无线 CarLife。")
+                Text("手机镜像、浏览器、有线/无线 CarLife 都能用。AirPlay 镜像 iOS 不开放发送通道，做不了，用浏览器代替。")
             }
         }
         .navigationTitle("当前输出")

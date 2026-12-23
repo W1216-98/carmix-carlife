@@ -393,6 +393,10 @@ struct MirrorView: View {
     var body: some View {
         ZStack {
             Color.black.ignoresSafeArea()
+                .onAppear {
+                    engine.prepare()
+                    engine.carPlay.surface.isUserInteractionEnabled = true
+                }
             VStack(spacing: 0) {
                 HStack {
                     Button {

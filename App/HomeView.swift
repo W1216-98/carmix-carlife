@@ -3,6 +3,7 @@ import SwiftUI
 struct HomeView: View {
     @EnvironmentObject private var engine: ProbeModel
     @EnvironmentObject private var store: OutputStore
+    @ObservedObject private var cast = BrowserCast.shared
     @Environment(\.scenePhase) private var scenePhase
     @AppStorage("carmix.pip.onLeave") private var pipOnLeave = true
     @AppStorage("carmix.carplay.corner") private var cornerStyle = "圆角"
@@ -14,7 +15,10 @@ struct HomeView: View {
     @State private var alertText: String?
 
     private var isLocal: Bool { store.target == .local }
-    private var running: Bool { isLocal ? engine.carPlay.isActive : engine.isRunning }
+    private var running: Bool {
+        if store.target == .browser { return engine.carPlay.isActive && cast.isRunning }
+        return isLocal ? engine.carPlay.isActive : engine.isRunning
+    }
 
     var body: some View {
         NavigationStack {
@@ -63,6 +67,14 @@ struct HomeView: View {
         }
     }
 
+    private var statusLine: String {
+        if store.target == .browser {
+            return cast.isRunning ? "浏览器输出已开启" : "浏览器输出未启动"
+        }
+        if isLocal { return engine.carPlay.isActive ? "手机镜像运行中" : "手机镜像未启动" }
+        return engine.statusTitle
+    }
+
     // MARK: - 状态
 
     private var statusCard: some View {
@@ -71,7 +83,7 @@ struct HomeView: View {
                 Circle()
                     .fill(running ? Color.green : Color.secondary.opacity(0.4))
                     .frame(width: 9, height: 9)
-                Text(isLocal ? (engine.carPlay.isActive ? "本机画面运行中" : "本机画面未启动") : engine.statusTitle)
+                Text(statusLine)
                     .font(.headline)
                 Spacer()
                 Text(store.target.title)
@@ -85,6 +97,15 @@ struct HomeView: View {
             HStack(spacing: 18) {
                 infoPair("本机地址", engine.localAddress.isEmpty ? "未连接 Wi-Fi" : engine.localAddress)
                 infoPair("网关", engine.gatewayAddress.isEmpty ? "—" : engine.gatewayAddress)
+            }
+            if store.target == .browser {
+                HStack(spacing: 6) {
+                    Image(systemName: "safari").font(.caption)
+                    Text(cast.addressHint)
+                        .font(.caption.monospaced())
+                        .textSelection(.enabled)
+                }
+                .foregroundStyle(.secondary)
             }
             if !engine.hotspotStatus.isEmpty {
                 Text(engine.hotspotStatus)
@@ -155,8 +176,17 @@ struct HomeView: View {
             }
         }
         .frame(height: 216)
-        .contentShape(Rectangle())
-        .onTapGesture { if engine.carPlay.frames > 0 { showMirror = true } }
+        .overlay(alignment: .bottomTrailing) {
+            if engine.carPlay.frames > 0 {
+                Button { showMirror = true } label: {
+                    Label("全屏", systemImage: "arrow.up.left.and.arrow.down.right")
+                        .font(.caption.weight(.semibold))
+                        .padding(.horizontal, 10).padding(.vertical, 6)
+                        .background(.ultraThinMaterial, in: Capsule())
+                }
+                .padding(10)
+            }
+        }
         .overlay(alignment: .topTrailing) {
             if engine.carPlay.frames > 0 {
                 Text("\(engine.carPlay.frames) 帧")
@@ -208,11 +238,18 @@ struct HomeView: View {
             alertText = "\(store.target.title) 还没接通，下一版接入后会出现在这里。"
             return
         }
-        if isLocal {
+        if isLocal || store.target == .browser {
             if engine.carPlay.isActive {
+                BrowserCast.shared.stop()
                 engine.carPlay.stop()
             } else {
                 engine.carPlay.start(ssid: engine.hotspotSSID, password: engine.hotspotPassword, channel: 36, backgroundEnabled: true)
+                if store.target == .browser {
+                    engine.refreshNetwork()
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
+                        BrowserCast.shared.start(surface: engine.carPlay.surface)
+                    }
+                }
             }
             return
         }
@@ -247,10 +284,3 @@ struct HomeView: View {
     }
 }
 
-/// 把引擎里那块 H.264 预览层放进 SwiftUI。
-struct CarPlaySurfaceView: UIViewRepresentable {
-    let surface: H264Surface
-
-    func makeUIView(context: Context) -> H264Surface { surface }
-    func updateUIView(_ uiView: H264Surface, context: Context) {}
-}
