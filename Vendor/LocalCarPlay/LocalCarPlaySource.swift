@@ -86,8 +86,15 @@ final class LocalCarPlaySource: ObservableObject {
         surface.onLog = { [weak self] in self?.onLog?($0) }
         surface.onTouches = { [weak self] points in
             guard let self else { return }
+            // 手机上预览画面里点同一个图标也要回退，别只拦车机那边的触摸。
+            if let first = points.first, Self.isVehicleButton(first) {
+                self.onLog?("car_ui_tap 命中车辆按钮区域（手机预览），回到车机界面")
+                self.receiver.touches(source: "phone", [])
+                self.onRequestCarUI?()
+                return
+            }
             self.receiver.touches(source: "phone", points)
-            if !points.isEmpty { self.onLog?("phone_touch n=\(points.count)") }
+            if !points.isEmpty { self.onLog?("phone_touch n=\(points.count) at=\(String(format: "%.3f/%.3f", points[0].x, points[0].y))") }
         }
         surface.onKeyframeNeeded = { [weak self] _ in self?.receiver.requestKeyFrame() }
         bridge.onKeyframeNeeded = { [weak receiver] in receiver?.requestKeyFrame() }
@@ -381,6 +388,12 @@ final class LocalCarPlaySource: ObservableObject {
             backgroundIsRunning = keepAlive.start()
         } else { keepAlive.stop(); backgroundIsRunning = false }
     }
+
+    /// CarPlay 首页左上角那个车辆按钮格子（我们放的 CarMix 图标）的位置。
+    static func isVehicleButton(_ point: TouchPoint) -> Bool {
+        point.x < 0.26 && (0.08...0.40).contains(point.y)
+    }
+
     func carTouches(_ contacts: [CarLifeTouchContact], width: Int, height: Int) {
         let geometry = CarLifeProjectionGeometry(sourceWidth: 1280, sourceHeight: 720, outputWidth: width, outputHeight: height)
         let points = contacts.filter(\.pressed).compactMap { contact -> TouchPoint? in
@@ -396,7 +409,7 @@ final class LocalCarPlaySource: ObservableObject {
         }
         // CarPlay 首页左上角那个车辆按钮（我们放的 CarMix 图标）。iOS 不一定会发 requestUI，
         // 所以这里直接兜住这一块点击。
-        if let first = points.first, first.x < 0.26, (0.08...0.40).contains(first.y) {
+        if let first = points.first, Self.isVehicleButton(first) {
             onLog?("car_ui_tap 命中车辆按钮区域，回到车机界面")
             releaseCarTouches()
             onRequestCarUI?()
