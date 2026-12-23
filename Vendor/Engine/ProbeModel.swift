@@ -189,6 +189,23 @@ final class ProbeModel: NSObject, ObservableObject {
     )
 
     var selectedMode: CarLifeConnectionMode { selection.selectedMode }
+
+    /// 「自动」按连接方式落地：有线走 USB 音频，无线走车机蓝牙。
+    var effectiveAudioRoute: CarLifeAudioRoute {
+        guard audioRoute == .auto else { return audioRoute }
+        return selectedMode == .wired ? .usbPCM : .bluetooth
+    }
+
+    /// CarMix 加的：CarPlay 车辆列表里显示的名字，以及是否显示车辆按钮。
+    @Published var vehicleName: String = "CarMix" {
+        didSet {
+            defaults.set(vehicleName, forKey: "carmix.vehicleName")
+            carPlay.vehicleName = vehicleName.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+    }
+    @Published var showVehicleButton: Bool = true {
+        didSet { defaults.set(showVehicleButton, forKey: "carmix.showVehicleButton") }
+    }
     var isRunning: Bool { selection.activeMode != nil }
     /// CarMix 改过：除了 en0，也要认手机开热点时产生的 bridge/ap 接口，
     /// 这样「车机连手机热点」这种用法才起得来（手机自己不开 Wi-Fi，路由器的地址不存在）。
@@ -262,6 +279,8 @@ final class ProbeModel: NSObject, ObservableObject {
             ? true : defaults.bool(forKey: "autoStartOnAccessory")
         backgroundEnabled = CarLifeDrivingPolicy.backgroundEnabled(in: defaults)
         keepPhonePreview = defaults.object(forKey: "carmix.keepPhonePreview") as? Bool ?? true
+        vehicleName = defaults.string(forKey: "carmix.vehicleName") ?? "CarMix"
+        showVehicleButton = defaults.object(forKey: "carmix.showVehicleButton") as? Bool ?? true
         phoneActsAsHotspot = defaults.object(forKey: "carmix.phoneActsAsHotspot") as? Bool ?? false
         strictWiredOnly = defaults.bool(forKey: "carmix.strictWiredOnly")
         if !defaults.bool(forKey: "performance.v094") {
@@ -799,10 +818,10 @@ final class ProbeModel: NSObject, ObservableObject {
     }
 
     func startLocalCarPlay() {
-        if audioRoute == .usbPCM, selectedMode != .wired {
+        if effectiveAudioRoute == .usbPCM, selectedMode != .wired {
             phaseTitle = "USB 有线音频要先选「有线 CarLife」，再插数据线"; return
         }
-        carPlay.audioRoute = audioRoute
+        carPlay.audioRoute = effectiveAudioRoute
         guard let channel = UInt8(sourceChannel), channel > 0 else {
             phaseTitle = "请输入有效的 Wi-Fi 信道，例如 36"; return
         }

@@ -1,4 +1,5 @@
 import SwiftUI
+import PhotosUI
 
 struct SettingsView: View {
     @EnvironmentObject private var engine: ProbeModel
@@ -188,6 +189,8 @@ struct NetworkView: View {
 
 struct WiFiProfileView: View {
     @EnvironmentObject private var engine: ProbeModel
+    @Environment(\.dismiss) private var dismiss
+    @State private var openNetwork = false
 
     var body: some View {
         List {
@@ -195,15 +198,27 @@ struct WiFiProfileView: View {
                 TextField("Wi-Fi 名称", text: $engine.hotspotSSID)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
-                TextField("密码（没有就留空）", text: $engine.hotspotPassword)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                TextField("信道，例如 36", text: $engine.sourceChannel)
-                    .keyboardType(.numberPad)
+                if !openNetwork {
+                    TextField("密码", text: $engine.hotspotPassword)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                }
+                Toggle("开放网络（无密码）", isOn: $openNetwork)
+                    .onChange(of: openNetwork) { _, value in
+                        if value { engine.hotspotPassword = "" }
+                    }
+                HStack {
+                    Text("兼容信道")
+                    Spacer()
+                    TextField("36", text: $engine.sourceChannel)
+                        .keyboardType(.numberPad)
+                        .multilineTextAlignment(.trailing)
+                        .frame(width: 80)
+                }
             } header: {
                 Text("Wi-Fi 名称")
             } footer: {
-                Text("车机开热点就用它的 Wi-Fi 名；反过来手机开热点让车机连，就填你 iPhone 的个人热点名（设置→个人热点里那个名字）。")
+                Text("返回自动保存。同名网络会更新原预设，兼容信道通常保持 36。")
             }
             Section("保存") {
                 Button("保存当前热点") { _ = engine.saveWiFiProfile() }
@@ -235,6 +250,7 @@ struct WiFiProfileView: View {
         }
         .navigationTitle("Wi-Fi 预设")
         .navigationBarTitleDisplayMode(.inline)
+        .onDisappear { _ = engine.saveWiFiProfile() }
     }
 }
 
@@ -293,16 +309,52 @@ struct OutputPickerView: View {
 
 
 struct HTTPSView: View {
+    @EnvironmentObject private var engine: ProbeModel
+    @AppStorage("carmix.browser.port") private var port = 8080
+    @State private var copied = false
+
+    private var address: String {
+        let host = engine.localAddress.isEmpty ? "本机地址" : engine.localAddress
+        return "http://\(host):\(port)"
+    }
+
     var body: some View {
         List {
-            Section {
-                Text("浏览器输出启用后，会用局域网自签证书把画面推到网页端。这一版还没有接，所以这里是空的。")
-                    .font(.footnote)
+            Section("地址与证书") {
+                LabeledContent("地址方案", value: "本地 IP")
+                HStack {
+                    Text("服务端口")
+                    Spacer()
+                    TextField("端口", value: $port, format: .number)
+                        .keyboardType(.numberPad)
+                        .multilineTextAlignment(.trailing)
+                        .frame(width: 90)
+                }
+                Button("复制浏览器地址") {
+                    UIPasteboard.general.string = address
+                    copied = true
+                }
+                Text(address)
+                    .font(.footnote.monospaced())
                     .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
+            }
+            Section {
+                Text("这是 CarMix 自己给出的局域网地址，手机和看画面的设备连同一个 Wi-Fi 就能打开。改端口后重新启动「浏览器」输出生效。")
+                    .font(.footnote).foregroundStyle(.secondary)
+            }
+            Section("证书安装说明") {
+                Text("这一版走 HTTP：同一局域网内直接能开，不需要在浏览器里装任何证书。HTTPS 需要自签证书并手动信任，做好后这里会显示安装步骤。")
+                    .font(.footnote).foregroundStyle(.secondary)
             }
         }
         .navigationTitle("HTTPS 设置")
         .navigationBarTitleDisplayMode(.inline)
+        .alert("已复制", isPresented: $copied) {
+            Button("知道了", role: .cancel) {}
+        } message: {
+            Text(address)
+        }
     }
 }
 
@@ -451,7 +503,9 @@ struct SoundView: View {
                 .labelsHidden()
             }
             Section {
-                Text("车机蓝牙：先在系统设置里让 iPhone 连上车机蓝牙、车机音源选蓝牙音频，声音才进车里。USB 有线音频：必须用数据线，车机不支持音频通道时无声。")
+                Text("车机蓝牙：先在系统设置里让 iPhone 连上车机蓝牙、车机音源选蓝牙音频，声音才进车里。CarMix 直连：必须用数据线，车机不支持音频通道时无声。")
+                    .font(.footnote).foregroundStyle(.secondary)
+                Text("下次连接后生效。")
                     .font(.footnote).foregroundStyle(.secondary)
             }
         }
@@ -474,24 +528,97 @@ struct DriverSeatView: View {
 
 struct VehicleButtonsView: View {
     @EnvironmentObject private var engine: ProbeModel
+    @AppStorage("carmix.vehicleIcon") private var iconName = ""
+    @State private var pickerItem: PhotosPickerItem?
+    @State private var iconHint: String?
 
     var body: some View {
         List {
-            Section("方向盘") {
-                Toggle("用原厂蓝牙按键控制", isOn: $engine.useFactoryBluetoothKeys)
-                Text(engine.steeringStatus)
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
+            Section {
+                TextField("车辆名称", text: $engine.vehicleName)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+            } footer: {
+                Text("车辆名称显示在 iPhone 的 CarPlay 车辆列表中，下次启动 CarPlay 生效。")
             }
-            Section("导航") {
+
+            Section("CarPlay 车辆按钮") {
+                Toggle(isOn: $engine.showVehicleButton) {
+                    Label("显示车辆按钮", systemImage: "car.fill")
+                }
+                LabeledContent("当前图标", value: iconName.isEmpty ? "默认" : "自定义")
+                PhotosPicker(selection: $pickerItem, matching: .images) {
+                    Label("从照片选择图标", systemImage: "photo.on.rectangle")
+                }
+                if !iconName.isEmpty {
+                    Button("恢复默认图标", role: .destructive) { removeIcon() }
+                }
+            }
+
+            if let iconHint {
+                Text(iconHint).font(.footnote).foregroundStyle(.secondary)
+            }
+
+            Section {
+                Toggle("用原厂蓝牙按键控制", isOn: $engine.useFactoryBluetoothKeys)
+                Text(engine.steeringStatus).font(.footnote).foregroundStyle(.secondary)
                 Toggle("把导航转向推到仪表", isOn: $engine.forwardNavigation)
-                Text(engine.navigationStatus)
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
+                Text(engine.navigationStatus).font(.footnote).foregroundStyle(.secondary)
+            } header: {
+                Text("方向盘与导航")
+            } footer: {
+                Text("图标会居中裁成正方形，下次启动 CarPlay 时生效。")
             }
         }
         .navigationTitle("车辆名称与按钮")
         .navigationBarTitleDisplayMode(.inline)
+        .onChange(of: pickerItem) { _, item in
+            guard let item else { return }
+            Task { await importIcon(item) }
+        }
+    }
+
+    private func importIcon(_ item: PhotosPickerItem) async {
+        guard let data = try? await item.loadTransferable(type: Data.self),
+              let image = UIImage(data: data) else {
+            iconHint = "这张照片读不出来，换一张试试。"
+            return
+        }
+        let side = min(image.size.width, image.size.height)
+        let square = CGRect(x: (image.size.width - side) / 2, y: (image.size.height - side) / 2, width: side, height: side)
+        guard let cropped = image.cgImage?.cropping(to: square) else { return }
+        let output = UIImage(cgImage: cropped).scaledForVehicleIcon()
+        let url = Self.iconURL
+        guard let png = output.pngData(), (try? png.write(to: url)) != nil else {
+            iconHint = "保存图标失败，检查一下手机存储。"
+            return
+        }
+        iconName = url.lastPathComponent
+        iconHint = "图标已保存。"
+    }
+
+    private func removeIcon() {
+        try? FileManager.default.removeItem(at: Self.iconURL)
+        iconName = ""
+        iconHint = "已恢复默认图标。"
+    }
+
+    static var iconURL: URL {
+        let base = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+        return base.appendingPathComponent("vehicle-icon.png")
+    }
+}
+
+private extension UIImage {
+    /// CarPlay 车辆图标按 1024 存一份，够清晰又不至于太大。
+    func scaledForVehicleIcon() -> UIImage {
+        let target = CGSize(width: 1024, height: 1024)
+        let format = UIGraphicsImageRendererFormat.default()
+        format.scale = 1
+        return UIGraphicsImageRenderer(size: target, format: format).image { _ in
+            draw(in: CGRect(origin: .zero, size: target))
+        }
     }
 }
 

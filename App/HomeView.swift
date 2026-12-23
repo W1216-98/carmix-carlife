@@ -7,6 +7,7 @@ struct HomeView: View {
     @Environment(\.scenePhase) private var scenePhase
     @AppStorage("carmix.pip.onLeave") private var pipOnLeave = true
     @AppStorage("carmix.carplay.corner") private var cornerStyle = "圆角"
+    @AppStorage("carmix.browser.port") private var browserPort = 8080
 
     @State private var showSettings = false
     @State private var showLogs = false
@@ -277,7 +278,7 @@ struct HomeView: View {
                 engine.carPlay.stop()
             } else {
                 // 声音路由必须先设好再起画面，否则本机 CarPlay 会话可能握不上、一帧都不出。
-                engine.carPlay.audioRoute = engine.audioRoute
+                engine.carPlay.audioRoute = engine.effectiveAudioRoute
                 engine.carPlay.start(ssid: engine.hotspotSSID, password: engine.hotspotPassword, channel: 36, backgroundEnabled: true)
                 if store.target == .browser {
                     engine.refreshNetwork()
@@ -320,7 +321,7 @@ struct HomeView: View {
                     "status": engine.carPlay.status.isEmpty ? engine.statusTitle : engine.carPlay.status
                 ]
             }
-            BrowserCast.shared.start(surface: engine.carPlay.surface)
+            BrowserCast.shared.start(surface: engine.carPlay.surface, port: UInt16(max(1024, min(65535, browserPort))))
             return
         }
         guard attempt < 60 else {

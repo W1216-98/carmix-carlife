@@ -15,6 +15,14 @@ final class LocalCarPlaySource: ObservableObject {
     let bridge = CarPlayVideoBridge()
     let audioBridge = CarLifeUSBAudioBridge()
     var audioRoute: CarLifeAudioRoute = .bluetooth
+    /// CarPlay 车辆列表里显示的名字。
+    var vehicleName: String = "CarMix"
+
+    static var vehicleIconURL: URL {
+        let base = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+        return base.appendingPathComponent("vehicle-icon.png")
+    }
     var onNowPlaying: ((IAP2NowPlayingState) -> Void)?
     private let receiver = LocalNativeReceiver()
     private let probe = SameDeviceProbe()
@@ -78,7 +86,15 @@ final class LocalCarPlaySource: ObservableObject {
             // CarMix 改过：音频流一律向 CarPlay 要，具体往哪儿送由下面的输出偏好决定。
             // 以前只在 USB PCM 时才要音频，选蓝牙时根本拿不到音轨，声音只能留在手机扬声器。
             config.audioEnabled = true
-            CarPlayAudio.outputPreference = audioRoute == .bluetooth ? .carBluetooth : .phoneSpeaker
+            if !vehicleName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                config.name = vehicleName.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            // 用户从照片选的车辆图标：CarPlay 车辆列表里就用它。
+            if let icon = try? Data(contentsOf: Self.vehicleIconURL), !icon.isEmpty {
+                config.oemIconPNG = icon
+                config.oemIconLabel = config.name
+            }
+            CarPlayAudio.outputPreference = (audioRoute == .bluetooth) ? .carBluetooth : .phoneSpeaker
             probe.nowPlayingEnabled = config.audioEnabled
             do { try config.validate() }
             catch { throw SourceStartError.wifiUnavailable }

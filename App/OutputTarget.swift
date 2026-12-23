@@ -12,7 +12,7 @@ enum OutputTarget: String, CaseIterable, Identifiable {
 
     var title: String {
         switch self {
-        case .local: return "手机镜像"
+        case .local: return "本机屏幕"
         case .browser: return "浏览器"
         case .wireless: return "无线 CarLife"
         case .wired: return "有线 CarLife"
@@ -22,7 +22,7 @@ enum OutputTarget: String, CaseIterable, Identifiable {
 
     var subtitle: String {
         switch self {
-        case .local: return "iPhone 上直接显示画面，可全屏，手指点按能反控"
+        case .local: return "画面直接显示在本机屏幕上，可全屏，点按能反控车机"
         case .browser: return "同一 Wi-Fi 下用浏览器打开网页看画面、点画面反控"
         case .wireless: return "车机开热点，或手机与车机在同一网络"
         case .wired: return "USB 数据线直连车机，走 CarLife 有线通道"
