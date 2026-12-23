@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import Foundation
 import AVFoundation
+import AudioToolbox
 import CryptoKit
 import Darwin
 import Network
@@ -66,6 +67,7 @@ final class CarPlayAudio {
     private var lastTimestamp: UInt32?
     private var buffering = true
     private var packets = 0
+    private var decoded = 0
     private var latePackets = 0
     private var overflowPackets = 0
     private var underruns = 0
@@ -111,6 +113,16 @@ final class CarPlayAudio {
             if let lastTimestamp, Int32(bitPattern: packet.timestamp &- lastTimestamp) <= 0 { latePackets += 1; return }
             lastTimestamp = packet.timestamp
             guard let buffer = try decoder.decode(packet.samples) else { return }
+            decoded += 1
+            if decoded <= 3, let planes = buffer.floatChannelData {
+                var peak: Float = 0
+                for frame in stride(from: 0, to: Int(buffer.frameLength), by: 8) {
+                    for channel in 0..<Int(buffer.format.channelCount) {
+                        peak = max(peak, abs(planes[channel][frame]))
+                    }
+                }
+                onLog?(CWL("音频解码 #{1}：{2} 帧，峰值 {3}", [String(describing: decoded), String(describing: buffer.frameLength), String(format: "%.3f", peak)]))
+            }
             if let onBrowserAudio {
                 onBrowserAudio(buffer, browserTimestamp(packet.timestamp, arrival: arrival))
                 return
@@ -297,25 +309,33 @@ final class NativeAudioDecoder {
     private let format: ReceiverAudioFormat
     private var converter: AVAudioConverter?
     private var compressed: AVAudioFormat?
+    /// AAC 走 AudioToolbox 直解；AVAudioConverter 对「一包一帧」的 AAC 稳定报 -50。
+    private var aac: AACFrameDecoder?
     init(format: ReceiverAudioFormat) throws {
         self.format = format
         output = AVAudioFormat(standardFormatWithSampleRate: Double(format.sampleRate), channels: AVAudioChannelCount(format.channels))!
-        if format.isAAC || format.isOpus {
-            var description = AudioStreamBasicDescription(mSampleRate: Double(format.sampleRate), mFormatID: format.isOpus ? kAudioFormatOpus : kAudioFormatMPEG4AAC,
-                mFormatFlags: format.isOpus ? 0 : 2, mBytesPerPacket: 0, mFramesPerPacket: format.isOpus ? UInt32(format.sampleRate / 50) : 1024, mBytesPerFrame: 0,
+        if format.isAAC {
+            // AAC-LC 的 AudioSpecificConfig：0x12 0x10 = 44.1kHz 双声道，0x11 0x90 = 48kHz 双声道。
+            let cookie: [UInt8] = format.sampleRate == 44100 ? [0x12, 0x10] : [0x11, 0x90]
+            aac = try AACFrameDecoder(sampleRate: format.sampleRate, channels: format.channels, cookie: cookie)
+            return
+        }
+        if format.isOpus {
+            var description = AudioStreamBasicDescription(mSampleRate: Double(format.sampleRate), mFormatID: kAudioFormatOpus,
+                mFormatFlags: 0, mBytesPerPacket: 0, mFramesPerPacket: UInt32(format.sampleRate / 50), mBytesPerFrame: 0,
                 mChannelsPerFrame: UInt32(format.channels), mBitsPerChannel: 0, mReserved: 0)
             guard let input = AVAudioFormat(streamDescription: &description), let codec = AVAudioConverter(from: input, to: output) else {
                 throw ProtocolError.malformed(CWL("{1} 解码器不可用", [String(describing: format.name)]))
             }
-            if format.isAAC { codec.magicCookie = Data(format.sampleRate == 44100 ? [0x12, 0x10] : [0x11, 0x90]) }
             codec.primeMethod = .none
             compressed = input; converter = codec
         }
     }
     func decode(_ payload: Data) throws -> AVAudioPCMBuffer? {
         guard !payload.isEmpty, payload.count <= 65507 else { throw ProtocolError.malformed(CWL("音频载荷大小")) }
-        // 声道同步/静音标记这类极小包不是真的音频帧，直接跳过，别当成解码失败。
-        if payload.count < 16 { return nil }
+        // 空帧/同步标记不是真的音频，别当成解码失败。
+        if payload.count < 4 { return nil }
+        if let aac { return aac.decode(payload) }
         if let converter, let compressed {
             let input = AVAudioCompressedBuffer(format: compressed, packetCapacity: 1, maximumPacketSize: payload.count)
             input.packetCount = 1; input.byteLength = UInt32(payload.count)
@@ -502,4 +522,97 @@ final class NativeOpusEncoder {
         guard packet.packetCount > 0, packet.byteLength > 0 else { return nil }
         return Data(bytes: packet.data, count: Int(packet.byteLength))
     }
+}
+
+/// 一包一帧的 AAC-LC 解码：AudioConverter + decompression magic cookie，
+/// 和 DiPlay 那类 CarPlay 接收端一致 —— 原始 AAC 访问单元直接喂系统解码器，出来就是 PCM。
+final class AACFrameDecoder {
+    private let converter: AudioConverterRef
+    private let frames: AVAudioFrameCount = 1024
+    private let capacity = 2048
+    private let channels: Int
+    private let format: AVAudioFormat
+    private let packet = UnsafeMutablePointer<UInt8>.allocate(capacity: 65536)
+    private let description = UnsafeMutablePointer<AudioStreamPacketDescription>.allocate(capacity: 1)
+    private let outList: UnsafeMutableAudioBufferListPointer
+    private var packetSize: UInt32 = 0
+    private var delivered = true
+    private(set) var lastStatus: OSStatus = 0
+    private(set) var swallowed = 0
+    init(sampleRate: Int, channels: Int, cookie: [UInt8]) throws {
+        self.channels = channels
+        guard let format = AVAudioFormat(standardFormatWithSampleRate: Double(sampleRate), channels: AVAudioChannelCount(channels)) else {
+            throw ProtocolError.malformed(CWL("AAC 输出格式"))
+        }
+        self.format = format
+        var source = AudioStreamBasicDescription(mSampleRate: Double(sampleRate), mFormatID: kAudioFormatMPEG4AAC,
+            mFormatFlags: 0, mBytesPerPacket: 0, mFramesPerPacket: 1024, mBytesPerFrame: 0,
+            mChannelsPerFrame: UInt32(channels), mBitsPerChannel: 0, mReserved: 0)
+        var target = AudioStreamBasicDescription(mSampleRate: Double(sampleRate), mFormatID: kAudioFormatLinearPCM,
+            mFormatFlags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked | kAudioFormatFlagIsNonInterleaved,
+            mBytesPerPacket: 4, mFramesPerPacket: 1, mBytesPerFrame: 4,
+            mChannelsPerFrame: UInt32(channels), mBitsPerChannel: 32, mReserved: 0)
+        var created: AudioConverterRef?
+        let status = AudioConverterNew(&source, &target, &created)
+        guard status == noErr, let created else { throw ProtocolError.malformed(CWL("AAC 解码器创建失败：{1}", [String(describing: status)])) }
+        converter = created
+        var cookie = cookie
+        let cookieStatus = AudioConverterSetProperty(created, kAudioConverterDecompressionMagicCookie,
+            UInt32(cookie.count), &cookie)
+        if cookieStatus != noErr { swallowed = Int(cookieStatus) }
+        outList = AudioBufferList.allocate(maximumBuffers: channels)
+        for index in 0..<channels {
+            let bytes = UnsafeMutableRawPointer.allocate(byteCount: capacity * 4, alignment: 4)
+            outList[index] = AudioBuffer(mNumberChannels: 1, mDataByteSize: UInt32(capacity * 4), mData: bytes)
+        }
+    }
+    deinit {
+        AudioConverterDispose(converter)
+        for index in 0..<channels { outList[index].mData.map { free($0) } }
+        outList.unsafeMutablePointer.deallocate()
+        packet.deallocate(); description.deallocate()
+    }
+    func supply(_ packets: UnsafeMutablePointer<UInt32>, _ ioData: UnsafeMutablePointer<AudioBufferList>,
+                _ outDescription: UnsafeMutablePointer<UnsafeMutablePointer<AudioStreamPacketDescription>?>?) -> OSStatus {
+        guard !delivered else { packets.pointee = 0; return noErr }
+        delivered = true
+        let list = UnsafeMutableAudioBufferListPointer(ioData)
+        list[0].mNumberChannels = UInt32(channels)
+        list[0].mData = UnsafeMutableRawPointer(packet)
+        list[0].mDataByteSize = packetSize
+        packets.pointee = 1
+        if let outDescription {
+            description.pointee = AudioStreamPacketDescription(mStartOffset: 0, mVariableFramesInPacket: 1024, mDataByteSize: packetSize)
+            outDescription.pointee = description
+        }
+        return noErr
+    }
+    func decode(_ payload: Data) -> AVAudioPCMBuffer? {
+        guard payload.count <= 65536 else { return nil }
+        payload.copyBytes(to: packet, count: payload.count)
+        packetSize = UInt32(payload.count)
+        delivered = false
+        for index in 0..<channels { outList[index].mDataByteSize = UInt32(capacity * 4) }
+        var framesOut = UInt32(capacity)
+        lastStatus = AudioConverterFillComplexBuffer(converter, aacInput, Unmanaged.passUnretained(self).toOpaque(),
+            &framesOut, outList.unsafeMutablePointer, nil)
+        if lastStatus != noErr { return nil }
+        guard framesOut > 0, let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(capacity)),
+              let planes = buffer.floatChannelData else { return nil }
+        buffer.frameLength = framesOut
+        for index in 0..<min(channels, Int(outList.count)) {
+            guard let data = outList[index].mData else { continue }
+            memcpy(planes[index], data, Int(framesOut) * 4)
+        }
+        return buffer
+    }
+}
+
+private func aacInput(_ converter: AudioConverterRef,
+                      _ packets: UnsafeMutablePointer<UInt32>,
+                      _ ioData: UnsafeMutablePointer<AudioBufferList>,
+                      _ outDescription: UnsafeMutablePointer<UnsafeMutablePointer<AudioStreamPacketDescription>?>?,
+                      _ userData: UnsafeMutableRawPointer?) -> OSStatus {
+    guard let userData else { packets.pointee = 0; return noErr }
+    return Unmanaged<AACFrameDecoder>.fromOpaque(userData).takeUnretainedValue().supply(packets, ioData, outDescription)
 }
