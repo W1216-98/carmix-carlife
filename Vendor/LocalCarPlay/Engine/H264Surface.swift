@@ -411,7 +411,11 @@ final class H264Surface: UIView {
         }
         publish()
     }
-    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) { publish() }
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
+        publish()
+        // 拖动过程中也一直盯着有没有新帧，卡住就立刻复位要关键帧，不用等抬手。
+        scheduleStallCheck()
+    }
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
         touches.forEach { fingers.removeValue(forKey: ObjectIdentifier($0)) }; publish()
         scheduleStallCheck()
@@ -430,7 +434,7 @@ final class H264Surface: UIView {
         let work = DispatchWorkItem { [weak self] in
             guard let self, !self.suspended else { return }
             let gap = ProcessInfo.processInfo.systemUptime - self.carMixLastEnqueueAt
-            guard gap > 1.0 else { return }
+            guard gap > 0.8 else { return }
             self.inactive = false
             self.awaitingKeyframe = true
             self.flushOnNextKeyframe = true
@@ -440,6 +444,6 @@ final class H264Surface: UIView {
             self.onKeyframeNeeded?(CWL("预览卡住，重新要关键帧"))
         }
         carMixStallCheck = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0, execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.7, execute: work)
     }
 }
