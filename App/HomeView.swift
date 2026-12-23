@@ -8,7 +8,6 @@ struct HomeView: View {
     @AppStorage("carmix.pip.onLeave") private var pipOnLeave = true
     @AppStorage("carmix.carplay.corner") private var cornerStyle = "圆角"
     @AppStorage("carmix.browser.port") private var browserPort = 8080
-    @AppStorage("carmix.browser.port") private var browserPort = 8080
 
     @State private var showSettings = false
     @State private var showLogs = false
