@@ -123,8 +123,17 @@ final class CarPlayAudio {
                 onLog?(CWL("音频包 #{1}：{2}，{3} 字节", [String(describing: packets), String(describing: format.name), String(describing: packet.samples.count)]))
             }
             reportIfDue()
-            if let lastTimestamp, Int32(bitPattern: packet.timestamp &- lastTimestamp) <= 0 { latePackets += 1; return }
-            lastTimestamp = packet.timestamp
+            // CarMix 改过：以前这里只要时间戳不比上一包新就整包丢掉。
+            // CarPlay 的 AAC 静音预热包时间戳是重复的，结果除第 1 包外全被当“迟到”扔掉，
+            // 日志就停在「音频解码 #1」、PCM 只送出去一块。现在只丢明显过期（0.5 秒以外）的包，
+            // 其余照常解码，保证 AAC 解码器的重叠状态连续。
+            if let lastTimestamp {
+                let age = Int32(bitPattern: packet.timestamp &- lastTimestamp)
+                if age < -22050 { latePackets += 1; return }
+                if age > 0 { self.lastTimestamp = packet.timestamp }
+            } else {
+                lastTimestamp = packet.timestamp
+            }
             guard let buffer = try decoder.decode(packet.samples) else { return }
             decoded += 1
             let peak = Self.peak(of: buffer)
