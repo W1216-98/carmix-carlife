@@ -163,6 +163,15 @@ struct NetworkView: View {
 
     var body: some View {
         List {
+            Section {
+                NavigationLink {
+                    WiFiProfileView()
+                } label: {
+                    Label("添加 Wi-Fi（名称与密码）", systemImage: "plus.circle.fill")
+                }
+            } footer: {
+                Text("车机开的热点、或者手机开热点让车机连，都在这里填名称和密码。")
+            }
             Section("本机网络") {
                 LabeledContent("Wi-Fi 地址", value: engine.localAddress.isEmpty ? "未连接" : engine.localAddress)
                 LabeledContent("网关", value: engine.gatewayAddress.isEmpty ? "—" : engine.gatewayAddress)
@@ -311,54 +320,98 @@ struct OutputPickerView: View {
 struct HTTPSView: View {
     @EnvironmentObject private var engine: ProbeModel
     @AppStorage("carmix.browser.port") private var port = 8080
+    @AppStorage("carmix.browser.hostMode") private var hostMode = "local"
+    @AppStorage("carmix.browser.customHost") private var customHost = ""
     @State private var copied = false
 
-    private var address: String {
-        let host = engine.localAddress.isEmpty ? "本机地址" : engine.localAddress
-        return "http://\(host):\(port)"
+    private var host: String {
+        if hostMode == "custom", !customHost.isEmpty { return customHost }
+        return engine.localAddress.isEmpty ? "本机地址" : engine.localAddress
     }
+    private var address: String { "http://\(host):\(port)" }
 
     var body: some View {
         List {
-            Section("地址与证书") {
-                LabeledContent("地址方案", value: "本地 IP")
+            Section {
                 HStack {
-                    Text("服务端口")
+                    Label("地址方案", systemImage: "globe")
+                    Spacer()
+                    Picker("", selection: $hostMode) {
+                        Text("本地 IP").tag("local")
+                        Text("自定义域名").tag("custom")
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.menu)
+                }
+                if hostMode == "custom" {
+                    TextField("例如 carmix.example.com", text: $customHost)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                }
+                HStack {
+                    Text("浏览器端口")
                     Spacer()
                     TextField("端口", value: $port, format: .number)
                         .keyboardType(.numberPad)
                         .multilineTextAlignment(.trailing)
                         .frame(width: 90)
                 }
-                Button("复制浏览器地址") {
+                Button {
                     UIPasteboard.general.string = address
                     copied = true
+                } label: {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("复制浏览器地址")
+                        Text(address)
+                            .font(.footnote.monospaced())
+                            .foregroundStyle(.secondary)
+                    }
                 }
-                Text(address)
-                    .font(.footnote.monospaced())
-                    .foregroundStyle(.secondary)
-                    .textSelection(.enabled)
+            } header: {
+                Text("地址与端口")
+            } footer: {
+                Text("本地 IP 用 iPhone 当前 Wi-Fi 地址；自定义域名需要你自己把域名解析到这台手机，一般家里用不到。改端口后重新点「浏览器」开始才生效。")
             }
             Section {
-                Text("这是 CarMix 自己给出的局域网地址，手机和看画面的设备连同一个 Wi-Fi 就能打开。改端口后重新启动「浏览器」输出生效。")
-                    .font(.footnote).foregroundStyle(.secondary)
-            }
-            Section("证书安装说明") {
-                Text("这一版走 HTTP：同一局域网内直接能开，不需要在浏览器里装任何证书。HTTPS 需要自签证书并手动信任，做好后这里会显示安装步骤。")
-                    .font(.footnote).foregroundStyle(.secondary)
+                NavigationLink {
+                    CertificateHelpView()
+                } label: {
+                    Label("证书安装说明", systemImage: "doc.fill")
+                }
+            } footer: {
+                Text("这一版浏览器输出走 HTTP，同一个 Wi-Fi 直接能打开，不需要装证书。")
             }
         }
-        .navigationTitle("HTTPS 设置")
+        .navigationTitle("浏览器地址")
         .navigationBarTitleDisplayMode(.inline)
         .alert("已复制", isPresented: $copied) {
             Button("知道了", role: .cancel) {}
         } message: {
             Text(address)
         }
+        .onDisappear { engine.refreshNetwork() }
     }
 }
 
-// MARK: - CarPlay
+struct CertificateHelpView: View {
+    var body: some View {
+        List {
+            Section("现在的做法") {
+                Text("CarMix 的浏览器输出用 HTTP 直接提供页面，手机和看画面的设备连同一个 Wi-Fi，打开地址就能看和点，不需要安装任何证书。")
+                    .font(.footnote)
+            }
+            Section("为什么不做 HTTPS") {
+                Text("HTTPS 要一张可信证书：要么花钱买，要么自己签一张自签证书，然后在每台看画面的设备上手动装并信任。自签证书只对这台手机有意义，换设备、换 Wi-Fi 都要重装，日常用起来比 HTTP 更麻烦。")
+                    .font(.footnote)
+                Text("如果你确实需要 HTTPS（比如接了 DuckDNS 从外网访问），告诉我，我再加自签证书生成和安装引导。")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .navigationTitle("证书安装说明")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+}
 
 struct PictureView: View {
     @EnvironmentObject private var engine: ProbeModel
@@ -489,24 +542,34 @@ struct SoundView: View {
 
     var body: some View {
         List {
-            Section("声音通道") {
-                Picker("输出", selection: $engine.audioRoute) {
-                    ForEach(CarLifeAudioRoute.allCases, id: \.self) { route in
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(route.title)
-                            Text(route.detail).font(.caption).foregroundStyle(.secondary)
-                        }
-                        .tag(route)
-                    }
-                }
-                .pickerStyle(.inline)
-                .labelsHidden()
-            }
             Section {
-                Text("车机蓝牙：先在系统设置里让 iPhone 连上车机蓝牙、车机音源选蓝牙音频，声音才进车里。CarMix 直连：必须用数据线，车机不支持音频通道时无声。")
-                    .font(.footnote).foregroundStyle(.secondary)
-                Text("下次连接后生效。")
-                    .font(.footnote).foregroundStyle(.secondary)
+                ForEach(CarLifeAudioRoute.allCases, id: \.self) { route in
+                    Button { engine.audioRoute = route } label: {
+                        HStack(alignment: .top, spacing: 10) {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(route.title)
+                                    .font(.body)
+                                    .foregroundStyle(.primary)
+                                Text(route.detail)
+                                    .font(.footnote)
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            Spacer(minLength: 8)
+                            if engine.audioRoute == route {
+                                Image(systemName: "checkmark")
+                                    .font(.body.weight(.semibold))
+                                    .foregroundStyle(.green)
+                            }
+                        }
+                        .padding(.vertical, 4)
+                    }
+                    .buttonStyle(.plain)
+                }
+            } header: {
+                Text("声音通道")
+            } footer: {
+                Text("下次连接后生效。车机蓝牙要先在系统设置里连上车机、车机音源选蓝牙音频；USB 有线音频必须插数据线且车机支持音频通道。")
             }
         }
         .navigationTitle("声音")
@@ -527,6 +590,11 @@ struct DriverSeatView: View {
 }
 
 struct VehicleButtonsView: View {
+    /// 车里 CarPlay 车辆列表上显示的图标，默认就是本软件自己的图标。
+    static var appIcon: UIImage {
+        UIImage(named: "AppIcon") ?? UIImage(named: "AppIcon-1024") ?? UIImage(systemName: "car.fill")!
+    }
+
     @EnvironmentObject private var engine: ProbeModel
     @AppStorage("carmix.vehicleIcon") private var iconName = ""
     @State private var pickerItem: PhotosPickerItem?
@@ -535,7 +603,7 @@ struct VehicleButtonsView: View {
     var body: some View {
         List {
             Section {
-                TextField("车辆名称", text: $engine.vehicleName)
+                TextField("CarMix", text: $engine.vehicleName)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
             } footer: {
@@ -546,7 +614,17 @@ struct VehicleButtonsView: View {
                 Toggle(isOn: $engine.showVehicleButton) {
                     Label("显示车辆按钮", systemImage: "car.fill")
                 }
-                LabeledContent("当前图标", value: iconName.isEmpty ? "默认" : "自定义")
+                LabeledContent {
+                    Text(iconName.isEmpty ? "默认" : "自定义")
+                } label: {
+                    HStack(spacing: 10) {
+                        Image(uiImage: Self.appIcon)
+                            .resizable()
+                            .frame(width: 28, height: 28)
+                            .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                        Text("当前图标")
+                    }
+                }
                 PhotosPicker(selection: $pickerItem, matching: .images) {
                     Label("从照片选择图标", systemImage: "photo.on.rectangle")
                 }

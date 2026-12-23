@@ -120,6 +120,16 @@ final class CarPlayAudio {
                 retryPlaybackAt = now + 0.5
                 #if os(iOS)
                 let session = AVAudioSession.sharedInstance()
+                if Self.outputPreference == .phoneSpeaker {
+                    // 手机外放：和以前能出声的写法保持一致，直接锁 iPhone 扬声器。
+                    var spk: AVAudioSession.CategoryOptions = [.defaultToSpeaker]
+                    if BackgroundKeepAlive.holdsAudioSession { spk.insert(.mixWithOthers) }
+                    try session.setCategory(.playAndRecord, mode: .default, options: spk)
+                    try session.setActive(true)
+                    try? session.overrideOutputAudioPort(.speaker)
+                    Self.hasSpeakerOverride = true
+                    onLog?(CWL("音频输出：iPhone 扬声器"))
+                }
                 if Self.outputPreference == .carBluetooth {
                     // 走车机蓝牙：用 .playback + A2DP，绝不 override 到扬声器。
                     var btOptions: AVAudioSession.CategoryOptions = [.allowBluetoothA2DP]

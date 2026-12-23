@@ -189,6 +189,11 @@ final class ProbeModel: NSObject, ObservableObject {
     )
 
     var selectedMode: CarLifeConnectionMode { selection.selectedMode }
+    /// 「自动」按连接方式落成具体通道：有线走 USB 音频，无线走车机蓝牙。
+    var resolvedAudioRoute: CarLifeAudioRoute {
+        guard audioRoute == .auto else { return audioRoute }
+        return selectedMode == .wired ? .usbPCM : .bluetooth
+    }
 
     /// 「自动」按连接方式落地：有线走 USB 音频，无线走车机蓝牙。
     var effectiveAudioRoute: CarLifeAudioRoute {

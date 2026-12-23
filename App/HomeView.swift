@@ -8,6 +8,7 @@ struct HomeView: View {
     @AppStorage("carmix.pip.onLeave") private var pipOnLeave = true
     @AppStorage("carmix.carplay.corner") private var cornerStyle = "圆角"
     @AppStorage("carmix.browser.port") private var browserPort = 8080
+    @AppStorage("carmix.browser.port") private var browserPort = 8080
 
     @State private var showSettings = false
     @State private var showLogs = false
@@ -72,7 +73,7 @@ struct HomeView: View {
         if store.target == .browser {
             return cast.isRunning ? "浏览器输出已开启" : "浏览器输出未启动"
         }
-        if isLocal { return engine.carPlay.isActive ? "手机镜像运行中" : "手机镜像未启动" }
+        if isLocal { return engine.carPlay.isActive ? "本机屏幕运行中" : "本机屏幕未启动" }
         return engine.statusTitle
     }
 
