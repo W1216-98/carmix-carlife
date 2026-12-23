@@ -287,10 +287,6 @@ struct HomeView: View {
                 engine.carPlay.stop()
             } else {
                 engine.prepare()
-                if engine.hotspotSSID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    engine.hotspotSSID = "CarPlay"
-                    _ = engine.saveWiFiProfile()
-                }
                 if store.target == .browser {
                     BrowserCast.shared.stateProvider = { [weak engine] in
                         guard let engine else { return [:] }
@@ -301,7 +297,8 @@ struct HomeView: View {
                         ]
                     }
                 }
-                engine.startLocalCarPlay()
+                // 本机镜像 / 浏览器只起手机这侧画面，不拿 Wi-Fi 预设和信道去卡它。
+                engine.startPhoneOnlyPreview()
                 if store.target == .browser { startCastWhenReady(attempt: 0) }
             }
             return

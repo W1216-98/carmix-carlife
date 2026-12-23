@@ -798,6 +798,22 @@ final class ProbeModel: NSObject, ObservableObject {
         }
     }
 
+    /// CarMix 加的：只起手机这一侧的画面（本机镜像 / 浏览器用）。
+    /// 不碰 Wi-Fi 预设、不要求车机热点名，也不强制信道——这三样是给「投车机」用的，
+    /// 拿它们卡本机镜像就是打开不了。信道拿不到就按 36 起。
+    func startPhoneOnlyPreview() {
+        connectWhenReady = false
+        carPlay.audioRoute = audioRoute
+        let channel = UInt8(sourceChannel) ?? 36
+        log("phone_preview_start ssid_set=\(!hotspotSSID.isEmpty) channel=\(channel)")
+        carPlay.start(ssid: hotspotSSID.trimmingCharacters(in: .whitespacesAndNewlines),
+                      password: hotspotPassword,
+                      channel: channel,
+                      backgroundEnabled: backgroundEnabled)
+        applyIdleTimer()
+        startReadyWatchdog()
+    }
+
     func startLocalCarPlay() {
         if audioRoute == .usbPCM, selectedMode != .wired {
             phaseTitle = "USB PCM 需要先选择 USB 有线连接方式"; return
