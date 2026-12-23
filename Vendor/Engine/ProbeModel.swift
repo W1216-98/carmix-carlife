@@ -58,7 +58,7 @@ final class ProbeModel: NSObject, ObservableObject {
         didSet { defaults.set(detailedLogging, forKey: "detailedLogging"); diagnosticPolicy.detailed = detailedLogging }
     }
     @Published private(set) var diagnosticsVisible = false
-    @Published var audioRoute: CarLifeAudioRoute = .bluetooth {
+    @Published var audioRoute: CarLifeAudioRoute = .phone {
         didSet {
             defaults.set(audioRoute.rawValue, forKey: "audio.output.route")
             restartLyricMarquee()
@@ -200,16 +200,10 @@ final class ProbeModel: NSObject, ObservableObject {
 
     var selectedMode: CarLifeConnectionMode { selection.selectedMode }
     /// 「自动」按连接方式落成具体通道：有线走 USB 音频，无线走车机蓝牙。
-    var resolvedAudioRoute: CarLifeAudioRoute {
-        guard audioRoute == .auto else { return audioRoute }
-        return selectedMode == .wired ? .usbPCM : .bluetooth
-    }
+    var resolvedAudioRoute: CarLifeAudioRoute { audioRoute }
 
     /// 「自动」按连接方式落地：有线走 USB 音频，无线走车机蓝牙。
-    var effectiveAudioRoute: CarLifeAudioRoute {
-        guard audioRoute == .auto else { return audioRoute }
-        return selectedMode == .wired ? .usbPCM : .bluetooth
-    }
+    var effectiveAudioRoute: CarLifeAudioRoute { audioRoute }
 
     /// CarMix 加的：CarPlay 车辆列表里显示的名字，以及是否显示车辆按钮。
     @Published var vehicleName: String = "CarMix" {
@@ -304,7 +298,7 @@ final class ProbeModel: NSObject, ObservableObject {
         }
         economyMode = defaults.object(forKey: "economyMode") == nil ? true : defaults.bool(forKey: "economyMode")
         detailedLogging = defaults.bool(forKey: "detailedLogging")
-        audioRoute = defaults.string(forKey: "audio.output.route").flatMap(CarLifeAudioRoute.init(rawValue:)) ?? .bluetooth
+        audioRoute = CarLifeAudioRoute.decode(defaults.string(forKey: "audio.output.route"))
         receiveCarPlayAudio = defaults.object(forKey: "carmix.receiveAudio") as? Bool ?? true
         carPlay.receiveAudio = receiveCarPlayAudio
         outputFrameCap = defaults.integer(forKey: "carmix.output.frameCap")
@@ -374,7 +368,7 @@ final class ProbeModel: NSObject, ObservableObject {
                 durationMS: state.durationMS)
             guard value != self.mediaMetadata else { return }
             self.mediaMetadata = value
-            if self.audioRoute == .usbPCM { self.restartLyricMarquee() }
+            if self.audioRoute == .interconnect { self.restartLyricMarquee() }
         }
         carPlay.onRouteChanged = { [weak self] state in
             Task { @MainActor in self?.handleRoute(state) }
@@ -544,7 +538,7 @@ final class ProbeModel: NSObject, ObservableObject {
                 }
                 link.setNavigationActive(forwardNavigation && RouteGuidanceBridge.navigationIsActive(from: carPlay.routeState))
                 link.start()
-                if audioRoute == .usbPCM {
+                if audioRoute == .interconnect {
                     discovery = "USB PCM 使用配件通道，等待车机握手"
                     startNavigationForwarding(); applyIdleTimer(); return
                 }
@@ -846,8 +840,8 @@ final class ProbeModel: NSObject, ObservableObject {
     }
 
     func startLocalCarPlay() {
-        if effectiveAudioRoute == .usbPCM, selectedMode != .wired {
-            phaseTitle = "互联通道要先选「有线 CarLife」并插数据线；无线请用蓝牙通道"; return
+        if effectiveAudioRoute == .interconnect, selectedMode != .wired {
+            phaseTitle = "随画面传输要先选「有线 CarLife」并插数据线，无线时用「由 iPhone 输出」"; return
         }
         carPlay.audioRoute = effectiveAudioRoute
         // 互联通道要接到 CarLife 的音频 lane，只有有线配件会话有；无线自动退回蓝牙。
@@ -990,7 +984,7 @@ final class ProbeModel: NSObject, ObservableObject {
     /// The full title stays in `mediaMetadata`; only the bytes sent to the head unit are windowed.
     private func restartLyricMarquee() {
         stopLyricMarquee()
-        guard audioRoute == .usbPCM, isRunning,
+        guard audioRoute == .interconnect, isRunning,
               let metadata = mediaMetadata, !metadata.title.isEmpty else { return }
         guard usbLyricScroll else {
             wired?.sendMediaMetadata(metadata)

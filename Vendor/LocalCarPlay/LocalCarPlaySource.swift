@@ -14,7 +14,7 @@ final class LocalCarPlaySource: ObservableObject {
     let surface = H264Surface()
     let bridge = CarPlayVideoBridge()
     let audioBridge = CarLifeUSBAudioBridge()
-    var audioRoute: CarLifeAudioRoute = .bluetooth
+    var audioRoute: CarLifeAudioRoute = .phone
     /// 是否向 CarPlay 接收音频。关掉就完全不收，声音留在 iPhone 系统层面。
     var receiveAudio: Bool = true
     /// 互联通道是否真的能用：只有有线 CarLife 配件会话那条链路能把 PCM 送进车机。
@@ -91,7 +91,8 @@ final class LocalCarPlaySource: ObservableObject {
             config.wifiChannel = channel
             // CarMix 改过：音频流一律向 CarPlay 要，具体往哪儿送由下面的输出偏好决定。
             // 以前只在 USB PCM 时才要音频，选蓝牙时根本拿不到音轨，声音只能留在手机扬声器。
-            config.audioEnabled = receiveAudio
+            // 两条通道都要音轨：由 iPhone 输出是本机播，随画面传输是转给车机。
+            config.audioEnabled = true
             config.hotspotMode = hotspotMode
             if !vehicleName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 config.name = vehicleName.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -104,12 +105,12 @@ final class LocalCarPlaySource: ObservableObject {
             // 通道决定音频往哪儿走：只有互联通道才把解码后的 PCM 交给 CarLife 的音频通道，
             // 蓝牙/外放都必须留在本机 AVAudioEngine 里播，否则声音会被 USB 桥吃掉。
             var route = audioRoute
-            if route == .usbPCM, !interconnectReady {
-                onLog?("interconnect_unavailable 互联通道需要有线 CarLife 会话，本次改用蓝牙通道")
-                route = .bluetooth
+            if route == .interconnect, !interconnectReady {
+                onLog?("interconnect_unavailable 随画面传输需要有线 CarLife 会话，本次改由 iPhone 输出")
+                route = .phone
             }
-            let usesUSB = (route == .usbPCM)
-            CarPlayAudio.outputPreference = (route == .bluetooth) ? .carBluetooth : .phoneSpeaker
+            let usesUSB = (route == .interconnect)
+            CarPlayAudio.outputPreference = .followSystem
             probe.nowPlayingEnabled = config.audioEnabled
             do { try config.validate() }
             catch { throw SourceStartError.wifiUnavailable }
@@ -189,7 +190,7 @@ final class LocalCarPlaySource: ObservableObject {
                 } else { self.stopped(.accessoryFailed(message)) }
             }
             receiver.start(configuration: config, identity: identity)
-            let audioMode = !config.audioEnabled ? "off" : (usesUSB ? "interconnect" : (route == .bluetooth ? "bluetooth" : "phone_speaker"))
+            let audioMode = usesUSB ? "interconnect" : "iphone_output"
             onLog?("carplay_source_start size=1280x720 fps=30 channel=\(channel) audio=\(audioMode) wifi_interface=\(ReceiverConfiguration.wifiInterfaceName())")
             if !config.audioEnabled { onLog?("audio_switch_off 接收 CarPlay 音频是关的，本次不会向 iPhone 请求任何音轨") }
             DispatchQueue.main.asyncAfter(deadline: .now() + 60) { [weak self] in

@@ -540,17 +540,16 @@ struct AppearanceView: View {
 struct SoundView: View {
     @EnvironmentObject private var engine: ProbeModel
 
-    /// 单选样式：图标 + 标题 + 说明 + 右侧蓝色勾。同一时间只有一个生效。
-    private func routeRow(_ route: CarLifeAudioRoute) -> some View {
+    private func row(_ route: CarLifeAudioRoute) -> some View {
         Button {
             engine.audioRoute = route
         } label: {
             HStack(alignment: .top, spacing: 12) {
-                Image(systemName: route.symbol)
-                    .font(.system(size: 17, weight: .semibold))
+                Image(systemName: route == .phone ? "iphone" : "wifi")
+                    .font(.system(size: 18, weight: .semibold))
                     .foregroundStyle(.white)
                     .frame(width: 34, height: 34)
-                    .background(route.tint, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                    .background(Color.orange, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
                 VStack(alignment: .leading, spacing: 3) {
                     Text(route.title)
                         .font(.body)
@@ -576,28 +575,10 @@ struct SoundView: View {
     var body: some View {
         List {
             Section {
-                Toggle(isOn: $engine.receiveCarPlayAudio) {
-                    Text("接收 CarPlay 音频")
-                }
-                if !engine.receiveCarPlayAudio {
-                    Label("已关闭：本次连接不会有任何声音", systemImage: "speaker.slash.fill")
-                        .font(.footnote)
-                        .foregroundStyle(.red)
-                }
-            } header: {
-                Text("声音")
+                row(.phone)
+                row(.interconnect)
             } footer: {
-                Text("要用车机或平板扬声器放音乐，就打开这项再重新连接；关掉之后 CarMix 完全不收音频。开始播放后在 iPhone 控制中心确认输出还留在 CarPlay，音量在接收设备上调。")
-            }
-            Section {
-                routeRow(.auto)
-                routeRow(.usbPCM)
-                routeRow(.bluetooth)
-                routeRow(.speaker)
-            } header: {
-                Text("车音频传输方式")
-            } footer: {
-                Text("单选：点哪一项就走哪条通道，另一项自动取消，任何时候只有一个生效。互联通道＝声音跟画面一起走 CarLife 链路、车机自己发声（要插数据线）；蓝牙通道＝iPhone 走车机蓝牙 A2DP；手机外放＝声音只在 iPhone 上。更改在下次启动 CarPlay 时生效。")
+                Text("更改在下次启动 CarPlay 时生效。使用 Wi-Fi 伴音时，通话和 Siri 留在 iPhone。随画面传输需要插数据线的有线 CarLife 会话，不满足时会自动改由 iPhone 输出。")
             }
         }
         .navigationTitle("声音")
@@ -780,21 +761,3 @@ struct LogView: View {
 }
 
 
-extension CarLifeAudioRoute {
-    var symbol: String {
-        switch self {
-        case .auto: return "wand.and.stars"
-        case .bluetooth: return "antenna.radiowaves.left.and.right"
-        case .usbPCM: return "link"
-        case .speaker: return "iphone.radiowaves.left.and.right"
-        }
-    }
-    var tint: Color {
-        switch self {
-        case .auto: return .gray
-        case .bluetooth: return .blue
-        case .usbPCM: return .green
-        case .speaker: return .orange
-        }
-    }
-}

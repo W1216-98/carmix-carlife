@@ -80,8 +80,8 @@ final class CarPlayAudio {
     #if os(iOS)
     private static var hasSpeakerOverride = false
     /// CarMix 加的：App 播 CarPlay 音频时往哪儿送。
-    enum OutputPreference { case phoneSpeaker, carBluetooth }
-    static var outputPreference: OutputPreference = .phoneSpeaker
+    enum OutputPreference { case followSystem, phoneSpeaker }
+    static var outputPreference: OutputPreference = .followSystem
     #endif
     var onLog: ((String) -> Void)?
     var onBrowserAudio: ((AVAudioPCMBuffer, UInt64) -> Void)?
@@ -124,18 +124,8 @@ final class CarPlayAudio {
                 #if os(iOS)
                 let session = AVAudioSession.sharedInstance()
                 switch Self.outputPreference {
-                case .phoneSpeaker:
-                    // 手机外放：锁死 iPhone 扬声器，先把过期的 override 清掉再设。
-                    var options: AVAudioSession.CategoryOptions = [.defaultToSpeaker]
-                    if BackgroundKeepAlive.holdsAudioSession { options.insert(.mixWithOthers) }
-                    try? session.overrideOutputAudioPort(.none)
-                    try session.setCategory(.playAndRecord, mode: .default, options: options)
-                    try session.setActive(true)
-                    try? session.overrideOutputAudioPort(.speaker)
-                    Self.hasSpeakerOverride = true
-                    onLog?(CWL("音频输出：iPhone 扬声器"))
-                case .carBluetooth:
-                    // 走车机蓝牙：.playback + A2DP，不 override 到扬声器。
+                case .followSystem:
+                    // 由 iPhone 输出：跟随系统当前路由 —— 接了车机蓝牙就走 A2DP，没接就走扬声器。
                     var options: AVAudioSession.CategoryOptions = [.allowBluetoothA2DP]
                     if BackgroundKeepAlive.holdsAudioSession { options.insert(.mixWithOthers) }
                     if Self.hasSpeakerOverride {
@@ -146,8 +136,7 @@ final class CarPlayAudio {
                     try session.setActive(true)
                     var ports = session.currentRoute.outputs
                     onLog?(CWL("音频输出路由：{1}", [ports.map { $0.portType.rawValue }.joined(separator: ", ")]))
-                    // carAudio 是本机这个“CarPlay 接收端”自己的虚拟路由，把声音喂回去只有静音。
-                    // 车机蓝牙还没接上时先出 iPhone 扬声器，并如实记日志，别假装在车里响。
+                    // carAudio 是本机这个接收端自己的虚拟路由，喂回去只有静音；这时退回扬声器并说明。
                     if !ports.contains(where: { $0.portType == .bluetoothA2DP || $0.portType == .bluetoothLE }) {
                         onLog?(CWL("车机蓝牙还没接上，声音先由 iPhone 扬声器出"))
                         var fallback: AVAudioSession.CategoryOptions = [.defaultToSpeaker]
@@ -159,6 +148,16 @@ final class CarPlayAudio {
                         ports = session.currentRoute.outputs
                         onLog?(CWL("音频输出路由：{1}", [ports.map { $0.portType.rawValue }.joined(separator: ", ")]))
                     }
+                case .phoneSpeaker:
+                    // 手机外放：锁死 iPhone 扬声器，先把过期的 override 清掉再设。
+                    var options: AVAudioSession.CategoryOptions = [.defaultToSpeaker]
+                    if BackgroundKeepAlive.holdsAudioSession { options.insert(.mixWithOthers) }
+                    try? session.overrideOutputAudioPort(.none)
+                    try session.setCategory(.playAndRecord, mode: .default, options: options)
+                    try session.setActive(true)
+                    try? session.overrideOutputAudioPort(.speaker)
+                    Self.hasSpeakerOverride = true
+                    onLog?(CWL("音频输出：iPhone 扬声器"))
                 }
                 #endif
                 let engine: AVAudioEngine
