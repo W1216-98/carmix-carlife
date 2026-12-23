@@ -27,8 +27,8 @@ struct ReceiverConfiguration {
         var value = in_addr()
         guard inet_pton(AF_INET, address, &value) == 1,
               !address.hasPrefix("127."), !address.hasPrefix("169.254."),
-              Self.localIPv4Addresses(interface: "en0").contains(address) else {
-            throw ProtocolError.malformed("请先在 iPhone 设置中加入 Wi-Fi；本机 CarPlay 需要 Wi-Fi 地址。")
+              Self.localIPv4Addresses().contains(address) else {
+            throw ProtocolError.malformed("请先在 iPhone 设置中加入 Wi-Fi，或打开个人热点；本机 CarPlay 需要一个局域网地址。")
         }
         // Validate actual UTF-8 bytes using the same iAP2 serializer used on the wire.
         _ = try AccessoryMessages.WiFi(ssid: ssid, password: password, channel: wifiChannel)
@@ -37,7 +37,22 @@ struct ReceiverConfiguration {
             throw ProtocolError.malformed("CarPlay 显示参数无效")
         }
     }
-    static func wifiIPv4Address() -> String? { localIPv4Addresses(interface: "en0").first }
+    /// 普通 Wi-Fi 走 en0；手机开个人热点时地址在 ap1/bridge100（典型 172.20.10.1），
+    /// 以前只认 en0，热点模式一启动就报「没有可用的 Wi-Fi 地址」，所以热点一直起不来。
+    static func wifiIPv4Address() -> String? {
+        for name in ["en0", "ap1", "bridge100", "en1", "bridge0"] {
+            if let address = localIPv4Addresses(interface: name).first { return address }
+        }
+        return nil
+    }
+
+    /// 正在用的 Wi-Fi / 热点接口名，只用于写日志定位。
+    static func wifiInterfaceName() -> String {
+        for name in ["en0", "ap1", "bridge100", "en1", "bridge0"] where !localIPv4Addresses(interface: name).isEmpty {
+            return name
+        }
+        return "none"
+    }
     static func localIPv4Addresses(interface: String? = nil) -> [String] {
         var first: UnsafeMutablePointer<ifaddrs>?
         guard getifaddrs(&first) == 0 else { return [] }

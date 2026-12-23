@@ -187,7 +187,7 @@ final class LocalCarPlaySource: ObservableObject {
             }
             receiver.start(configuration: config, identity: identity)
             let audioMode = !config.audioEnabled ? "off" : (usesUSB ? "interconnect" : (route == .bluetooth ? "bluetooth" : "phone_speaker"))
-            onLog?("carplay_source_start size=1280x720 fps=30 channel=\(channel) audio=\(audioMode)")
+            onLog?("carplay_source_start size=1280x720 fps=30 channel=\(channel) audio=\(audioMode) wifi_interface=\(ReceiverConfiguration.wifiInterfaceName())")
             if !config.audioEnabled { onLog?("audio_switch_off 接收 CarPlay 音频是关的，本次不会向 iPhone 请求任何音轨") }
             DispatchQueue.main.asyncAfter(deadline: .now() + 60) { [weak self] in
                 guard let self, self.run == epoch, self.isActive, !self.isReady else { return }
