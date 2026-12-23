@@ -96,6 +96,9 @@ final class LocalCarPlaySource: ObservableObject {
                 config.oemIconPNG = icon
                 config.oemIconLabel = config.name
             }
+            // 通道决定音频往哪儿走：只有 USB PCM 才把解码后的 PCM 交给 CarLife 的音频通道，
+            // 车机蓝牙/手机外放都必须留在本机 AVAudioEngine 里播，否则声音会被 USB 桥吃掉。
+            let usesUSB = (audioRoute == .usbPCM)
             CarPlayAudio.outputPreference = (audioRoute == .bluetooth) ? .carBluetooth : .phoneSpeaker
             probe.nowPlayingEnabled = config.audioEnabled
             do { try config.validate() }
@@ -110,7 +113,7 @@ final class LocalCarPlaySource: ObservableObject {
             // Constructor proves the bundled P-256 key matches the certificate before opening sockets.
             teardownRun(preserveBackground: backgroundEnabled)
             let epoch = UUID(); run = epoch
-            if config.audioEnabled {
+            if config.audioEnabled, usesUSB {
                 audioBridge.begin(epoch)
                 receiver.onUSBAudio = { [weak audioBridge] descriptor, buffer, stamp in
                     audioBridge?.append(descriptor, buffer, timestampMicros: stamp, epoch: epoch)
@@ -176,7 +179,8 @@ final class LocalCarPlaySource: ObservableObject {
                 } else { self.stopped(.accessoryFailed(message)) }
             }
             receiver.start(configuration: config, identity: identity)
-            onLog?("carplay_source_start size=1280x720 fps=30 channel=\(channel) audio=\(config.audioEnabled ? "usb_pcm" : "phone")")
+            let audioMode = !config.audioEnabled ? "off" : (usesUSB ? "usb_pcm" : (audioRoute == .bluetooth ? "car_bluetooth" : "phone_speaker"))
+            onLog?("carplay_source_start size=1280x720 fps=30 channel=\(channel) audio=\(audioMode)")
             DispatchQueue.main.asyncAfter(deadline: .now() + 60) { [weak self] in
                 guard let self, self.run == epoch, self.isActive, !self.isReady else { return }
                 self.stopped(.noVideoTimeout)

@@ -553,32 +553,28 @@ struct SoundView: View {
             }
             Section {
                 ForEach(CarLifeAudioRoute.allCases, id: \.self) { route in
-                    Button { engine.audioRoute = route } label: {
-                        HStack(alignment: .top, spacing: 10) {
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text(route.title)
-                                    .font(.body)
-                                    .foregroundStyle(.primary)
-                                Text(route.detail)
-                                    .font(.footnote)
-                                    .foregroundStyle(.secondary)
-                                    .fixedSize(horizontal: false, vertical: true)
-                            }
-                            Spacer(minLength: 8)
-                            if engine.audioRoute == route {
-                                Image(systemName: "checkmark")
-                                    .font(.body.weight(.semibold))
-                                    .foregroundStyle(.green)
-                            }
+                    Toggle(isOn: Binding(
+                        get: { engine.audioRoute == route },
+                        set: { on in
+                            if on { engine.audioRoute = route }
+                            else if engine.audioRoute == route { engine.audioRoute = .auto }
+                        }
+                    )) {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(route.title)
+                                .font(.body)
+                            Text(route.detail)
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
                         }
                         .padding(.vertical, 4)
                     }
-                    .buttonStyle(.plain)
                 }
             } header: {
                 Text("声音通道")
             } footer: {
-                Text("下次连接后生效。车机蓝牙要先在系统设置里连上车机、车机音源选蓝牙音频；USB 有线音频必须插数据线且车机支持音频通道。")
+                Text("同一时间只会开一个，打开新的会自动关掉旧的。下次连接后生效：车机蓝牙要先在系统设置里连上车机、车机音源选蓝牙音频；CarMix 直连要求插着数据线且车机支持音频通道。")
             }
         }
         .navigationTitle("声音")

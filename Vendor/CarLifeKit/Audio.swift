@@ -1,11 +1,12 @@
 import Foundation
 
-enum CarLifeAudioRoute: String, CaseIterable { case auto, bluetooth, usbPCM
+enum CarLifeAudioRoute: String, CaseIterable { case auto, bluetooth, usbPCM, speaker
     var title: String {
         switch self {
         case .auto: return "自动，推荐"
         case .bluetooth: return "车机蓝牙"
         case .usbPCM: return "CarMix 直连"
+        case .speaker: return "手机外放"
         }
     }
     var detail: String {
@@ -13,6 +14,7 @@ enum CarLifeAudioRoute: String, CaseIterable { case auto, bluetooth, usbPCM
         case .auto: return "按连接方式选常用的播放方式：有线走 USB，无线走车机蓝牙。"
         case .bluetooth: return "车机蓝牙可用时，iPhone 通过它播放音乐、导航提示和通话。"
         case .usbPCM: return "声音和画面都通过 CarMix 送到车机。车机蓝牙没声或被占用时可以试试。"
+        case .speaker: return "声音从 iPhone 扬声器出，车机只显示画面。车机没法出声时先用这个确认画面和声音通路。"
         }
     }
 }
