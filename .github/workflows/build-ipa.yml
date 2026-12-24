@@ -1,0 +1,60 @@
+name: Build CarMix CarLife IPA
+
+on:
+  workflow_dispatch:
+    inputs:
+      marketing_version:
+        description: "MARKETING_VERSION"
+        required: false
+        default: "1.5.39"
+      build_number:
+        description: "CURRENT_PROJECT_VERSION"
+        required: false
+        default: "45"
+
+jobs:
+  build:
+    runs-on: macos-14
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Select newest Xcode
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          apps=(/Applications/Xcode*.app)
+          newest=$(printf '%s\n' "${apps[@]}" | sort -V | tail -1)
+          sudo xcode-select -s "$newest/Contents/Developer"
+          xcodebuild -version
+
+      - name: Generate project and build
+        env:
+          BUNDLE_ID: com.carmix.carlife
+          MARKETING_VERSION: ${{ github.event.inputs.marketing_version }}
+          CURRENT_PROJECT_VERSION: ${{ github.event.inputs.build_number }}
+        run: |
+          set -euo pipefail
+          ls -l App/LocalIdentity || true
+          python3 scripts/make_xcodeproj.py
+          xcodebuild -project CarMixCarLife.xcodeproj -scheme CarMixCarLife \
+            -configuration Release -sdk iphoneos -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            build 2>&1 | tee /tmp/xcodebuild.log | tail -80
+
+      - name: Package unsigned IPA
+        run: |
+          set -euo pipefail
+          V="${{ github.event.inputs.marketing_version }}"
+          APP=build/Build/Products/Release-iphoneos/CarMixCarLife.app
+          rm -rf out && mkdir -p out/Payload
+          cp -R "$APP" out/Payload/
+          cd out && zip -qry "../CarMix-互联_v${V}_unsigned.ipa" Payload
+          cd .. && ls -lh *.ipa && shasum -a 256 *.ipa
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CarMix-CarLife-unsigned
+          path: CarMix-互联_v*_unsigned.ipa
+          retention-days: 30
+          if-no-files-found: error
