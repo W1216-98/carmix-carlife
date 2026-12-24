@@ -22,25 +22,43 @@ enum CarLifeDrivingPolicy {
 /// 车机在握手时会上报自己的一块画布（`video_negotiated requested=WxH`）：
 /// 真车机报的是它自己的屏幕，安卓手机装车机版 CarLife 时报的是手机分辨率（竖着）。
 /// 自动档就以这块画布为目标，让 iOS 直接按它渲染，不再固定 1280×720 再缩放。
+/// 有线（USB 配件 / USB 共享网络）和无线走的是同一套决策，没有例外。
 enum CarLifeAutoScreen {
+    struct Fit {
+        let width: Int
+        let height: Int
+        /// 写进日志，说明这次为什么选了这个尺寸，避免看起来像写死的。
+        let reason: String
+    }
+
     static let fallback = (width: CarLifeDrivingPolicy.width, height: CarLifeDrivingPolicy.height)
 
     static func fit(requestedWidth: Int, requestedHeight: Int,
-                    maxWidth: Int = 1920, maxHeight: Int = 1140) -> (width: Int, height: Int) {
+                    maxWidth: Int = 1920, maxHeight: Int = 1140) -> Fit {
         var w = requestedWidth
         var h = requestedHeight
-        guard w > 0, h > 0 else { return fallback }
+        guard w > 0, h > 0 else {
+            return Fit(width: fallback.width, height: fallback.height, reason: "no_peer_size")
+        }
+        let raw = "\(requestedWidth)x\(requestedHeight)"
         // 安卓端上报的是竖屏分辨率，先转成横屏画布。
-        if h > w { swap(&w, &h) }
+        let swapped = h > w
+        if swapped { swap(&w, &h) }
         let aspect = Double(w) / Double(h)
-        // 小尺寸 4:3 公告不可信：Honda CONNECT 3.0 报 1024×768，真实屏幕是 720p。
-        if aspect < 1.4, w <= 1100 { return fallback }
+        // 小车机公告的 4:3（Honda CONNECT 3.0 报 1024×768，真实屏幕是 720p）按上游经验忽略。
+        if aspect < 1.4, w <= 1100 {
+            return Fit(width: fallback.width, height: fallback.height,
+                       reason: "small_4_3_ignored raw=\(raw)")
+        }
         // 宽屏（带鱼屏 ~2.67:1）统一按 1920×720，这是这类车机的原生尺寸。
-        if aspect >= 2.4 { return (1920, 720) }
+        if aspect >= 2.4 {
+            return Fit(width: 1920, height: 720, reason: "ultrawide raw=\(raw)")
+        }
         // 其余保持对端比例，等比缩到上限内，并凑成偶数（编码器要求）。
         let scale = min(1, Double(maxWidth) / Double(w), Double(maxHeight) / Double(h))
         let fw = max(320, Int(Double(w) * scale) / 2 * 2)
         let fh = max(240, Int(Double(h) * scale) / 2 * 2)
-        return (fw, fh)
+        let note = swapped ? "peer_open=1" : "peer_open=0"
+        return Fit(width: fw, height: fh, reason: "peer_fit \(note) raw=\(raw) aspect=\(String(format: "%.2f", aspect))")
     }
 }

@@ -541,7 +541,7 @@ final class ProbeModel: NSObject, ObservableObject {
         }
         // Preserve the previous drive on disk without restoring a live log list to the home UI.
         log("app_version=\(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") ?? "?") mode=\(mode.rawValue) source=local_carplay")
-        log("driving_policy output=1280x720 background_enabled=\(backgroundEnabled) usb_video=passthrough_if_matching")
+        log("driving_policy output=\(outputWidthOverride > 0 ? "\(outputWidthOverride)x\(outputHeightOverride)" : "auto_follow_peer") background_enabled=\(backgroundEnabled) usb_video=passthrough_if_matching")
         log("wifi_profiles_loaded count=\(wifiProfiles.count) selected=\(selectedWiFiProfileID != nil)")
         DispatchQueue.global(qos: .utility).async { [weak self] in
             let check = WiFiCredentials.checkPersistence()

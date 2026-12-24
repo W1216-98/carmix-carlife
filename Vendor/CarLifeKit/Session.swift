@@ -559,8 +559,8 @@ final class CarLifeSession {
             height = ph
             diagnostic("video_size manual=\(pw)x\(ph) requested=\(requestedWidth)x\(requestedHeight)")
         } else {
-            let auto = CarLifeAutoScreen.fit(requestedWidth: Int(requestedWidth),
-                                             requestedHeight: Int(requestedHeight),
+            let auto = CarLifeAutoScreen.fit(requestedWidth: requestedWidth,
+                                             requestedHeight: requestedHeight,
                                              maxWidth: config.maxWidth, maxHeight: config.maxHeight)
             if config.preferPortrait {
                 width = auto.height
@@ -569,7 +569,8 @@ final class CarLifeSession {
                 width = auto.width
                 height = auto.height
             }
-            diagnostic("video_size auto=\(width)x\(height) requested=\(requestedWidth)x\(requestedHeight) fitted=\(fittedWidth)x\(fittedHeight)")
+            // 有线（EA / USB 共享网络）和无线都走这里；reason 说明这次为什么选这个尺寸。
+            diagnostic("video_size auto=\(width)x\(height) reason=\(auto.reason) fitted=\(fittedWidth)x\(fittedHeight) transport=\(accessorySession ? "usb_accessory" : "network")")
         }
         frameWidth = width
         frameHeight = height
