@@ -389,6 +389,11 @@ final class LocalCarPlaySource: ObservableObject {
         onLog?("local_preview_suspended background_keepalive=\(backgroundIsRunning) bridge=kept")
     }
     func press(_ control: CarPlayControl) { receiver.press(control) }
+
+    /// 车机侧外观：true 夜间、false 白天。不传就是让 iPhone 自己跟随系统。
+    func applyNightMode(_ night: Bool) {
+        receiver.forApplyNightMode(night)
+    }
     func showPreview() {
         guard isActive else { return }
         let skipped = previewGate.setEnabled(true); previewIsPaused = false

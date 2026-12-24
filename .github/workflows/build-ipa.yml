@@ -6,7 +6,7 @@ on:
       marketing_version:
         description: "MARKETING_VERSION"
         required: false
-        default: "1.6.3"
+        default: "1.6.4"
       build_number:
         description: "CURRENT_PROJECT_VERSION"
         required: false

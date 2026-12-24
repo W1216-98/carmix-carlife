@@ -39,7 +39,7 @@ struct SettingsView: View {
                         row("rectangle.inset.filled", .green, "画面", detail: "跟随车机")
                     }
                     NavigationLink { AppearanceView() } label: {
-                        row("circle.lefthalf.filled", .blue, "CarPlay 外观", detail: "跟随系统")
+                        row("circle.lefthalf.filled", .blue, "CarPlay 外观", detail: engine.carPlayAppearanceTitle)
                     }
                     NavigationLink { SoundView() } label: {
                         row("speaker.wave.2.fill", .orange, "声音", detail: engine.audioRoute.title)
@@ -525,12 +525,49 @@ struct PresetDetailView: View {
 }
 
 struct AppearanceView: View {
+    @EnvironmentObject private var engine: ProbeModel
+
+    private struct Option {
+        let id: String
+        let title: String
+        let detail: String
+        let symbol: String
+    }
+
+    private let options: [Option] = [
+        .init(id: "auto", title: "自动", detail: "按当地时间自动切：18:00–6:00 夜间，其余白天", symbol: "clock.arrow.circlepath"),
+        .init(id: "system", title: "跟随系统", detail: "和 iPhone 的深色模式保持一致（默认）", symbol: "iphone"),
+        .init(id: "dark", title: "深色", detail: "固定深色，白天也保持夜间配色", symbol: "moon.fill"),
+        .init(id: "light", title: "浅色", detail: "固定浅色，夜间也不变暗", symbol: "sun.max.fill"),
+    ]
+
     var body: some View {
         List {
             Section {
-                LabeledContent("外观", value: "跟随系统")
+                ForEach(options, id: \.id) { option in
+                    Button {
+                        engine.carPlayAppearance = option.id
+                    } label: {
+                        HStack(spacing: 12) {
+                            Image(systemName: option.symbol)
+                                .font(.system(size: 15, weight: .semibold))
+                                .foregroundStyle(.white)
+                                .frame(width: 28, height: 28)
+                                .background(Color.blue, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(option.title).foregroundStyle(.primary)
+                                Text(option.detail).font(.caption).foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            Spacer()
+                            if engine.carPlayAppearance == option.id {
+                                Image(systemName: "checkmark").foregroundStyle(.tint).fontWeight(.semibold)
+                            }
+                        }
+                    }
+                }
             } footer: {
-                Text("CarPlay 的深浅色由车机环境决定，这里保持跟随系统，避免夜间刺眼。")
+                Text("改完立刻生效，下次 CarPlay 连上时也按这个走。深色/浅色会直接通知 iPhone 切换，自动档每分钟按时间校对一次。")
             }
         }
         .navigationTitle("CarPlay 外观")

@@ -159,6 +159,15 @@ final class ProbeModel: NSObject, ObservableObject {
             carPlay.hotspotMode = false
         }
     }
+    /// CarPlay 外观：auto 按时间自动、system 跟随系统（默认）、dark 深色、light 浅色。
+    @Published var carPlayAppearance: String = "system" {
+        didSet {
+            defaults.set(carPlayAppearance, forKey: "carmix.carplayAppearance")
+            applyCarPlayAppearance()
+            scheduleAppearanceTick()
+        }
+    }
+    private var appearanceTimer: Timer?
     @Published var strictWiredOnly = false {
         didSet { defaults.set(strictWiredOnly, forKey: "carmix.strictWiredOnly") }
     }
@@ -330,6 +339,9 @@ final class ProbeModel: NSObject, ObservableObject {
         phoneActsAsHotspot = false
         defaults.set(false, forKey: "carmix.phoneActsAsHotspot")
         strictWiredOnly = defaults.bool(forKey: "carmix.strictWiredOnly")
+        carPlayAppearance = defaults.string(forKey: "carmix.carplayAppearance") ?? "system"
+        applyCarPlayAppearance()
+        scheduleAppearanceTick()
         if !defaults.bool(forKey: "performance.v094") {
             defaults.set(true, forKey: "economyMode"); defaults.set(false, forKey: "keepAwake")
             defaults.set(true, forKey: "performance.v094")
@@ -464,6 +476,43 @@ final class ProbeModel: NSObject, ObservableObject {
         DispatchQueue.global(qos: .utility).async { [weak self] in
             let check = WiFiCredentials.checkPersistence()
             Task { @MainActor in self?.log("wifi_storage_check persistent=\(check.persistent) round_trip=\(check.roundTrip) error_code=\(check.errorCode)") }
+        }
+    }
+
+    /// 把车机外观下发给 CarPlay：深/浅直接指定；自动按本地时间（18:00–6:00 算夜间）；
+    /// 跟随系统则不下发，让 iPhone 自己跟系统深色模式。
+    func applyCarPlayAppearance() {
+        switch carPlayAppearance {
+        case "dark":
+            carPlay.applyNightMode(true)
+        case "light":
+            carPlay.applyNightMode(false)
+        case "auto":
+            let hour = Calendar.current.component(.hour, from: Date())
+            let night = hour >= 18 || hour < 6
+            carPlay.applyNightMode(night)
+            log("carplay_appearance mode=auto night=\(night) hour=\(hour)")
+        default:
+            break
+        }
+    }
+
+    private func scheduleAppearanceTick() {
+        appearanceTimer?.invalidate()
+        guard carPlayAppearance == "auto" else { appearanceTimer = nil; return }
+        let timer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
+            guard let self, self.carPlayAppearance == "auto" else { return }
+            self.applyCarPlayAppearance()
+        }
+        appearanceTimer = timer
+    }
+
+    var carPlayAppearanceTitle: String {
+        switch carPlayAppearance {
+        case "dark": return "深色"
+        case "light": return "浅色"
+        case "auto": return "自动"
+        default: return "跟随系统"
         }
     }
 

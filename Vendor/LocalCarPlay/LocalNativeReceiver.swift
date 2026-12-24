@@ -44,6 +44,8 @@ final class LocalNativeReceiver {
         let verify: PairVerify
         var cipher: ControlCipher?
         var media: CarPlayMediaSession?
+        /// CarMix 加的：车机主动告诉 iPhone 现在是白天还是夜间。
+        func applyNightMode(_ night: Bool) { media?.setNightMode(night) }
         let peer: String
         init(_ connection: NWConnection, peer: String, credentials: AirPlayCredentials) {
             self.connection = connection; self.peer = peer
@@ -55,6 +57,13 @@ final class LocalNativeReceiver {
             }
         }
     }
+    /// CarMix 加的：把车机侧外观（深/浅）下发给所有在线的 CarPlay 会话。
+    func forApplyNightMode(_ night: Bool) {
+        queue.sync {
+            for session in sessions.values { session.applyNightMode(night) }
+        }
+    }
+
     func start(configuration: ReceiverConfiguration, identity: AccessoryIdentity) {
         queue.async { [weak self] in
             guard let self else { return }
