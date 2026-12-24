@@ -52,7 +52,7 @@ enum CarPlayInfo {
             hidDevice(HID.telephony, name: CWL("CarMix 电话键"), descriptor: telephonyDescriptor)
         ]
         var info: [String: Any] = ["sourceVersion": "509.11", "features": NSNumber(value: features(audio: config.audioEnabled)), "statusFlags": 4,
-            "model": "CarWithin1,1", "manufacturer": "CarWithin", "deviceID": config.deviceID,
+            "model": "CarMix1,1", "manufacturer": "CarMix", "deviceID": config.deviceID,
             "bluetoothIDs": [config.deviceID], "name": config.name, "rightHandDrive": config.rightHandDrive,
             "keepAliveLowPower": false, "keepAliveSendStatsAsBody": false, "modes": modes,
             "extendedFeatures": ["vocoderInfo", "enhancedRequestCarUI"],

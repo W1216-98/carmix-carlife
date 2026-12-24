@@ -53,7 +53,7 @@ struct BatteryView: View {
                     .foregroundStyle(.secondary)
             }
         }
-        .navigationTitle("电池与 BMS")
+        .navigationTitle("电池状态")
         .navigationBarTitleDisplayMode(.inline)
         .onAppear {
             UIDevice.current.isBatteryMonitoringEnabled = true
@@ -87,17 +87,17 @@ struct PiPTimingView: View {
     var body: some View {
         List {
             Section {
-                Picker("开启时机", selection: $pipOnLeave) {
-                    Text("离开 App 时").tag(true)
-                    Text("不开启").tag(false)
+                Picker("离开 App 时", selection: $pipOnLeave) {
+                    Text("画面保持不挂起").tag(true)
+                    Text("挂起，省电").tag(false)
                 }
                 .pickerStyle(.inline)
                 .labelsHidden()
             } footer: {
-                Text("离开 App 时开启：切到后台会自动开画中画，画面继续显示。需要在 iPhone「设置 → 通用 → 画中画」里打开自动开启。")
+                Text("这里是后台保活，不是系统的画中画小窗：选「保持」时切到后台，CarPlay 解码和往车机推的画面都不停；选「挂起」时本机预览停下，投给车机的链路也跟着停，更省电。")
             }
         }
-        .navigationTitle("画中画开启时机")
+        .navigationTitle("后台继续运行")
         .navigationBarTitleDisplayMode(.inline)
     }
 }

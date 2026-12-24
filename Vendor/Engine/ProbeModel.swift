@@ -308,7 +308,17 @@ final class ProbeModel: NSObject, ObservableObject {
         }
     }
     @Published var showVehicleButton: Bool = true {
-        didSet { defaults.set(showVehicleButton, forKey: "carmix.showVehicleButton") }
+        didSet {
+            defaults.set(showVehicleButton, forKey: "carmix.showVehicleButton")
+            carPlay.vehicleButtonVisible = showVehicleButton
+        }
+    }
+    /// 驾驶位：左舵（默认）/ 右舵。真实下发给 CarPlay 的 rightHandDrive。
+    @Published var rightHandDrive: Bool = false {
+        didSet {
+            defaults.set(rightHandDrive, forKey: "carmix.rightHandDrive")
+            carPlay.rightHandDrive = rightHandDrive
+        }
     }
     var isRunning: Bool { selection.activeMode != nil }
     /// CarMix 改过：除了 en0，也要认手机开热点时产生的 bridge/ap 接口，
@@ -394,6 +404,7 @@ final class ProbeModel: NSObject, ObservableObject {
         keepPhonePreview = defaults.object(forKey: "carmix.keepPhonePreview") as? Bool ?? true
         vehicleName = defaults.string(forKey: "carmix.vehicleName") ?? "CarMix"
         showVehicleButton = defaults.object(forKey: "carmix.showVehicleButton") as? Bool ?? true
+        rightHandDrive = defaults.bool(forKey: "carmix.rightHandDrive")
         phoneActsAsHotspot = false
         defaults.set(false, forKey: "carmix.phoneActsAsHotspot")
         strictWiredOnly = defaults.bool(forKey: "carmix.strictWiredOnly")
@@ -1449,6 +1460,9 @@ final class ProbeModel: NSObject, ObservableObject {
         carPlay.preferredWidth = outputWidthOverride > 0 ? outputWidthOverride : (autoSize?.0 ?? 0)
         carPlay.preferredHeight = outputHeightOverride > 0 ? outputHeightOverride : (autoSize?.1 ?? 0)
         carPlay.preferredFPS = outputFrameCap
+        // 车辆按钮、驾驶位：存储属性默认值不会触发 didSet，启动前先同步一次。
+        carPlay.vehicleButtonVisible = showVehicleButton
+        carPlay.rightHandDrive = rightHandDrive
         if outputWidthOverride > 0 || outputHeightOverride > 0 || outputFrameCap > 0 {
             log("carplay_geometry_pending size=\(outputWidthOverride)x\(outputHeightOverride) fps=\(outputFrameCap)（下次开始投屏按此渲染）")
         }

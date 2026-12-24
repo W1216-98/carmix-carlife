@@ -27,6 +27,10 @@ final class LocalCarPlaySource: ObservableObject {
     var hotspotMode: Bool = false
     /// CarPlay 车辆列表里显示的名字。
     var vehicleName: String = "CarMix"
+    /// CarPlay 首页左上角的车辆按钮是否显示（关掉就完全不下发 oemIcon）。
+    var vehicleButtonVisible = true
+    /// 驾驶位：false 左舵，true 右舵。
+    var rightHandDrive = false
     /// 用户选的 CarPlay 渲染尺寸与帧率上限。0 = 用默认 1280x720 / 30fps。
     /// 以前这里永远是 1280x720，「显示」里的分辨率只作用于编码缩放——
     /// 于是选 1920x1080 等于把小图放大，既糊又费带宽。现在直接把用户的选择告诉 iOS。
@@ -142,14 +146,19 @@ final class LocalCarPlaySource: ObservableObject {
             // 用户从照片选的车辆图标：CarPlay 车辆列表里就用它。
             // CarPlay 首页左上角那个空格就是车辆按钮位：没图标时它是个灰色空框。
             // 有用户自选图标就用它，没有就用 App 自己的图标，点了由下面 requestCarUI 回退到车机界面。
-            if let icon = try? Data(contentsOf: Self.vehicleIconURL), !icon.isEmpty {
-                config.oemIconPNG = icon
-                config.oemIconLabel = config.name
-            } else if let icon = Self.defaultVehicleIconPNG() {
-                config.oemIconPNG = icon
-                config.oemIconLabel = config.name
+            config.rightHandDrive = rightHandDrive
+            if vehicleButtonVisible {
+                if let icon = try? Data(contentsOf: Self.vehicleIconURL), !icon.isEmpty {
+                    config.oemIconPNG = icon
+                    config.oemIconLabel = config.name
+                } else if let icon = Self.defaultVehicleIconPNG() {
+                    config.oemIconPNG = icon
+                    config.oemIconLabel = config.name
+                }
+            } else {
+                config.oemIconPNG = nil
             }
-            onLog?("oem_icon bytes=\(config.oemIconPNG?.count ?? 0) label=\(config.oemIconLabel)")
+            onLog?("oem_icon visible=\(vehicleButtonVisible) bytes=\(config.oemIconPNG?.count ?? 0) label=\(config.oemIconLabel) rhd=\(config.rightHandDrive)")
             // 通道决定音频往哪儿走：只有互联通道才把解码后的 PCM 交给 CarLife 的音频通道，
             // 蓝牙/外放都必须留在本机 AVAudioEngine 里播，否则声音会被 USB 桥吃掉。
             var route = audioRoute

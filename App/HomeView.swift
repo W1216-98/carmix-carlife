@@ -320,7 +320,8 @@ struct HomeView: View {
             } else {
                 // 声音路由必须先设好再起画面，否则本机 CarPlay 会话可能握不上、一帧都不出。
                 engine.carPlay.audioRoute = engine.effectiveAudioRoute
-                engine.carPlay.start(ssid: engine.hotspotSSID, password: engine.hotspotPassword, channel: 36, backgroundEnabled: true)
+                engine.carPlay.start(ssid: engine.hotspotSSID, password: engine.hotspotPassword,
+                                 channel: UInt8(engine.sourceChannel) ?? 36, backgroundEnabled: true)
                 if store.target == .browser {
                     engine.refreshNetwork()
                     // 等本机画面真的出帧再开 8080，不然网页只能一直转「重连中」。

@@ -42,7 +42,7 @@ struct SettingsView: View {
 
                 Section("CarPlay") {
                     NavigationLink { PictureView() } label: {
-                        row("rectangle.inset.filled", .green, "画面", detail: "跟随车机")
+                        row("rectangle.inset.filled", .green, "画面与图标", detail: nil)
                     }
                     NavigationLink { AppearanceView() } label: {
                         row("circle.lefthalf.filled", .blue, "CarPlay 外观", detail: engine.carPlayAppearanceTitle)
@@ -63,7 +63,7 @@ struct SettingsView: View {
 
                 Section("电池") {
                     NavigationLink { BatteryView() } label: {
-                        row("battery.100", .green, "电池与 BMS", detail: nil)
+                        row("battery.100", .green, "电池状态", detail: nil)
                     }
                 }
 
@@ -72,16 +72,13 @@ struct SettingsView: View {
                         row("lock.fill", .purple, "锁屏与后台继续运行", detail: nil)
                     }
                     NavigationLink { PiPTimingView() } label: {
-                        row("rectangle.on.rectangle", .indigo, "画中画开启时机", detail: "离开 App 时")
+                        row("rectangle.on.rectangle", .indigo, "后台继续运行", detail: nil)
                     }
                 }
 
                 Section("支持") {
                     NavigationLink { AuthorView() } label: {
                         row("heart.fill", .red, "关注作者", detail: "仓库")
-                    }
-                    NavigationLink { CoffeeView() } label: {
-                        row("cup.and.saucer.fill", .orange, "请我喝杯咖啡", detail: nil)
                     }
                     NavigationLink { DiagnosticsView() } label: {
                         row("stethoscope", .mint, "诊断与实验", detail: nil)
@@ -418,34 +415,16 @@ struct OutputPickerView: View {
 struct HTTPSView: View {
     @EnvironmentObject private var engine: ProbeModel
     @AppStorage("carmix.browser.port") private var port = 8080
-    @AppStorage("carmix.browser.hostMode") private var hostMode = "local"
-    @AppStorage("carmix.browser.customHost") private var customHost = ""
     @State private var copied = false
 
     private var host: String {
-        if hostMode == "custom", !customHost.isEmpty { return customHost }
-        return engine.localAddress.isEmpty ? "本机地址" : engine.localAddress
+        engine.localAddress.isEmpty ? "本机地址" : engine.localAddress
     }
     private var address: String { "http://\(host):\(port)" }
 
     var body: some View {
         List {
             Section {
-                HStack {
-                    Label("地址方案", systemImage: "globe")
-                    Spacer()
-                    Picker("", selection: $hostMode) {
-                        Text("本地 IP").tag("local")
-                        Text("自定义域名").tag("custom")
-                    }
-                    .labelsHidden()
-                    .pickerStyle(.menu)
-                }
-                if hostMode == "custom" {
-                    TextField("例如 carmix.example.com", text: $customHost)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                }
                 HStack {
                     Text("浏览器端口")
                     Spacer()
@@ -468,7 +447,7 @@ struct HTTPSView: View {
             } header: {
                 Text("地址与端口")
             } footer: {
-                Text("本地 IP 用 iPhone 当前 Wi-Fi 地址；自定义域名需要你自己把域名解析到这台手机，一般家里用不到。改端口后重新点「浏览器」开始才生效。")
+                Text("地址用的是 iPhone 当前的 Wi-Fi 地址，端口可以改。改端口后回首页重新点「浏览器」开始才生效。")
             }
             Section {
                 NavigationLink {
@@ -513,8 +492,6 @@ struct CertificateHelpView: View {
 
 struct PictureView: View {
     @EnvironmentObject private var engine: ProbeModel
-    @AppStorage("carmix.carplay.iconSize") private var iconSize = 300
-    @AppStorage("carmix.carplay.dock") private var dock = "左侧"
     @AppStorage("carmix.carplay.corner") private var corner = "圆角"
 
     var body: some View {
@@ -525,26 +502,13 @@ struct PictureView: View {
                 NavigationLink("无线车机") { PresetDetailView(kind: .wireless) }
             }
             Section {
-                Picker("CarPlay 图标大小", selection: $iconSize) {
-                    Text("自动").tag(0)
-                    Text("250 mm").tag(250)
-                    Text("300 mm").tag(300)
-                    Text("350 mm").tag(350)
-                }
-                .pickerStyle(.menu)
-                Picker("Dock 栏位置", selection: $dock) {
-                    Text("左侧").tag("左侧")
-                    Text("右侧").tag("右侧")
-                    Text("底部").tag("底部")
-                }
-                .pickerStyle(.menu)
-                Picker("画面圆角", selection: $corner) {
+                Picker("本机预览圆角", selection: $corner) {
                     Text("圆角").tag("圆角")
                     Text("直角").tag("直角")
                 }
                 .pickerStyle(.menu)
             } footer: {
-                Text("圆角现在直接作用在本机预览上；图标大小和 Dock 位置属于车机端 CarPlay 的渲染，先把值记下来，下发接口还没接。")
+                Text("只管 iPhone 上这块预览的圆角。CarPlay 图标大小、Dock 位置由 iOS 自己排，第三方接收端改不了，所以这里不再放那两个选项。")
             }
             Section("当前协商") {
                 LabeledContent("车机要求", value: engine.negotiated)
@@ -613,7 +577,7 @@ struct PresetDetailView: View {
                     engine.outputFrameCap = kind.fps
                 }
             } footer: {
-                Text("套用后回首页重新点开始才生效；想恢复跟着车机走，去「输出设置」把它们改回自动。")
+                Text("套用后回首页重新点开始才生效；想恢复自动，去「设置 → 显示 → 分辨率」选「自动（跟随 Android）」。")
             }
         }
         .navigationTitle(kind.title)
@@ -787,10 +751,31 @@ struct SoundView: View {
 }
 
 struct DriverSeatView: View {
+    @EnvironmentObject private var engine: ProbeModel
+
     var body: some View {
         List {
             Section {
-                LabeledContent("驾驶位", value: "左舵")
+                Button {
+                    engine.rightHandDrive = false
+                } label: {
+                    HStack {
+                        Text("左舵").foregroundStyle(.primary)
+                        Spacer()
+                        if !engine.rightHandDrive { Image(systemName: "checkmark") }
+                    }
+                }
+                Button {
+                    engine.rightHandDrive = true
+                } label: {
+                    HStack {
+                        Text("右舵").foregroundStyle(.primary)
+                        Spacer()
+                        if engine.rightHandDrive { Image(systemName: "checkmark") }
+                    }
+                }
+            } footer: {
+                Text("真实下发给 CarPlay 的 rightHandDrive：右舵车机会把 CarPlay 侧栏和返回方向镜像过去。改完下次连上车机生效。")
             }
         }
         .navigationTitle("驾驶位")
@@ -898,9 +883,10 @@ struct VehicleButtonsView: View {
 }
 
 private extension UIImage {
-    /// CarPlay 车辆图标按 1024 存一份，够清晰又不至于太大。
+    /// CarPlay 车辆按钮的 oemIcon 只接受 ≤192 的正方形 PNG（见 CarPlayInfo.vehicleButtonSize），
+    /// 之前存 1024 会被整条丢弃、车机上根本不显示，所以按 192 存。
     func scaledForVehicleIcon() -> UIImage {
-        let target = CGSize(width: 1024, height: 1024)
+        let target = CGSize(width: 192, height: 192)
         let format = UIGraphicsImageRendererFormat.default()
         format.scale = 1
         return UIGraphicsImageRenderer(size: target, format: format).image { _ in

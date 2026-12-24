@@ -4,7 +4,7 @@ import Security
 
 /// One local CarPlay screen. CarLife output may change size without restarting this session.
 struct ReceiverConfiguration {
-    var name = "型格 CarLife"
+    var name = "CarMix"
     var address: String
     var ssid: String
     var password: String
@@ -23,7 +23,7 @@ struct ReceiverConfiguration {
     var widthPhysicalMM = CarPlayInfo.defaultWidthPhysicalMM
     var viewArea = DisplayViewArea.full
     var oemIconPNG: Data?
-    var oemIconLabel = "型格 CarLife"
+    var oemIconLabel = "CarMix"
 
     func validate() throws {
         var value = in_addr()
