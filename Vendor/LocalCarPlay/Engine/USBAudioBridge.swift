@@ -53,6 +53,8 @@ final class CarLifeUSBAudioBridge {
     private var timer: DispatchSourceTimer?
     private var debugIn: Int64 = 0
     private var debugOut: Int64 = 0
+    private var debugNs: Int64 = 0
+    private var debugDrop: Int64 = 0
     private var sink: ((CarLifeAudioLane, Data?, UInt32) -> Void)?
     var onLog: ((String) -> Void)?
 
@@ -88,12 +90,17 @@ final class CarLifeUSBAudioBridge {
 
     func append(_ descriptor: CarPlayPCMDescriptor, _ buffer: AVAudioPCMBuffer,
                 timestampMicros: UInt64, epoch: UUID) {
-        lock.lock(); guard self.epoch == epoch, pending < 6 else { lock.unlock(); return }
+        lock.lock(); guard self.epoch == epoch, pending < 48 else {
+            lock.unlock()
+            queue.async { self.debugDrop += 1 }
+            return
+        }
         pending += 1; lock.unlock()
         queue.async {
             defer { self.lock.lock(); self.pending -= 1; self.lock.unlock() }
             self.lock.lock(); let current = self.epoch == epoch; self.lock.unlock()
             guard current, !self.ended.contains(descriptor.id) else { return }
+            let tBeg = ProcessInfo.processInfo.systemUptime
             do {
                 let stream: Stream
                 if let existing = self.streams[descriptor.id] {
@@ -108,7 +115,8 @@ final class CarLifeUSBAudioBridge {
                 let frames48 = data.count / (CarLifePCMAccumulator.channels * 2)
                 self.debugIn += Int64(buffer.frameLength); self.debugOut += Int64(frames48)
                 if self.debugIn >= 1024 * 100 {
-                    self.onLog?("usb_pcm_frames in=\(self.debugIn) out=\(self.debugOut) sent=\(self.emittedFrames) q=\(self.outQueue.count)")
+                    self.onLog?("usb_pcm_frames in=\(self.debugIn) out=\(self.debugOut) sent=\(self.emittedFrames) q=\(self.outQueue.count) rs_us=\(self.debugNs) drop=\(self.debugDrop)")
+                    self.debugNs = 0; self.debugDrop = 0
                     self.debugIn = 0; self.debugOut = 0
                 }
                 self.mixer.add(data, atFrame: self.nextFrame, boost: descriptor.type == 100)
@@ -118,6 +126,7 @@ final class CarLifeUSBAudioBridge {
                 // 积压太多说明下游跟不上，丢掉旧的保住实时性。
                 if self.outQueue.count > 12 { self.outQueue.removeFirst(self.outQueue.count - 4) }
                 self.pump()
+                self.debugNs += Int64((ProcessInfo.processInfo.systemUptime - tBeg) * 1_000_000)
             } catch {
                 self.onLog?("usb_audio_error \(error.localizedDescription)")
                 self.endOnQueue(descriptor.id, epoch: epoch)
@@ -182,23 +191,28 @@ final class CarLifeUSBAudioBridge {
         stream.lastRight = work[inFrames * 2 + 1]
         let ratio = inRate / Double(CarLifePCMAccumulator.sampleRate)
         let outFrames = max(1, Int((Double(inFrames) / ratio).rounded()))
-        var data = Data(capacity: outFrames * 4)
-        for n in 0..<outFrames {
-            let pos = 1.0 + Double(n) * ratio
-            var i = Int(pos)
-            if i > inFrames { i = inFrames }
-            if i < 1 { i = 1 }
-            let frac = Float(pos - Double(i))
-            let j = min(i + 1, inFrames)
-            for c in 0..<2 {
-                let a = work[i * 2 + c], b = work[j * 2 + c]
-                let v = a + (b - a) * frac
-                let s = Int16(max(-32768, min(32767, v * 32767)))
-                let bits = UInt16(bitPattern: s)
-                data.append(UInt8(bits & 0xff)); data.append(UInt8(bits >> 8))
+        // 之前逐字节 append（每包 2230 次），47 包/秒下把处理线程拖死，
+        // pending 上限一超就开始丢包 —— 实测只剩 17 包/秒进桥，声音又卡又拖。改成一次成型。
+        var pcm = [Int16](repeating: 0, count: outFrames * 2)
+        work.withUnsafeBufferPointer { w in
+            pcm.withUnsafeMutableBufferPointer { dst in
+                for n in 0..<outFrames {
+                    let pos = 1.0 + Double(n) * ratio
+                    var i = Int(pos)
+                    if i > inFrames { i = inFrames }
+                    if i < 1 { i = 1 }
+                    let frac = Float(pos - Double(i))
+                    let j = min(i + 1, inFrames)
+                    let a0 = w[i * 2], b0 = w[j * 2]
+                    let a1 = w[i * 2 + 1], b1 = w[j * 2 + 1]
+                    let v0 = a0 + (b0 - a0) * frac
+                    let v1 = a1 + (b1 - a1) * frac
+                    dst[n * 2] = Int16(max(-32768, min(32767, v0 * 32767)))
+                    dst[n * 2 + 1] = Int16(max(-32768, min(32767, v1 * 32767)))
+                }
             }
         }
-        return data
+        return pcm.withUnsafeBufferPointer { Data(buffer: $0) }
     }
 
     /// 按主机时钟追平：累计播放位置当作“允许发到哪里”，到点就发一块，绝不超发。

@@ -188,13 +188,12 @@ struct CarLifePCMAccumulator {
         var out: [(Data, Int64)] = []
         let packetSamples = Self.packetFrames * Self.channels
         while samples.count >= packetSamples {
-            var data = Data(capacity: packetSamples * 2)
+            // 逐字节 append 在 47 块/秒下开销明显（每块 2048 次调用），改成一次成型。
+            var pcm = [Int16](repeating: 0, count: packetSamples)
             for index in 0..<packetSamples {
-                let value = Int16(max(-32_768, min(32_767, samples[index])))
-                let bits = UInt16(bitPattern: value)
-                data.append(UInt8(bits & 0xff))
-                data.append(UInt8(bits >> 8))
+                pcm[index] = Int16(max(-32_768, min(32_767, samples[index])))
             }
+            let data = pcm.withUnsafeBufferPointer { Data(buffer: $0) }
             out.append((data, baseFrame))
             samples.removeFirst(packetSamples)
             baseFrame += Int64(Self.packetFrames)
@@ -211,13 +210,11 @@ struct CarLifePCMAccumulator {
         if samples.count < packetSamples {
             samples.append(contentsOf: repeatElement(0, count: packetSamples - samples.count))
         }
-        var data = Data(capacity: packetSamples * 2)
+        var pcm = [Int16](repeating: 0, count: packetSamples)
         for index in 0..<packetSamples {
-            let value = Int16(max(-32_768, min(32_767, samples[index])))
-            let bits = UInt16(bitPattern: value)
-            data.append(UInt8(bits & 0xff))
-            data.append(UInt8(bits >> 8))
+            pcm[index] = Int16(max(-32_768, min(32_767, samples[index])))
         }
+        let data = pcm.withUnsafeBufferPointer { Data(buffer: $0) }
         samples.removeAll(keepingCapacity: true)
         baseFrame += Int64(Self.packetFrames)
         return (data, start)
