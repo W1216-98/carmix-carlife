@@ -17,6 +17,9 @@ final class CarLifeUSBAudioBridge {
         let output: AVAudioFormat
         var ended = false
         var lastAt: Double = 0
+        /// 手写重采样用：上一包最后一帧的左右声道，保证包与包之间插值连续，不出爆音。
+        var lastLeft: Float = 0
+        var lastRight: Float = 0
         init(_ descriptor: CarPlayPCMDescriptor, input: AVAudioFormat) throws {
             self.descriptor = descriptor
             guard let format = AVAudioFormat(commonFormat: .pcmFormatInt16,
@@ -48,6 +51,8 @@ final class CarLifeUSBAudioBridge {
     private var clockStart: Double?
     private var emittedFrames: Int64 = 0
     private var timer: DispatchSourceTimer?
+    private var debugIn: Int64 = 0
+    private var debugOut: Int64 = 0
     private var sink: ((CarLifeAudioLane, Data?, UInt32) -> Void)?
     var onLog: ((String) -> Void)?
 
@@ -98,10 +103,14 @@ final class CarLifeUSBAudioBridge {
                     self.streams[descriptor.id] = stream
                     self.onLog?("usb_audio_stream type=\(descriptor.type) input=\(buffer.format.sampleRate)/\(buffer.format.channelCount) output=48000/2 format=s16le")
                 }
-                let converted = try self.convert(buffer, through: stream)
-                guard let data = self.interleaved16(converted) else { return }
+                guard let data = self.resample48Stereo16(buffer, through: stream) else { return }
                 if self.startMicros == nil { self.startMicros = timestampMicros }
                 let frames48 = data.count / (CarLifePCMAccumulator.channels * 2)
+                self.debugIn += Int64(buffer.frameLength); self.debugOut += Int64(frames48)
+                if self.debugIn >= 1024 * 100 {
+                    self.onLog?("usb_pcm_frames in=\(self.debugIn) out=\(self.debugOut) sent=\(self.emittedFrames) q=\(self.outQueue.count)")
+                    self.debugIn = 0; self.debugOut = 0
+                }
                 self.mixer.add(data, atFrame: self.nextFrame, boost: descriptor.type == 100)
                 self.nextFrame += Int64(frames48)
                 stream.lastAt = ProcessInfo.processInfo.systemUptime
@@ -116,73 +125,76 @@ final class CarLifeUSBAudioBridge {
         }
     }
 
-    /// 44.1k AAC 解出来的 PCM 要转成 48k 双声道 Int16。
-    /// 以前只调一次 convert：converter 报 inputRanDry 时往往只转出了一半帧（512/1115），
-    /// 我们把这个半截当整包用，于是每秒只凑出 23 块（应 47 块），车机永远欠载、一卡一卡。
-    /// 现在一直循环到 converter 把这一包榨干为止，再把各段拼成完整一包。
-    private func convert(_ buffer: AVAudioPCMBuffer, through stream: Stream) throws -> AVAudioPCMBuffer {
-        guard let converter = stream.converter else { return buffer }
-        let capacity = AVAudioFrameCount(ceil(Double(buffer.frameLength) *
-            stream.output.sampleRate / buffer.format.sampleRate) + 256)
-        guard let out = AVAudioPCMBuffer(pcmFormat: stream.output, frameCapacity: capacity) else {
-            throw ProtocolError.malformed("USB PCM output buffer")
-        }
-        let target = UnsafeMutableAudioBufferListPointer(out.mutableAudioBufferList)
-        let bytesPerFrame = Int(stream.output.streamDescription.pointee.mBytesPerFrame)
-        var supplied = false
-        var total: AVAudioFrameCount = 0
-        var guardCount = 0
-        while total < capacity, guardCount < 16 {
-            guardCount += 1
-            guard let chunk = AVAudioPCMBuffer(pcmFormat: stream.output, frameCapacity: capacity - total) else { break }
-            var error: NSError?
-            let status = converter.convert(to: chunk, error: &error) { _, state in
-                if supplied { state.pointee = .noDataNow; return nil }
-                supplied = true; state.pointee = .haveData; return buffer
-            }
-            if status == .error { throw error ?? ProtocolError.malformed("USB PCM conversion") }
-            let produced = Int(chunk.frameLength)
-            if produced > 0 {
-                let source = UnsafeMutableAudioBufferListPointer(chunk.mutableAudioBufferList)
-                if let src = source[0].mData, let dst = target[0].mData {
-                    memcpy(dst.advanced(by: Int(total) * bytesPerFrame), src, produced * bytesPerFrame)
-                }
-                total += chunk.frameLength
-            }
-            if produced == 0, status == .inputRanDry { break }
-            if status == .inputRanDry, produced == 0 { break }
-        }
-        out.frameLength = total
-        return out
-    }
-
-    private func interleaved16(_ buffer: AVAudioPCMBuffer) -> Data? {
-        guard let base = buffer.audioBufferList.pointee.mBuffers.mData else { return nil }
-        let frames = Int(buffer.frameLength)
-        guard frames > 0 else { return nil }
-        if buffer.format.commonFormat == .pcmFormatInt16, buffer.format.isInterleaved {
-            let bytes = frames * Int(buffer.format.channelCount) * 2
-            return Data(bytes: base, count: bytes)
-        }
-        // The converter normally returns the requested interleaved Int16 format.
-        // If a fast path handed us a non-interleaved buffer, downmix it here.
-        let channels = Int(buffer.format.channelCount)
+    /// 44.1k（AAC 解出来的）转 48k 双声道 Int16。
+    /// 之前用 AVAudioConverter 一次 convert：它报 inputRanDry 时只吐出半包（约 557/1115 帧），
+    /// Logger 实测 43 包/秒只发出 23 块/秒（应 47 块），声音被拉长一倍、越走越不同步、车机欠载卡顿。
+    /// 现在改成手写线性插值：每包严格出 round(1024×48000/44100)=1115 帧，跨包用上一包末帧衔接。
+    private func resample48Stereo16(_ buffer: AVAudioPCMBuffer, through stream: Stream) -> Data? {
+        let inFrames = Int(buffer.frameLength)
+        guard inFrames > 0 else { return nil }
+        let fmt = buffer.format
+        let inCh = Int(fmt.channelCount)
+        let inRate = fmt.sampleRate
+        guard inRate > 0, inCh > 0 else { return nil }
         let list = UnsafeMutableAudioBufferListPointer(buffer.mutableAudioBufferList)
-        guard list.count >= channels else { return nil }
-        var data = Data(capacity: frames * 2 * 2)
-        for frame in 0..<frames {
-            for channel in 0..<2 {
-                let source = min(channel, channels - 1)
-                guard let raw = list[source].mData else { return nil }
-                let value: Int16
-                if buffer.format.commonFormat == .pcmFormatFloat32 {
-                    let samples = raw.assumingMemoryBound(to: Float.self)
-                    value = Int16(max(-1, min(1, samples[frame])) * 32767)
-                } else {
-                    let samples = raw.assumingMemoryBound(to: Int16.self)
-                    value = samples[frame]
+        // work[0] 是上一包的最后一帧，本包第 f 帧落在 (f+1)。
+        var work = [Float](repeating: 0, count: (inFrames + 1) * 2)
+        work[0] = stream.lastLeft
+        work[1] = stream.lastRight
+        var wrote = false
+        if fmt.commonFormat == .pcmFormatFloat32 {
+            if fmt.isInterleaved, let raw = list[0].mData {
+                let p = raw.assumingMemoryBound(to: Float.self)
+                for f in 0..<inFrames {
+                    for c in 0..<inCh {
+                        let v = p[f * inCh + c]
+                        work[(f + 1) * 2 + min(c, 1)] += v
+                    }
                 }
-                let bits = UInt16(bitPattern: value)
+                wrote = true
+            } else {
+                for c in 0..<min(inCh, list.count) {
+                    guard let raw = list[c].mData else { continue }
+                    let p = raw.assumingMemoryBound(to: Float.self)
+                    for f in 0..<inFrames { work[(f + 1) * 2 + min(c, 1)] += p[f] }
+                }
+                wrote = true
+            }
+        } else if fmt.commonFormat == .pcmFormatInt16 {
+            for c in 0..<(fmt.isInterleaved ? 1 : min(inCh, list.count)) {
+                guard let raw = list[c].mData else { continue }
+                let p = raw.assumingMemoryBound(to: Int16.self)
+                for f in 0..<inFrames {
+                    let channel = fmt.isInterleaved ? 0 : c
+                    if fmt.isInterleaved {
+                        for cc in 0..<inCh {
+                            work[(f + 1) * 2 + min(cc, 1)] += Float(p[f * inCh + cc]) / 32768
+                        }
+                    } else {
+                        work[(f + 1) * 2 + min(channel, 1)] += Float(p[f]) / 32768
+                    }
+                }
+            }
+            wrote = true
+        }
+        guard wrote else { return nil }
+        stream.lastLeft = work[inFrames * 2]
+        stream.lastRight = work[inFrames * 2 + 1]
+        let ratio = inRate / Double(CarLifePCMAccumulator.sampleRate)
+        let outFrames = max(1, Int((Double(inFrames) / ratio).rounded()))
+        var data = Data(capacity: outFrames * 4)
+        for n in 0..<outFrames {
+            let pos = 1.0 + Double(n) * ratio
+            var i = Int(pos)
+            if i > inFrames { i = inFrames }
+            if i < 1 { i = 1 }
+            let frac = Float(pos - Double(i))
+            let j = min(i + 1, inFrames)
+            for c in 0..<2 {
+                let a = work[i * 2 + c], b = work[j * 2 + c]
+                let v = a + (b - a) * frac
+                let s = Int16(max(-32768, min(32767, v * 32767)))
+                let bits = UInt16(bitPattern: s)
                 data.append(UInt8(bits & 0xff)); data.append(UInt8(bits >> 8))
             }
         }
@@ -201,8 +213,12 @@ final class CarLifeUSBAudioBridge {
             emittedFrames = 0
             clockStart = now
         }
-        let allowed = Int64(max(0, now - (clockStart ?? now)) * Double(CarLifePCMAccumulator.sampleRate))
+        var allowed = Int64(max(0, now - (clockStart ?? now)) * Double(CarLifePCMAccumulator.sampleRate))
             + Int64(CarLifePCMAccumulator.packetFrames * 3)
+        // 队列堆到 8 块（170ms）说明我们已经落后，直接快发回到 4 块，不然延迟只会越滚越大。
+        if outQueue.count > 8 {
+            allowed = max(allowed, emittedFrames + Int64((outQueue.count - 4) * CarLifePCMAccumulator.packetFrames))
+        }
         while !outQueue.isEmpty, emittedFrames + Int64(CarLifePCMAccumulator.packetFrames) <= allowed {
             let item = outQueue.removeFirst()
             let ms = UInt32(max(0, item.1) * 1000 / Int64(CarLifePCMAccumulator.sampleRate))
