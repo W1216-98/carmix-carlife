@@ -72,6 +72,20 @@ final class CarLifeUSBAudioBridge {
     private var lastAlertAt: Double = 0
     private var sink: ((CarLifeAudioLane, Data?, UInt32) -> Void)?
     var onLog: ((String) -> Void)?
+    /// 音乐缓冲目标（毫秒），设置页分无线 / USB 有线两套，切模式时由 ProbeModel 下发。
+    /// 换算成“块数”后同时决定起播预垫、时钟余量和积压快发/丢弃阈值：
+    /// 调大 = 更抗抖动也更钝，调小 = 更跟手但更容易欠载。
+    var bufferTargetMS: Int = 48 {
+        didSet { targetBlocks = CarLifeUSBAudioBridge.blocks(forMS: bufferTargetMS) }
+    }
+    private var targetBlocks = 2
+
+    /// 一块 = 1024 帧 @48k ≈ 21.33ms。默认 48ms 两档，正好等于 1.5.x 后期验证过的手感。
+    static func blocks(forMS ms: Int) -> Int {
+        let clamped = max(24, min(400, ms))
+        let blockMS = Double(CarLifePCMAccumulator.packetFrames) * 1000 / Double(CarLifePCMAccumulator.sampleRate)
+        return max(2, Int((Double(clamped) / blockMS).rounded()))
+    }
 
     func setSink(_ sink: ((CarLifeAudioLane, Data?, UInt32) -> Void)?) {
         queue.async { self.sink = sink }
@@ -179,8 +193,10 @@ final class CarLifeUSBAudioBridge {
                 self.nextFrame += Int64(frames48)
                 stream.lastAt = ProcessInfo.processInfo.systemUptime
                 self.outQueue.append(contentsOf: self.mixer.drain())
-                // 积压太多说明下游跟不上，丢掉旧的保住实时性。
-                if self.outQueue.count > 12 { self.outQueue.removeFirst(self.outQueue.count - 4) }
+                // 积压太多说明下游跟不上，丢掉旧的保住实时性。缓冲越大，允许的积压也越多。
+                if self.outQueue.count > self.targetBlocks + 10 {
+                    self.outQueue.removeFirst(self.outQueue.count - (self.targetBlocks + 2))
+                }
                 self.pump()
                 self.debugNs += Int64((ProcessInfo.processInfo.systemUptime - tBeg) * 1_000_000)
             } catch {
@@ -332,18 +348,19 @@ final class CarLifeUSBAudioBridge {
             outQueue.append((block.withUnsafeBufferPointer { Data(buffer: $0) }, emittedFrames))
             if !primed48 { primed48 = true; clockStart = now }
         }
-        // 起播先垫 3 块（64ms），之后按真实时间放行。
+        // 起播先垫 targetBlocks 块（默认 2 块 = 43ms），之后按真实时间放行。
+        let blocks = max(2, targetBlocks)
         if !primed48 {
-            guard outQueue.count >= 2 else { return }
+            guard outQueue.count >= blocks else { return }
             primed48 = true
             emittedFrames = 0
             clockStart = now
         }
         var allowed = Int64(max(0, now - (clockStart ?? now)) * Double(CarLifePCMAccumulator.sampleRate))
-            + Int64(CarLifePCMAccumulator.packetFrames * 2)
-        // 队列堆到 8 块（170ms）说明我们已经落后，直接快发回到 4 块，不然延迟只会越滚越大。
-        if outQueue.count > 6 {
-            allowed = max(allowed, emittedFrames + Int64((outQueue.count - 3) * CarLifePCMAccumulator.packetFrames))
+            + Int64(CarLifePCMAccumulator.packetFrames * blocks)
+        // 队列堆到 blocks+4 说明我们已经落后，直接快发回到 blocks+1 块，不然延迟只会越滚越大。
+        if outQueue.count > blocks + 4 {
+            allowed = max(allowed, emittedFrames + Int64((outQueue.count - (blocks + 1)) * CarLifePCMAccumulator.packetFrames))
         }
         while !outQueue.isEmpty, emittedFrames + Int64(CarLifePCMAccumulator.packetFrames) <= allowed {
             var item = outQueue.removeFirst()

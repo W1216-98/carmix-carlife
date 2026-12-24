@@ -24,10 +24,10 @@ struct SettingsView: View {
                         row("dot.radiowaves.left.and.right", .purple, "当前输出", detail: store.target.title)
                     }
                     NavigationLink { VehiclePresetView() } label: {
-                        row("shippingbox.fill", .blue, "车型预设", detail: "本田 CONNECT")
+                        row("shippingbox.fill", .blue, "车型预设", detail: nil)
                     }
                     NavigationLink { OutputDetailView() } label: {
-                        row("slider.horizontal.3", .gray, "输出设置", detail: engine.negotiated)
+                        row("slider.horizontal.3", .gray, "显示", detail: engine.negotiated)
                     }
                     NavigationLink { HTTPSView() } label: {
                         row("checkmark.shield.fill", .blue, "HTTPS 设置", detail: nil)
@@ -742,6 +742,28 @@ struct SoundView: View {
                 Text("当前音源")
             } footer: {
                 Text(engine.audioRoute.explanation)
+            }
+
+            Section {
+                Picker(selection: $engine.audioBufferWirelessMS) {
+                    ForEach(ProbeModel.audioBufferChoices, id: \.self) { ms in
+                        Text(ms == 48 ? "\(ms) ms（默认）" : "\(ms) ms").tag(ms)
+                    }
+                } label: {
+                    Text("无线（Wi-Fi）")
+                }
+                Picker(selection: $engine.audioBufferWiredMS) {
+                    ForEach(ProbeModel.audioBufferChoices, id: \.self) { ms in
+                        Text(ms == 48 ? "\(ms) ms（默认）" : "\(ms) ms").tag(ms)
+                    }
+                } label: {
+                    Text("USB 有线")
+                }
+                LabeledContent("当前生效", value: "\(engine.currentAudioBufferMS) ms · \(engine.selectedMode == .wired ? "有线" : "无线")")
+            } header: {
+                Text("音乐缓冲")
+            } footer: {
+                Text("调大更抗卡顿，代价是声音更晚出来（延迟变大）；调小更跟手，但链路一抖就容易一卡一卡。48 ms 就是之前验证过的手感，无线默认也用它。改完下一次起播生效。")
             }
 
             Section {

@@ -71,6 +71,29 @@ final class ProbeModel: NSObject, ObservableObject {
             carPlay.receiveAudio = receiveCarPlayAudio
         }
     }
+    /// 音乐缓冲（毫秒）。无线和 USB 有线分开设：无线链路抖，默认给多一点；有线几乎不抖。
+    /// 值只是目标缓冲，实际换算成 21.33ms 的音频块；调大抗抖动、延迟变大，调小反过来。
+    @Published var audioBufferWirelessMS: Int = 48 {
+        didSet {
+            defaults.set(audioBufferWirelessMS, forKey: "carmix.audioBuffer.wireless")
+            applyAudioBufferTarget()
+        }
+    }
+    @Published var audioBufferWiredMS: Int = 48 {
+        didSet {
+            defaults.set(audioBufferWiredMS, forKey: "carmix.audioBuffer.wired")
+            applyAudioBufferTarget()
+        }
+    }
+    /// 设置页可选的档位。48ms 就是 1.5.x 后期验证过的手感，作为默认。
+    static let audioBufferChoices = [24, 48, 96, 144, 192, 288]
+    var currentAudioBufferMS: Int { selectedMode == .wired ? audioBufferWiredMS : audioBufferWirelessMS }
+    /// 把当前模式的缓冲值交给音频桥；切模式、改设置、开始投屏时都会调。
+    func applyAudioBufferTarget() {
+        let ms = currentAudioBufferMS
+        carPlay.audioBridge.bufferTargetMS = ms
+        log("audio_buffer_target ms=\(ms) blocks=\(CarLifeUSBAudioBridge.blocks(forMS: ms)) wired=\(audioBufferWiredMS) wireless=\(audioBufferWirelessMS)")
+    }
     /// The USB media card draws a fixed-width title. 汽水 publishes the current lyric line as
     /// that title, so the app slides a window over it instead of sending one truncated line.
     @Published var usbLyricScroll = true {
@@ -200,6 +223,14 @@ final class ProbeModel: NSObject, ObservableObject {
     private var fps = 30
     /// CarMix 输出参数：车机协商结果之上的本地覆盖，0 表示跟随车机。
     @Published var outputFrameCap = 0 { didSet { defaults.set(outputFrameCap, forKey: "carmix.output.frameCap"); applyVideoPreferences() } }
+    /// 编码码率（Mbps）。0 = 自动，用编码器默认 4 Mbps；手动档让用户在「显示」里自己压画质，
+    /// 这是在 Wi-Fi 上真正能压住卡顿的那一项，分辨率/帧率只能间接影响。
+    @Published var outputBitrateMbps = 0 {
+        didSet {
+            defaults.set(outputBitrateMbps, forKey: "carmix.output.bitrateMbps")
+            applyVideoPreferences()
+        }
+    }
     @Published var outputWidthOverride = 0 { didSet { defaults.set(outputWidthOverride, forKey: "carmix.output.width"); applyVideoPreferences() } }
     @Published var outputHeightOverride = 0 { didSet { defaults.set(outputHeightOverride, forKey: "carmix.output.height"); applyVideoPreferences() } }
     /// The transport that actually negotiated the picture. Wired mode runs the accessory stream
@@ -359,7 +390,11 @@ final class ProbeModel: NSObject, ObservableObject {
         audioRoute = CarLifeAudioRoute.decode(defaults.string(forKey: "audio.output.route"))
         receiveCarPlayAudio = defaults.object(forKey: "carmix.receiveAudio") as? Bool ?? true
         carPlay.receiveAudio = receiveCarPlayAudio
+        audioBufferWirelessMS = defaults.object(forKey: "carmix.audioBuffer.wireless") as? Int ?? 48
+        audioBufferWiredMS = defaults.object(forKey: "carmix.audioBuffer.wired") as? Int ?? 48
+        applyAudioBufferTarget()
         outputFrameCap = defaults.integer(forKey: "carmix.output.frameCap")
+        outputBitrateMbps = defaults.integer(forKey: "carmix.output.bitrateMbps")
         outputWidthOverride = defaults.integer(forKey: "carmix.output.width")
         outputHeightOverride = defaults.integer(forKey: "carmix.output.height")
         usbLyricScroll = defaults.object(forKey: "usbLyric.scroll") == nil
@@ -597,11 +632,14 @@ final class ProbeModel: NSObject, ObservableObject {
         selection.select(mode)
         defaults.set(mode.rawValue, forKey: "connectionMode")
         log("mode_selected=\(mode.rawValue)")
+        // 无线和有线各有一套缓冲值，换模式就把新的一套交给音频桥。
+        applyAudioBufferTarget()
         if restart { start() }
     }
 
     func start() {
         startAudioRouteGuard()
+        applyAudioBufferTarget()
         guard !isRunning else { return }
         returnedToCarUI = false
         guard carPlay.isReady else {
@@ -976,6 +1014,7 @@ final class ProbeModel: NSObject, ObservableObject {
         guard saveWiFiProfile() else { phaseTitle = wifiProfileStatus; return }
         refreshNetwork()
         log("projection_source_start trigger=\(lastProjectionTrigger) ssid_set=\(!hotspotSSID.isEmpty) address=\(localAddress.isEmpty ? "pending" : "ready")")
+        syncCarPlayGeometry()
         carPlay.start(ssid: hotspotSSID.trimmingCharacters(in: .whitespacesAndNewlines), password: hotspotPassword, channel: channel, backgroundEnabled: backgroundEnabled)
         applyIdleTimer()
         startReadyWatchdog()
@@ -1368,7 +1407,19 @@ final class ProbeModel: NSObject, ObservableObject {
         return true
     }
     /// 改完帧率/分辨率后按新参数重开一次编码，不用断开重连。
+    /// 「显示」里的分辨率 / 帧率上限，一半是给编码器的，另一半是给 iOS 的渲染尺寸。
+    /// 渲染尺寸只在 CarPlay 会话启动时告诉系统，所以这里只是把值交给源，下次开始投屏生效。
+    func syncCarPlayGeometry() {
+        carPlay.preferredWidth = outputWidthOverride
+        carPlay.preferredHeight = outputHeightOverride
+        carPlay.preferredFPS = outputFrameCap
+        if outputWidthOverride > 0 || outputHeightOverride > 0 || outputFrameCap > 0 {
+            log("carplay_geometry_pending size=\(outputWidthOverride)x\(outputHeightOverride) fps=\(outputFrameCap)（下次开始投屏按此渲染）")
+        }
+    }
+
     func applyVideoPreferences() {
+        syncCarPlayGeometry()
         guard isRunning, carPlay.isReady, width > 0, height > 0 else { return }
         startEncoding()
     }
@@ -1394,7 +1445,11 @@ final class ProbeModel: NSObject, ObservableObject {
         if encWidth != width || encHeight != height || encFPS != fps {
             log("carmix_output_override negotiated=\(width)x\(height)@\(fps) encode=\(encWidth)x\(encHeight)@\(encFPS)")
         }
-        carPlay.bridge.start(width: encWidth, height: encHeight, fps: encFPS) { frame in
+        let encBitrate = outputBitrateMbps > 0 ? outputBitrateMbps * 1_000_000 : 0
+        if encBitrate > 0 {
+            log("carmix_output_bitrate mbps=\(outputBitrateMbps)")
+        }
+        carPlay.bridge.start(width: encWidth, height: encHeight, fps: encFPS, bitrate: encBitrate) { frame in
             guard let bytes = frame.annexBAccessUnit() else { return }
             send(bytes, frame.keyFrame)
         }

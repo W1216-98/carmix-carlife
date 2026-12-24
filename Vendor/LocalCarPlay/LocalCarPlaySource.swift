@@ -27,6 +27,15 @@ final class LocalCarPlaySource: ObservableObject {
     var hotspotMode: Bool = false
     /// CarPlay 车辆列表里显示的名字。
     var vehicleName: String = "CarMix"
+    /// 用户选的 CarPlay 渲染尺寸与帧率上限。0 = 用默认 1280x720 / 30fps。
+    /// 以前这里永远是 1280x720，「显示」里的分辨率只作用于编码缩放——
+    /// 于是选 1920x1080 等于把小图放大，既糊又费带宽。现在直接把用户的选择告诉 iOS。
+    var preferredWidth = 0
+    var preferredHeight = 0
+    var preferredFPS = 0
+    /// 本会话实际让 iOS 用的渲染尺寸，触摸坐标换算必须跟它一致。
+    private(set) var screenWidth = 1280
+    private(set) var screenHeight = 720
 
 
     /// CarPlay 车辆按钮只接受正方形、边长不超过 192px 的 PNG，所以这里把 App 图标缩一份。
@@ -113,6 +122,14 @@ final class LocalCarPlaySource: ObservableObject {
             guard let address = ReceiverConfiguration.wifiIPv4Address() else { throw SourceStartError.wifiUnavailable }
             var config = ReceiverConfiguration(address: address, ssid: ssid, password: password, deviceID: ReceiverConfiguration.persistentDeviceID())
             config.wifiChannel = channel
+            if preferredWidth > 0, preferredHeight > 0,
+               (320...3840).contains(preferredWidth), (320...2160).contains(preferredHeight) {
+                config.width = preferredWidth
+                config.height = preferredHeight
+            }
+            if preferredFPS > 0 { config.maxFPS = max(30, min(60, preferredFPS)) }
+            screenWidth = config.width
+            screenHeight = config.height
             // CarMix 改过：只有「随画面传输」才向 CarPlay 要音轨（转给车机）。
             // 「由 iPhone 输出」不能要音轨：一要音轨，iOS 就把音乐全塞进 CarPlay 音频流，
             // 我们拿到的是静音帧，手机扬声器和车机蓝牙同时都没声。不要音轨时 iOS 走系统默认
@@ -222,7 +239,7 @@ final class LocalCarPlaySource: ObservableObject {
             }
             receiver.start(configuration: config, identity: identity)
             let audioMode = usesUSB ? "interconnect" : "iphone_output"
-            onLog?("carplay_source_start size=1280x720 fps=30 channel=\(channel) audio=\(audioMode) wifi_interface=\(ReceiverConfiguration.wifiInterfaceName())")
+            onLog?("carplay_source_start size=\(config.width)x\(config.height) fps=\(config.maxFPS) channel=\(channel) audio=\(audioMode) wifi_interface=\(ReceiverConfiguration.wifiInterfaceName())")
             if !config.audioEnabled { onLog?("audio_switch_off 接收 CarPlay 音频是关的，本次不会向 iPhone 请求任何音轨") }
             #if os(iOS)
             // CarMix 加的诊断：iPhone 若还连着车机蓝牙，音乐就被蓝牙接管，CarPlay 音频流只剩静音帧。
@@ -409,7 +426,7 @@ final class LocalCarPlaySource: ObservableObject {
     }
 
     func carTouches(_ contacts: [CarLifeTouchContact], width: Int, height: Int) {
-        let geometry = CarLifeProjectionGeometry(sourceWidth: 1280, sourceHeight: 720, outputWidth: width, outputHeight: height)
+        let geometry = CarLifeProjectionGeometry(sourceWidth: screenWidth, sourceHeight: screenHeight, outputWidth: width, outputHeight: height)
         let points = contacts.filter(\.pressed).compactMap { contact -> TouchPoint? in
             guard let p = geometry.sourcePoint(x: contact.x, y: contact.y) else { return nil }
             return TouchPoint(id: contact.id, x: p.x, y: p.y)

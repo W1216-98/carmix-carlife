@@ -25,18 +25,22 @@ final class CarPlayVideoBridge {
     private var lastErrorAt = -Double.infinity
     private var epoch = UUID()
     private var width = 0, height = 0, fps = 30
+    /// 编码码率（bit/s）。设置页可调；0 表示沿用当前值（初始 4 Mbps）。
+    private var bitrate = 4_000_000
     private var waitingIDR = true, timestamp: Int64 = 0
     private var lastOutput = -Double.infinity
     var onLog: ((String) -> Void)?
     var onKeyframeNeeded: (() -> Void)?
 
-    func start(width: Int, height: Int, fps: Int, onFrame: @escaping (CarLifeVideoFrame) -> Void) {
+    func start(width: Int, height: Int, fps: Int, bitrate: Int = 0,
+               onFrame: @escaping (CarLifeVideoFrame) -> Void) {
         admission.lock(); enabled = false; admissionEpoch = UUID(); let ticket = admissionEpoch; admission.unlock()
         queue.async { [weak self] in
             guard let self else { return }
             self.admission.lock(); let current = self.admissionEpoch == ticket; let savedSets = self.cachedSets; self.admission.unlock()
             guard current else { return }
             self.reset(); self.sets = savedSets; self.width = width; self.height = height; self.fps = max(1, min(60, fps))
+            if bitrate > 0 { self.bitrate = bitrate }
             self.sink = onFrame
             // Do not allocate a decoder, GPU context or encoder until a size mismatch actually
             // requires conversion. The normal Honda 720p path forwards original compressed H264.
@@ -136,7 +140,7 @@ final class CarPlayVideoBridge {
         guard encoder == nil else { return }
         let run = epoch
         encoderGeneration = UUID(); let generation = encoderGeneration
-        encoder = try CarLifeVideoEncoder(width: width, height: height, fps: fps, failure: { [weak self] error in
+        encoder = try CarLifeVideoEncoder(width: width, height: height, fps: fps, bitrate: bitrate, failure: { [weak self] error in
             self?.queue.async { [weak self] in
                 guard let self, self.epoch == run, self.encoderGeneration == generation else { return }
                 self.recoverEncoder(error)

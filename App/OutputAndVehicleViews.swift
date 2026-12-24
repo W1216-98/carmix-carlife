@@ -9,7 +9,7 @@ struct OutputDetailView: View {
     var body: some View {
         List {
             Section {
-                Text("画质由三项决定：分辨率决定画面有多少像素，帧率决定是否流畅，编码方式决定车机用什么解码、能接收多大的画面。画面压缩多少由 iPhone 决定，这里无法调整。")
+                Text("分辨率、帧率、码率都能自己调；选「自动」时才跟随车机协商结果。码率是 Wi-Fi 上最管用的一项：画面卡、延迟大就先降码率，再考虑降分辨率。")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             }
@@ -23,8 +23,12 @@ struct OutputDetailView: View {
                          engine.outputWidthOverride > 0
                             ? "\(engine.outputWidthOverride) × \(engine.outputHeightOverride)" : "自动")
                 }
+                NavigationLink { BitrateView() } label: {
+                    line("waveform.path.ecg", .orange, "码率",
+                         engine.outputBitrateMbps > 0 ? "\(engine.outputBitrateMbps) Mbps" : "自动")
+                }
             } footer: {
-                Text("车机要求更低的帧率时，CarMix 会按车机要求运行。")
+                Text("选「自动」时按车机协商结果走；手动设了值就以你的设置为上限，车机要求更低时仍按车机的来。")
             }
             Section {
                 Picker(selection: $display.profile.orientation) {
@@ -44,13 +48,13 @@ struct OutputDetailView: View {
             } footer: {
                 Text("通过 CarMix 连接可识别的车机后，就能调整该车机的画面。")
             }
-            Section("车机协商结果") {
-                Text(engine.negotiated)
+            Section("自动适配") {
+                Text(engine.negotiated == "未协商" ? "自动适配：连上车机后按它报的尺寸和帧率运行" : engine.negotiated)
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             }
         }
-        .navigationTitle("输出设置")
+        .navigationTitle("显示")
         .navigationBarTitleDisplayMode(.inline)
     }
 
@@ -91,10 +95,59 @@ struct FrameRateView: View {
                     }
                 }
             } footer: {
-                Text("上限不是保证值：车机自己要求更低时，会按车机的来。连接中改会立刻重开编码，画面会闪一下。")
+                Text("这是编码帧率上限，同时会作为 iOS 渲染的帧率上限（最低 30）。连接中改编码立刻重开、画面闪一下；渲染帧率要重新开始一次投屏才变。车机自己要求更低时按车机的来。")
             }
         }
         .navigationTitle("帧率上限")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+struct BitrateView: View {
+    @EnvironmentObject private var engine: ProbeModel
+
+    private struct Choice: Identifiable {
+        let id: Int
+        let title: String
+        let detail: String
+    }
+
+    private let options: [Choice] = [
+        Choice(id: 0, title: "自动", detail: "用编码器默认 4 Mbps，跟随车机协商"),
+        Choice(id: 2, title: "2 Mbps", detail: "最省带宽，Wi-Fi 卡到不行时用"),
+        Choice(id: 3, title: "3 Mbps", detail: "省带宽，画质还能看"),
+        Choice(id: 4, title: "4 Mbps", detail: "和默认一致"),
+        Choice(id: 6, title: "6 Mbps", detail: "更清晰，要求链路稳"),
+        Choice(id: 8, title: "8 Mbps", detail: "最清晰，基本只适合 USB 有线"),
+    ]
+
+    var body: some View {
+        List {
+            Section {
+                ForEach(options) { item in
+                    Button {
+                        engine.outputBitrateMbps = item.id
+                    } label: {
+                        HStack(alignment: .top) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(item.title)
+                                    .foregroundStyle(.primary)
+                                Text(item.detail)
+                                    .font(.footnote)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            if engine.outputBitrateMbps == item.id {
+                                Image(systemName: "checkmark").foregroundStyle(Color.accentColor)
+                            }
+                        }
+                    }
+                }
+            } footer: {
+                Text("码率是压缩后每秒的数据量，越低越不容易卡、画质越糊。改完会重开编码，画面闪一下属正常。")
+            }
+        }
+        .navigationTitle("码率")
         .navigationBarTitleDisplayMode(.inline)
     }
 }
@@ -125,7 +178,7 @@ struct ResolutionView: View {
                     }
                 }
             } footer: {
-                Text("1920 × 720 是大多数宽屏车机的原生尺寸；带鱼屏车机别硬拉，选自动最稳。")
+                Text("这里选的是「让 iOS 按多大分辨率渲染 CarPlay」。设成车机原生尺寸（如 1920 × 720）最清楚，不会先缩小再放大；带宽紧张时反而应该往小里选。改完要重新开始一次投屏才按新尺寸渲染。")
             }
             Section("自定义") {
                 HStack {
