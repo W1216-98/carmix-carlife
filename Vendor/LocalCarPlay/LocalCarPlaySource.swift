@@ -85,17 +85,13 @@ final class LocalCarPlaySource: ObservableObject {
         probe.onRequestCarUI = { [weak self] in
             DispatchQueue.main.async { self?.onRequestCarUI?() }
         }
+        receiver.onRequestCarUI = { [weak self] in
+            DispatchQueue.main.async { self?.onRequestCarUI?() }
+        }
         surface.onFrameEnqueued = { [weak self] in self?.checkDisplayReady() }
         surface.onLog = { [weak self] in self?.onLog?($0) }
         surface.onTouches = { [weak self] points in
             guard let self else { return }
-            // 手机上预览画面里点同一个图标也要回退，别只拦车机那边的触摸。
-            if let first = points.first, Self.isVehicleButton(first) {
-                self.onLog?("car_ui_tap 命中车辆按钮区域（手机预览），回到车机界面")
-                self.receiver.touches(source: "phone", [])
-                self.onRequestCarUI?()
-                return
-            }
             self.receiver.touches(source: "phone", points)
             if !points.isEmpty { self.onLog?("phone_touch n=\(points.count) at=\(String(format: "%.3f/%.3f", points[0].x, points[0].y))") }
         }
@@ -407,12 +403,6 @@ final class LocalCarPlaySource: ObservableObject {
         } else { keepAlive.stop(); backgroundIsRunning = false }
     }
 
-    /// CarPlay 首页左上角那个车辆按钮格子（我们放的 CarMix 图标）的位置。
-    static func isVehicleButton(_ point: TouchPoint) -> Bool {
-        // CarMix 放宽：手机预览有黑边、车机触摸坐标系也可能有偏差，只按“画面左上角那一块”判定。
-        point.x < 0.30 && point.y < 0.34
-    }
-
     func carTouches(_ contacts: [CarLifeTouchContact], width: Int, height: Int) {
         let geometry = CarLifeProjectionGeometry(sourceWidth: 1280, sourceHeight: 720, outputWidth: width, outputHeight: height)
         let points = contacts.filter(\.pressed).compactMap { contact -> TouchPoint? in
@@ -425,14 +415,6 @@ final class LocalCarPlaySource: ObservableObject {
             lastTouchLogAt = now
             let text = points.map { String(format: "%.3f/%.3f", $0.x, $0.y) }.joined(separator: ",")
             onLog?("car_touch n=\(points.count) at=\(text)")
-        }
-        // CarPlay 首页左上角那个车辆按钮（我们放的 CarMix 图标）。iOS 不一定会发 requestUI，
-        // 所以这里直接兜住这一块点击。
-        if let first = points.first, Self.isVehicleButton(first) {
-            onLog?("car_ui_tap 命中车辆按钮区域，回到车机界面")
-            releaseCarTouches()
-            onRequestCarUI?()
-            return
         }
         receiver.touches(source: "car", points)
     }

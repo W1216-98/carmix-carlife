@@ -37,6 +37,10 @@ final class CarLifeUSBAudioBridge {
     private var ended: Set<UUID> = []
     private var mixer = CarLifePCMAccumulator()
     private var startMicros: UInt64?
+    /// CarMix 改：PCM 按「累计帧」定位，不按 RTP 时间戳算。
+    /// 批量解码后一个 7168 帧的块带的是它末尾的时间戳，换算成帧位置会比上一块末尾还早，
+    /// 累加器把整块当“过期”扔掉，听感就是一顿一顿。累计帧永远接在上一块后面，不会重叠也不会丢。
+    private var nextFrame: Int64 = 0
     private var timer: DispatchSourceTimer?
     private var sink: ((CarLifeAudioLane, Data?, UInt32) -> Void)?
     var onLog: ((String) -> Void)?
@@ -65,7 +69,7 @@ final class CarLifeUSBAudioBridge {
     private func clear() {
         if let packet = mixer.finish() { emit([packet]) }
         mixer.reset()
-        streams.removeAll(); ended.removeAll(); startMicros = nil
+        streams.removeAll(); ended.removeAll(); startMicros = nil; nextFrame = 0
         timer?.setEventHandler {}
         timer?.cancel(); timer = nil
         if !streams.isEmpty || sink != nil { sink?(.music, nil, 0) }
@@ -91,10 +95,9 @@ final class CarLifeUSBAudioBridge {
                 let converted = try self.convert(buffer, through: stream)
                 guard let data = self.interleaved16(converted) else { return }
                 if self.startMicros == nil { self.startMicros = timestampMicros }
-                let elapsed = timestampMicros > (self.startMicros ?? timestampMicros)
-                    ? timestampMicros - (self.startMicros ?? timestampMicros) : 0
-                let frame = Int64(elapsed) * Int64(CarLifePCMAccumulator.sampleRate) / 1_000_000
-                self.mixer.add(data, atFrame: frame, boost: descriptor.type == 100)
+                let frames48 = data.count / (CarLifePCMAccumulator.channels * 2)
+                self.mixer.add(data, atFrame: self.nextFrame, boost: descriptor.type == 100)
+                self.nextFrame += Int64(frames48)
                 stream.lastAt = ProcessInfo.processInfo.systemUptime
                 self.emit(self.mixer.drain())
             } catch {
@@ -175,7 +178,7 @@ final class CarLifeUSBAudioBridge {
         guard streams.isEmpty else { return }
         if let packet = mixer.finish() { emit([packet]) }
         mixer.reset()
-        startMicros = nil
+        startMicros = nil; nextFrame = 0
         sink?(.music, nil, 0)
     }
 
@@ -188,7 +191,7 @@ final class CarLifeUSBAudioBridge {
         for id in expired { streams.removeValue(forKey: id) }
         guard streams.isEmpty else { return }
         if let packet = mixer.finish() { emit([packet]) }
-        mixer.reset(); startMicros = nil
+        mixer.reset(); startMicros = nil; nextFrame = 0
         sink?(.music, nil, 0)
     }
 

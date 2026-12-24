@@ -31,6 +31,9 @@ final class LocalNativeReceiver {
     var onVideo: ((Data, VideoCodec) -> Void)? // receiver queue, never the main queue
     /// A structured stop reason. The source decides whether to restart; the receiver never does.
     var onStopReason: ((CarLifeSourceStopReason) -> Void)?
+    /// CarMix 加的：iOS 通过 /command 的 requestUI 告诉车机“回你自己的界面”，
+    /// 这才是点 CarPlay 首页那个自有软件图标的正规路径。
+    var onRequestCarUI: (() -> Void)?
 
     private final class Session {
         let connection: NWConnection
@@ -237,6 +240,11 @@ final class LocalNativeReceiver {
                 let summary = dict.map { "\($0.key)=\(String(describing: $0.value).prefix(120))" }
                     .sorted().joined(separator: " ")
                 log("carplay_command \(summary)")
+                let type = (dict["type"] as? String) ?? ""
+                if type.lowercased().contains("requestui") {
+                    log("carplay_request_ui type=\(type)")
+                    DispatchQueue.main.async { [weak self] in self?.onRequestCarUI?() }
+                }
             } else {
                 log("carplay_command bytes=\(request.body.count)")
             }

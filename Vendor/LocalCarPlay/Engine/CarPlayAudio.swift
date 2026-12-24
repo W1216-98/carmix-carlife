@@ -673,7 +673,7 @@ final class AACFrameDecoder {
     /// AudioConverter 从此认定到 EOS，后面每包都返回 0 帧（日志里「解码=1」永不增长）。
     /// 现在攒 7 个新包再解，并且把上一批最后一包重复放在批首：Reset 后解码器先吃掉这一包做预热，
     /// 输出正好 7168 帧 = 7 个新包，帧率和时间轴都不缺，声音才连续。
-    private let batchNew = 7
+    private let batchNew = 4
     private var carry: Data?
     func decode(_ payload: Data) -> AVAudioPCMBuffer? {
         guard !payload.isEmpty, payload.count <= 8192 else { return nil }
