@@ -100,6 +100,7 @@ final class CarPlayAudio {
     init(secret: SymmetricKey, peerAddress: String, connectionID: UInt64, format: ReceiverAudioFormat, microphonePort: UInt16? = nil) throws {
         self.queue = Self.renderQueue; self.connectionID = connectionID; self.format = format
         decoder = try NativeAudioDecoder(format: format)
+        decoder.onLog = onLog
         output = decoder.output
         cipher = AudioStream(secret: secret, connectionID: connectionID)
         data = try AudioDatagramPort(queue: Self.renderQueue, peerAddress: peerAddress)
@@ -390,6 +391,10 @@ final class CarPlayAudio {
 /// AAC payloads are raw access units, not ADTS containers.
 final class NativeAudioDecoder {
     let output: AVAudioFormat
+    /// CarMix 加的：AAC 解码失败时把状态码打出来，不然只能看到“未出帧”。
+    var onLog: ((String) -> Void)? {
+        didSet { aac?.onLog = onLog }
+    }
     private let format: ReceiverAudioFormat
     private var converter: AVAudioConverter?
     private var compressed: AVAudioFormat?
@@ -401,7 +406,9 @@ final class NativeAudioDecoder {
         if format.isAAC {
             // AAC-LC 的 AudioSpecificConfig：0x12 0x10 = 44.1kHz 双声道，0x11 0x90 = 48kHz 双声道。
             let cookie: [UInt8] = format.sampleRate == 44100 ? [0x12, 0x10] : [0x11, 0x90]
-            aac = try AACFrameDecoder(sampleRate: format.sampleRate, channels: format.channels, cookie: cookie)
+            let decoder = try AACFrameDecoder(sampleRate: format.sampleRate, channels: format.channels, cookie: cookie)
+            decoder.onLog = onLog
+            aac = decoder
             return
         }
         if format.isOpus {
@@ -615,12 +622,16 @@ final class AACFrameDecoder {
     private let format: AVAudioFormat
     private let channels: Int
     private let capacity = 8192
+    private let maxBatch = 8
     private let outList: UnsafeMutableAudioBufferListPointer
     private var acc = [UInt8]()
     private var descs: [AudioStreamPacketDescription] = []
+    private var pending: [Data] = []
     private var current: AACFeed?
     private var delivered = false
     private var primed = false
+    private var failures = 0
+    var onLog: ((String) -> Void)?
     private(set) var lastStatus: OSStatus = 0
     private(set) var decodedFrames = 0
     init(sampleRate: Int, channels: Int, cookie: [UInt8]) throws {
@@ -650,25 +661,42 @@ final class AACFrameDecoder {
     }
     deinit {
         AudioConverterDispose(converter)
-        for index in 0..<channels { outList[index].mData.map { free($0) } }
+        for index in 0..<channels { outList[index].mData?.deallocate() }
         outList.unsafeMutablePointer.deallocate()
     }
+    /// CarMix 改：以前每包单独喂一次 FillComplexBuffer。第一次喂完 inputProc 就报“没数据了”（等于流结束），
+    /// AudioConverter 从此认定到 EOS，后面每包都返回 0 帧——日志里就是「解码=1」永不增长。
+    /// 现在改成攒一批（8 包≈186ms）再解，每批之前 Reset 清掉上一批的 EOS 状态。
     func decode(_ payload: Data) -> AVAudioPCMBuffer? {
         guard !payload.isEmpty, payload.count <= 8192 else { return nil }
-        descs.append(AudioStreamPacketDescription(mStartOffset: Int64(acc.count), mVariableFramesInPacket: 1024,
-            mDataByteSize: UInt32(payload.count)))
-        acc.append(contentsOf: payload)
-        // AAC 解码器要吃到第二包才开始出帧，所以第一包先攒着。
-        guard descs.count >= (primed ? 1 : 2) else { return nil }
-        return drain()
+        pending.append(payload)
+        guard pending.count >= maxBatch else { return nil }
+        guard let output = drain() else {
+            // 失败也别把队头同一批反复重试，丢掉这一批继续走，避免整条流卡死。
+            pending.removeFirst(min(maxBatch, pending.count))
+            return nil
+        }
+        pending.removeFirst(min(maxBatch, pending.count))
+        primed = true
+        return output
     }
     private func drain() -> AVAudioPCMBuffer? {
         var output: AVAudioPCMBuffer?
+        let take = min(pending.count, maxBatch)
+        acc.removeAll(keepingCapacity: true)
+        descs.removeAll(keepingCapacity: true)
+        for index in 0..<take {
+            let chunk = pending[index]
+            descs.append(AudioStreamPacketDescription(mStartOffset: Int64(acc.count), mVariableFramesInPacket: 1024,
+                mDataByteSize: UInt32(chunk.count)))
+            acc.append(contentsOf: chunk)
+        }
+        // 上一批的 EOS 状态必须清掉，否则这一批一律返回 0 帧。
+        AudioConverterReset(converter)
         acc.withUnsafeMutableBytes { raw in
             descs.withUnsafeMutableBufferPointer { dp in
-                guard let base = raw.baseAddress, let dbase = dp.baseAddress, let bytes = raw.baseAddress else { return }
-                let feed = AACFeed(data: bytes, descs: dbase, count: dp.count)
-                current = feed; delivered = false
+                guard let base = raw.baseAddress, let dbase = dp.baseAddress else { return }
+                current = AACFeed(data: base, descs: dbase, count: dp.count); delivered = false
                 for index in 0..<channels { outList[index].mDataByteSize = UInt32(capacity * 4) }
                 var framesOut = UInt32(capacity)
                 lastStatus = AudioConverterFillComplexBuffer(converter, aacInput,
@@ -682,14 +710,18 @@ final class AACFrameDecoder {
                     guard let data = outList[index].mData else { continue }
                     memcpy(planes[index], data, Int(framesOut) * 4)
                 }
-                _ = base
                 output = buffer
                 decodedFrames += Int(framesOut)
             }
         }
-        acc.removeAll(keepingCapacity: true)
-        descs.removeAll(keepingCapacity: true)
-        if output != nil { primed = true }
+        if output == nil {
+            failures += 1
+            if failures <= 6 {
+                onLog?(CWL("AAC 解码失败第 {1} 次：状态 {2}，{3} 包 / {4} 字节",
+                    [String(describing: failures), String(describing: lastStatus),
+                     String(describing: take), String(describing: acc.count)]))
+            }
+        }
         return output
     }
     func supply(_ packets: UnsafeMutablePointer<UInt32>, _ ioData: UnsafeMutablePointer<AudioBufferList>,
