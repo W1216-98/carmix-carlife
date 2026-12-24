@@ -177,6 +177,18 @@ final class CarLifeServer: CarLifeSessionHost {
 
     func stop() { queue.sync { stopOnQueue() } }
 
+    /// CarMix 加的：只断开当前车机会话、保留监听，用于“回原厂桌面”后再让车机自己连回来，
+    /// 比把整个服务关掉再重建快，也不会因为重新 bind 失败而彻底连不上。
+    func dropSession(cause: String) {
+        queue.async { [weak self] in
+            guard let self, self.running, let session = self.session else { return }
+            self.log("session_dropped cause=\(cause)")
+            session.close(cause: cause)
+            self.session = nil
+            self.peer = nil
+        }
+    }
+
     private func stopOnQueue() {
         externalAccessoryActive = false
         guard running else { return }

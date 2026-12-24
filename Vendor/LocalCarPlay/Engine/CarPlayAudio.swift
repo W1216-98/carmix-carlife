@@ -87,6 +87,8 @@ final class CarPlayAudio {
     private var consumedFrames: UInt32 = 0
     private var browserClock: (rtp: UInt32, host: UInt64)?
     private static let renderQueue = DispatchQueue(label: "TDSCarKit.audio", qos: .userInteractive)
+    /// AAC-LC 每包固定 1024 帧，批量解码时用它回退这批 PCM 的起点时间。
+    static let framesPerPacket = 1024
     // Audio decoding never blocks the video/RTSP queue. All streams share this queue.
     private static var playingStreams = 0
     #if os(iOS)
@@ -159,7 +161,12 @@ final class CarPlayAudio {
                 // 真实音频已经送出去了，把消费进度记下来给 /feedback 用。
                 consumedFrames = consumedFrames &+ UInt32(truncatingIfNeeded: buffer.frameLength)
                 feedbackLock.lock(); renderedSampleTime = consumedFrames; feedbackLock.unlock()
-                onBrowserAudio(buffer, browserTimestamp(packet.timestamp, arrival: arrival))
+                // CarMix 改：批量解码后这块 PCM 覆盖的是「当前包往前若干包」的音频，
+                // 直接按当前包时间戳交给混音器会整体错位 160ms，听感就是周期性卡顿。
+                let lead = Double(max(0, Int(buffer.frameLength) - Self.framesPerPacket)) / Double(format.sampleRate)
+                let stamp = browserTimestamp(packet.timestamp, arrival: arrival)
+                let back = UInt64(max(0, lead * 1_000_000))
+                onBrowserAudio(buffer, stamp > back ? stamp - back : stamp)
                 return
             }
             let frames = Int(buffer.frameLength)
