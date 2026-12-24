@@ -143,7 +143,7 @@ final class CarPlayAudio {
                 lastTimestamp = packet.timestamp
             }
             guard let buffer = try decoder.decode(packet.samples) else {
-                if packets <= 24 || packets % 500 == 0 {
+                if packet.samples.count >= 100 || packets % 500 == 0 {
                     onLog?(CWL("音频未出帧 #{1}：{2} 字节", [String(describing: packets),
                         String(describing: packet.samples.count)]))
                 }
@@ -152,7 +152,7 @@ final class CarPlayAudio {
             decoded += 1
             let peak = Self.peak(of: buffer)
             if peak < 0.0005 { silentDecoded += 1 }
-            if decoded <= 3 {
+            if decoded <= 3 || decoded % 100 == 0 {
                 onLog?(CWL("音频解码 #{1}：{2} 帧，峰值 {3}", [String(describing: decoded), String(describing: buffer.frameLength), String(format: "%.3f", peak)]))
             }
             if let onBrowserAudio {
@@ -622,14 +622,12 @@ final class AACFrameDecoder {
     private let format: AVAudioFormat
     private let channels: Int
     private let capacity = 8192
-    private let maxBatch = 8
     private let outList: UnsafeMutableAudioBufferListPointer
     private var acc = [UInt8]()
     private var descs: [AudioStreamPacketDescription] = []
     private var pending: [Data] = []
     private var current: AACFeed?
     private var delivered = false
-    private var primed = false
     private var failures = 0
     var onLog: ((String) -> Void)?
     private(set) var lastStatus: OSStatus = 0
@@ -664,29 +662,34 @@ final class AACFrameDecoder {
         for index in 0..<channels { outList[index].mData?.deallocate() }
         outList.unsafeMutablePointer.deallocate()
     }
-    /// CarMix 改：以前每包单独喂一次 FillComplexBuffer。第一次喂完 inputProc 就报“没数据了”（等于流结束），
-    /// AudioConverter 从此认定到 EOS，后面每包都返回 0 帧——日志里就是「解码=1」永不增长。
-    /// 现在改成攒一批（8 包≈186ms）再解，每批之前 Reset 清掉上一批的 EOS 状态。
+    /// CarMix 改：以前每包单独喂一次 FillComplexBuffer，第一次喂完 inputProc 就报“没数据了”（等于流结束），
+    /// AudioConverter 从此认定到 EOS，后面每包都返回 0 帧（日志里「解码=1」永不增长）。
+    /// 现在攒 7 个新包再解，并且把上一批最后一包重复放在批首：Reset 后解码器先吃掉这一包做预热，
+    /// 输出正好 7168 帧 = 7 个新包，帧率和时间轴都不缺，声音才连续。
+    private let batchNew = 7
+    private var carry: Data?
     func decode(_ payload: Data) -> AVAudioPCMBuffer? {
         guard !payload.isEmpty, payload.count <= 8192 else { return nil }
         pending.append(payload)
-        guard pending.count >= maxBatch else { return nil }
-        guard let output = drain() else {
-            // 失败也别把队头同一批反复重试，丢掉这一批继续走，避免整条流卡死。
-            pending.removeFirst(min(maxBatch, pending.count))
+        guard pending.count >= batchNew else { return nil }
+        var batch: [Data] = []
+        if let carry { batch.append(carry) }
+        batch.append(contentsOf: pending.prefix(batchNew))
+        guard let output = drain(batch) else {
+            pending.removeFirst(min(batchNew, pending.count))
             return nil
         }
-        pending.removeFirst(min(maxBatch, pending.count))
-        primed = true
+        carry = batch.last
+        pending.removeFirst(batchNew)
         return output
     }
-    private func drain() -> AVAudioPCMBuffer? {
+    private func drain(_ batch: [Data]) -> AVAudioPCMBuffer? {
         var output: AVAudioPCMBuffer?
-        let take = min(pending.count, maxBatch)
+        let take = batch.count
         acc.removeAll(keepingCapacity: true)
         descs.removeAll(keepingCapacity: true)
         for index in 0..<take {
-            let chunk = pending[index]
+            let chunk = batch[index]
             descs.append(AudioStreamPacketDescription(mStartOffset: Int64(acc.count), mVariableFramesInPacket: 1024,
                 mDataByteSize: UInt32(chunk.count)))
             acc.append(contentsOf: chunk)
