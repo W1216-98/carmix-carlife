@@ -143,8 +143,8 @@ final class CarPlayAudio {
             }
             guard let buffer = try decoder.decode(packet.samples) else {
                 if packets <= 24 || packets % 500 == 0 {
-                    onLog?(CWL("音频未出帧 #{1}：{2} 字节，解码器状态 {3}", [String(describing: packets),
-                        String(describing: packet.samples.count), String(describing: decoder.lastStatus)]))
+                    onLog?(CWL("音频未出帧 #{1}：{2} 字节", [String(describing: packets),
+                        String(describing: packet.samples.count)]))
                 }
                 return
             }
