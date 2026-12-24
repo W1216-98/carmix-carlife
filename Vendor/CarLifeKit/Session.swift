@@ -552,21 +552,27 @@ final class CarLifeSession {
         )
         let fittedWidth = max(16, Int(Double(requestedWidth) * scale) / 2 * 2)
         let fittedHeight = max(16, Int(Double(requestedHeight) * scale) / 2 * 2)
-        let source = sourceFormat()
-        if accessorySession {
-            // Use the user's fixed 720p output, not Honda's 1024x768 announcement. The local
-            // source is configured for 720p, allowing original H264 to pass without re-encoding.
-            width = CarLifeDrivingPolicy.width
-            height = CarLifeDrivingPolicy.height
-        } else if let source, source.width <= config.maxWidth, source.height <= config.maxHeight {
-            width = source.width
-            height = source.height
+        // 「显示」里手动设了尺寸就照做；没设（自动）就跟随对端上报的画布，
+        // 让 iOS 按车机 / 安卓端的真实屏幕渲染，而不是固定 1280x720 再缩放。
+        if let pw = config.preferredOutputWidth, let ph = config.preferredOutputHeight, pw > 0, ph > 0 {
+            width = pw
+            height = ph
+            diagnostic("video_size manual=\(pw)x\(ph) requested=\(requestedWidth)x\(requestedHeight)")
         } else {
-            width = fittedWidth
-            height = fittedHeight
+            let auto = CarLifeAutoScreen.fit(requestedWidth: Int(requestedWidth),
+                                             requestedHeight: Int(requestedHeight),
+                                             maxWidth: config.maxWidth, maxHeight: config.maxHeight)
+            if config.preferPortrait {
+                width = auto.height
+                height = auto.width
+            } else {
+                width = auto.width
+                height = auto.height
+            }
+            diagnostic("video_size auto=\(width)x\(height) requested=\(requestedWidth)x\(requestedHeight) fitted=\(fittedWidth)x\(fittedHeight)")
         }
-        frameWidth = accessorySession ? width : fittedWidth
-        frameHeight = accessorySession ? height : fittedHeight
+        frameWidth = width
+        frameHeight = height
         let requestedFps = payload.number(3).map(Int.init) ?? 0
         fps = requestedFps > 0 ? min(max(requestedFps, 1), config.fps) : config.fps
         encoderChannel = message.channel

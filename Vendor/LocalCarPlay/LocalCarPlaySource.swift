@@ -296,6 +296,19 @@ final class LocalCarPlaySource: ObservableObject {
             onLog?("carplay_source_link_kept notification=silent")
         }
     }
+    /// 自动档换了目标画布（车机上报新尺寸）时按新尺寸重渲染。
+    /// 走 scheduleRestart：只重建本机 CarPlay 这一侧，车机那条 CarLife 通道不断。
+    func applyRenderSize(width: Int, height: Int) {
+        guard width >= 320, width <= 3840, height >= 240, height <= 2160,
+              width % 2 == 0, height % 2 == 0 else { return }
+        guard width != preferredWidth || height != preferredHeight else { return }
+        onLog?("carplay_render_size target=\(width)x\(height) previous=\(preferredWidth)x\(preferredHeight)")
+        preferredWidth = width
+        preferredHeight = height
+        guard isActive else { return }
+        scheduleRestart(after: 0.4)
+    }
+
     private func scheduleRestart(after delay: Double) {
         guard !restartScheduled, let last = lastStart else { return }
         restartScheduled = true

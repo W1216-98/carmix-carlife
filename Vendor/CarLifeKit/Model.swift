@@ -54,6 +54,11 @@ struct CarLifeConfig: Equatable {
     /// or the negotiated picture is scaled to 1920x1080 and the aspect ratio is wrong.
     var maxWidth = 1920
     var maxHeight = 1140
+    /// 用户在「显示」里手动设的输出尺寸。nil = 自动，跟随对端上报的屏幕（CarLifeAutoScreen）。
+    var preferredOutputWidth: Int?
+    var preferredOutputHeight: Int?
+    /// 「屏幕方向」选了竖屏：自动档把对端画布转 90°，给竖屏车机用。
+    var preferPortrait = false
     var fps = 30
     /// The head unit connects to these seven ports, one per CarLife channel.
     var ports = [7240, 8240, 9240, 9241, 9242, 9340, 9440]

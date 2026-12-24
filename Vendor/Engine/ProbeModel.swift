@@ -212,6 +212,18 @@ final class ProbeModel: NSObject, ObservableObject {
     /// Last thing a Shortcut asked for, shown in the 自动连接 settings page so a test is visible
     /// without digging into the log.
     @Published var shortcutTestNote = ""
+    /// 自动档上一次按车机上报屏幕选定的渲染尺寸，持久化下来，下次连接直接按它渲染，不用再黑一下。
+    private var lastAutoRenderSize: (Int, Int)? {
+        get {
+            let w = defaults.integer(forKey: "carmix.autoRender.width")
+            let h = defaults.integer(forKey: "carmix.autoRender.height")
+            return (w > 0 && h > 0) ? (w, h) : nil
+        }
+        set {
+            defaults.set(newValue?.0 ?? 0, forKey: "carmix.autoRender.width")
+            defaults.set(newValue?.1 ?? 0, forKey: "carmix.autoRender.height")
+        }
+    }
     private var projectionRetry: DispatchWorkItem?
     private var projectionRetryAttempt = 0
     private var lastProjectionTrigger = CarLifeProjectionTrigger.manual.rawValue
@@ -312,6 +324,13 @@ final class ProbeModel: NSObject, ObservableObject {
     }
     /// Read-only view for settings: 自动连接 only works once a Wi-Fi profile exists.
     var wifiProfileReady: Bool { hasSavedWiFiProfile }
+    /// 「显示 → 屏幕方向」是不是竖屏。自动档靠它决定要不要把对端画布转 90°。
+    /// 读设置页那份 JSON 而不是复制一份状态，避免两处不一致。
+    var displayOrientationIsPortrait: Bool {
+        guard let data = defaults.data(forKey: "carmix.display.profile"),
+              let profile = try? JSONDecoder().decode(DisplayProfile.self, from: data) else { return false }
+        return profile.orientation == "portrait"
+    }
     private var declaredAccessoryProtocols: [String] {
         Bundle.main.object(forInfoDictionaryKey: "UISupportedExternalAccessoryProtocols") as? [String] ?? []
     }
@@ -686,6 +705,9 @@ final class ProbeModel: NSObject, ObservableObject {
                 // session is the transport the Honda head unit actually answers, so it must
                 // start regardless of whether the tethering listeners could bind.
                 let link = CarLifeWiredLink(audioRoute: audioRoute)
+                link.preferredOutput = outputWidthOverride > 0 && outputHeightOverride > 0
+                    ? (outputWidthOverride, outputHeightOverride) : nil
+                link.preferPortrait = displayOrientationIsPortrait
                 link.delegate = accessoryObserver
                 wired = link
                 carPlay.audioBridge.setSink { [weak link] lane, bytes, stamp in
@@ -708,6 +730,9 @@ final class ProbeModel: NSObject, ObservableObject {
                 do {
                     var config = CarLifeConfig()
                     config.connectType = 2
+                    config.preferredOutputWidth = outputWidthOverride > 0 ? outputWidthOverride : nil
+                    config.preferredOutputHeight = outputHeightOverride > 0 ? outputHeightOverride : nil
+                    config.preferPortrait = displayOrientationIsPortrait
                     #if DEBUG
                     config.forceNativeV2 = forceNativeV2
                     #endif
@@ -729,6 +754,9 @@ final class ProbeModel: NSObject, ObservableObject {
                 discovery = "有线：USB 配件会话 + 共享网络监听，无需填写 IP" + listenerNote
             case .wireless:
                 var config = CarLifeConfig()
+                config.preferredOutputWidth = outputWidthOverride > 0 ? outputWidthOverride : nil
+                config.preferredOutputHeight = outputHeightOverride > 0 ? outputHeightOverride : nil
+                config.preferPortrait = displayOrientationIsPortrait
                 #if DEBUG
                 config.forceNativeV2 = forceNativeV2
                 #endif
@@ -862,6 +890,12 @@ final class ProbeModel: NSObject, ObservableObject {
                 log("transport_negotiated origin=\(origin.rawValue)")
             }
             negotiated = "\(width)×\(height) · \(fps) fps（请求 \(frameWidth)×\(frameHeight)）"
+            // 自动档：车机报上来的屏幕就是目标画布，让 iOS 立刻按它重渲染一次，
+            // 这样画面是原生 1:1，不会先渲染 1280×720 再缩放。手动档不动。
+            if outputWidthOverride == 0 && outputHeightOverride == 0 {
+                lastAutoRenderSize = (frameWidth, frameHeight)
+                carPlay.applyRenderSize(width: frameWidth, height: frameHeight)
+            }
             startEncoding()
         case .touch(let event):
             touches = event.contacts
@@ -1410,8 +1444,10 @@ final class ProbeModel: NSObject, ObservableObject {
     /// 「显示」里的分辨率 / 帧率上限，一半是给编码器的，另一半是给 iOS 的渲染尺寸。
     /// 渲染尺寸只在 CarPlay 会话启动时告诉系统，所以这里只是把值交给源，下次开始投屏生效。
     func syncCarPlayGeometry() {
-        carPlay.preferredWidth = outputWidthOverride
-        carPlay.preferredHeight = outputHeightOverride
+        // 自动档优先复用上一次按车机屏幕算出来的尺寸，这样第二次连接不用再黑一下重启。
+        let autoSize = outputWidthOverride == 0 && outputHeightOverride == 0 ? lastAutoRenderSize : nil
+        carPlay.preferredWidth = outputWidthOverride > 0 ? outputWidthOverride : (autoSize?.0 ?? 0)
+        carPlay.preferredHeight = outputHeightOverride > 0 ? outputHeightOverride : (autoSize?.1 ?? 0)
         carPlay.preferredFPS = outputFrameCap
         if outputWidthOverride > 0 || outputHeightOverride > 0 || outputFrameCap > 0 {
             log("carplay_geometry_pending size=\(outputWidthOverride)x\(outputHeightOverride) fps=\(outputFrameCap)（下次开始投屏按此渲染）")

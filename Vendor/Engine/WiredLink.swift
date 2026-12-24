@@ -47,6 +47,9 @@ final class CarLifeWiredLink: NSObject, StreamDelegate, CarLifeSessionHost {
     private var sentFrames: Int64 = 0
     private var navigationActive = false
     private var latestStatus = CarLifeStatus(state: .closed)
+    /// 「显示」里手动设的输出尺寸；nil 表示自动跟随车机上报。由 ProbeModel 每次启动前写入。
+    var preferredOutput: (width: Int, height: Int)?
+    var preferPortrait = false
     private var startedAt: Double = 0
     private var firstReadHeader = ""
     private var scanFingerprint = ""
@@ -200,6 +203,9 @@ final class CarLifeWiredLink: NSObject, StreamDelegate, CarLifeSessionHost {
         var config = CarLifeConfig()
         config.externalAccessoryProtocol = true
         config.usbAudioEnabled = audioRoute.usesCarLifeAudio
+        config.preferredOutputWidth = preferredOutput?.width
+        config.preferredOutputHeight = preferredOutput?.height
+        config.preferPortrait = preferPortrait
         var deviceInfo = CarLifeDeviceInfo()
         deviceInfo.model = UIDevice.current.model
         var machine = utsname()

@@ -9,7 +9,7 @@ struct OutputDetailView: View {
     var body: some View {
         List {
             Section {
-                Text("分辨率、帧率、码率都能自己调；选「自动」时才跟随车机协商结果。码率是 Wi-Fi 上最管用的一项：画面卡、延迟大就先降码率，再考虑降分辨率。")
+                Text("分辨率、帧率、码率都能自己调。选「自动」时按对端上报的屏幕（真车机 / 安卓车机端）自动匹配，连上后会按它的原生尺寸重渲染一次。码率是 Wi-Fi 上最管用的一项：画面卡、延迟大就先降码率。")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             }
@@ -38,15 +38,8 @@ struct OutputDetailView: View {
                 } label: {
                     line("rectangle.portrait.rotate", .green, "屏幕方向", display.profile.orientationText)
                 }
-                Picker(selection: $display.profile.canvas) {
-                    Text("自动").tag("auto")
-                    Text("铺满").tag("fill")
-                    Text("原始比例").tag("native")
-                } label: {
-                    line("rectangle.inset.filled", .blue, "画面尺寸", display.profile.canvasText)
-                }
             } footer: {
-                Text("通过 CarMix 连接可识别的车机后，就能调整该车机的画面。")
+                Text("「自动」用对端上报的方向（车机基本都是横屏）；选「竖屏」会把 CarPlay 渲染成竖着的一块，给竖屏车机用。改完下次连车机生效。")
             }
             Section("自动适配") {
                 Text(engine.negotiated == "未协商" ? "自动适配：连上车机后按它报的尺寸和帧率运行" : engine.negotiated)
@@ -168,7 +161,7 @@ struct ResolutionView: View {
                         engine.outputHeightOverride = item.1
                     } label: {
                         HStack {
-                            Text(item.0 == 0 ? "自动（跟随车机）" : "\(item.0) × \(item.1)")
+                            Text(item.0 == 0 ? "自动（跟随 Android）" : "\(item.0) × \(item.1)")
                                 .foregroundStyle(.primary)
                             Spacer()
                             if engine.outputWidthOverride == item.0 {
