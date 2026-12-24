@@ -82,6 +82,9 @@ final class CarPlayAudio {
     private var retryPlaybackAt = 0.0
     private let feedbackLock = NSLock()
     private var renderedSampleTime: UInt32?
+    /// CarMix 加的：走互联通道时不在本机播放，也要让 feedback 的播放位置往前走，
+    /// 否则 iOS 认为配件没在播，只发 6 字节静音填充。
+    private var consumedFrames: UInt32 = 0
     private var browserClock: (rtp: UInt32, host: UInt64)?
     private static let renderQueue = DispatchQueue(label: "TDSCarKit.audio", qos: .userInteractive)
     // Audio decoding never blocks the video/RTSP queue. All streams share this queue.
@@ -146,6 +149,9 @@ final class CarPlayAudio {
                 onLog?(CWL("音频解码 #{1}：{2} 帧，峰值 {3}", [String(describing: decoded), String(describing: buffer.frameLength), String(format: "%.3f", peak)]))
             }
             if let onBrowserAudio {
+                // 真实音频已经送出去了，把消费进度记下来给 /feedback 用。
+                consumedFrames = consumedFrames &+ UInt32(truncatingIfNeeded: buffer.frameLength)
+                feedbackLock.lock(); renderedSampleTime = consumedFrames; feedbackLock.unlock()
                 onBrowserAudio(buffer, browserTimestamp(packet.timestamp, arrival: arrival))
                 return
             }
