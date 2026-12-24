@@ -408,9 +408,8 @@ final class ProbeModel: NSObject, ObservableObject {
         }
         carPlay.onRequestCarUI = { [weak self] in
             Task { @MainActor in
-                guard let self else { return }
-                self.log("car_ui_requested 车辆按钮被点，已断开投屏回到车机界面")
-                self.returnToCarUI()
+                // 用户要求：这个图标先别管，点了不要有任何反应，等音频调顺了再做。
+                self?.log("car_ui_ignored 车辆图标已暂停响应（先不动投屏）")
             }
         }
         carPlay.onRouteChanged = { [weak self] state in
