@@ -1025,22 +1025,12 @@ final class ProbeModel: NSObject, ObservableObject {
     /// CarPlay 首页车辆按钮：只停 CarLife 投屏，让车机回到自己的桌面；
     /// CarPlay 会话照常连着，所以这不是断开连接，随时可以恢复推画面。
     func returnToCarUI() {
-        // 允许重复点：第一次没真正断开时还能再点一次。
+        // 用户要求：点那个图标只“回一下”，连接一个都不能断。
+        // 所以这里不停服务、不停会话，只停画面推流（车机停在最后一帧），CarLife / CarPlay 全保持。
         returnedToCarUI = true
-        // CarMix 改：以前这里直接 stop()，连 CarLife 监听一起关掉，车机那边就是“连接断开”，
-        // 回来必须重新 start 甚至重新点火。现在只丢当前会话、监听留着，车机自己连回来就能接上。
-        carPlay.audioBridge.setSink(nil)
-        stopAudioRouteGuard()
-        if let server {
-            server.dropSession(cause: "return_to_car_ui")
-            status = CarLifeStatus(state: .closed)
-            phaseTitle = "已回到车机桌面：CarPlay 与 CarLife 监听都还在，车机上点 CarLife 图标即可回来"
-            log("car_ui_return 保留 CarPlay 与 CarLife 监听，只断当前会话")
-        } else {
-            stop()
-            phaseTitle = "已回到车机桌面，CarPlay 仍保持连接；点「恢复投屏」把画面推回车机"
-            log("car_ui_return 有线模式：已停投屏，CarPlay 会话保持")
-        }
+        stopVideo()
+        phaseTitle = "已暂停投屏：CarLife 与 CarPlay 都还连着，再点一次图标（或这里）继续"
+        log("car_ui_return 只停画面推流，会话与监听全部保持")
     }
 
     /// 从车机桌面回到 CarPlay 画面：复用原有监听，等车机再次回连。
@@ -1050,10 +1040,11 @@ final class ProbeModel: NSObject, ObservableObject {
         guard carPlay.isReady else {
             phaseTitle = "CarPlay 画面还没就绪，请点「开始」重新建立"; return
         }
-        if server != nil {
-            // 监听还在，只等车机连回来，不重建服务。
-            phaseTitle = "正在等车机连回来：请点车机上的 CarLife 图标"
-            log("car_ui_resume 监听保留，等待车机回连")
+        if isRunning {
+            // 连接一直没断，直接把画面推回去即可。
+            applyVideoPreferences()
+            phaseTitle = "继续投屏"
+            log("car_ui_resume 会话未断，直接恢复画面推流")
             return
         }
         start()

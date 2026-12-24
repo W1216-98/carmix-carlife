@@ -628,7 +628,7 @@ final class AACFrameDecoder {
     private let converter: AudioConverterRef
     private let format: AVAudioFormat
     private let channels: Int
-    private let capacity = 8192
+    private let capacity = 1024
     private let outList: UnsafeMutableAudioBufferListPointer
     private var acc = [UInt8]()
     private var descs: [AudioStreamPacketDescription] = []
@@ -673,20 +673,16 @@ final class AACFrameDecoder {
     /// AudioConverter 从此认定到 EOS，后面每包都返回 0 帧（日志里「解码=1」永不增长）。
     /// 现在攒 7 个新包再解，并且把上一批最后一包重复放在批首：Reset 后解码器先吃掉这一包做预热，
     /// 输出正好 7168 帧 = 7 个新包，帧率和时间轴都不缺，声音才连续。
-    private let batchNew = 4
-    private var carry: Data?
+    private let batchNew = 1
     func decode(_ payload: Data) -> AVAudioPCMBuffer? {
         guard !payload.isEmpty, payload.count <= 8192 else { return nil }
         pending.append(payload)
         guard pending.count >= batchNew else { return nil }
-        var batch: [Data] = []
-        if let carry { batch.append(carry) }
-        batch.append(contentsOf: pending.prefix(batchNew))
+        let batch = Array(pending.prefix(batchNew))
         guard let output = drain(batch) else {
             pending.removeFirst(min(batchNew, pending.count))
             return nil
         }
-        carry = batch.last
         pending.removeFirst(batchNew)
         return output
     }
@@ -701,8 +697,6 @@ final class AACFrameDecoder {
                 mDataByteSize: UInt32(chunk.count)))
             acc.append(contentsOf: chunk)
         }
-        // 上一批的 EOS 状态必须清掉，否则这一批一律返回 0 帧。
-        AudioConverterReset(converter)
         acc.withUnsafeMutableBytes { raw in
             descs.withUnsafeMutableBufferPointer { dp in
                 guard let base = raw.baseAddress, let dbase = dp.baseAddress else { return }
