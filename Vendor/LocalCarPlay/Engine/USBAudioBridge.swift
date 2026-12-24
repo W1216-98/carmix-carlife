@@ -67,6 +67,9 @@ final class CarLifeUSBAudioBridge {
     /// 直接改队首块会被 pump 抢在前面发走，语音就断成一段一段——这正是"一卡一卡"的来源。
     private var alertBuf: [Int16] = []
     private static let alertCap = 48_000 * 2
+    /// 语音先攒够 3 块（约 64ms）再开口，把解码和网络的抖动吸收掉；语音停了自动复位。
+    private var alertPrimed = false
+    private var lastAlertAt: Double = 0
     private var sink: ((CarLifeAudioLane, Data?, UInt32) -> Void)?
     var onLog: ((String) -> Void)?
 
@@ -121,6 +124,10 @@ final class CarLifeUSBAudioBridge {
                 let stream: Stream
                 if let existing = self.streams[descriptor.id] {
                     stream = existing
+                } else if let reused = self.streams.values.first(where: { $0.descriptor.type == descriptor.type }) {
+                    // 导航播报每个包都带新 id，按 type 复用同一路 Stream：
+                    // 不然每秒新建几十个对象，插值状态也一直清零。
+                    stream = reused
                 } else {
                     stream = try Stream(descriptor, input: buffer.format)
                     self.streams[descriptor.id] = stream
@@ -193,6 +200,9 @@ final class CarLifeUSBAudioBridge {
         guard !src.isEmpty else { return }
         alertBuf.append(contentsOf: src)
         if alertBuf.count > Self.alertCap { alertBuf.removeFirst(alertBuf.count - Self.alertCap) }
+        lastAlertAt = ProcessInfo.processInfo.systemUptime
+        let blockSamples = CarLifePCMAccumulator.packetFrames * CarLifePCMAccumulator.channels
+        if !alertPrimed, alertBuf.count >= blockSamples * 3 { alertPrimed = true }
     }
 
     /// 把一个播出块和缓冲区里的语音混在一起（采样级相加，超限削顶）。
@@ -311,9 +321,11 @@ final class CarLifeUSBAudioBridge {
     private func pump() {
         let now = ProcessInfo.processInfo.systemUptime
         if clockStart == nil { clockStart = now; emittedFrames = 0 }
-        // 音乐没在播（或还没起播）时，语音自己凑块，不然会一直憋在缓冲里不出声。
         let blockSamples = CarLifePCMAccumulator.packetFrames * CarLifePCMAccumulator.channels
-        if outQueue.isEmpty, alertBuf.count >= blockSamples {
+        // 语音播完、缓冲也空了，过 0.6 秒复位，下次开口重新预垫。
+        if alertPrimed, alertBuf.isEmpty, now - lastAlertAt > 0.6 { alertPrimed = false }
+        // 音乐没在播（或还没起播）时，语音自己凑块，不然会一直憋在缓冲里不出声。
+        if outQueue.isEmpty, alertPrimed, alertBuf.count >= blockSamples {
             var block = [Int16](repeating: 0, count: blockSamples)
             for i in 0..<blockSamples { block[i] = alertBuf[i] }
             alertBuf.removeFirst(blockSamples)
@@ -335,7 +347,7 @@ final class CarLifeUSBAudioBridge {
         }
         while !outQueue.isEmpty, emittedFrames + Int64(CarLifePCMAccumulator.packetFrames) <= allowed {
             var item = outQueue.removeFirst()
-            if !alertBuf.isEmpty { item.0 = mixAlert(into: item.0) }
+            if alertPrimed, !alertBuf.isEmpty { item.0 = mixAlert(into: item.0) }
             let ms = UInt32(max(0, item.1) * 1000 / Int64(CarLifePCMAccumulator.sampleRate))
             sink?(.music, item.0, ms)
             emittedFrames += Int64(CarLifePCMAccumulator.packetFrames)

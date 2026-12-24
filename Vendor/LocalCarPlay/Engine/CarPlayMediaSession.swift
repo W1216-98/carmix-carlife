@@ -104,6 +104,7 @@ final class CarPlayMediaSession {
                     }
                     audio[type.intValue] = output
                     hadAudio = true
+                    if requestsMicrophone { output.beginVoiceCapture() }
                     replies.append(["type": type, "dataPort": output.dataPort, "controlPort": output.controlPort,
                                     "streamConnectionID": connectionID])
                     onLog?(CWL("音频流 {1} 已就绪：{2} {3} Hz / {4} 声道", [String(describing: type), String(describing: format.name), String(describing: format.sampleRate), String(describing: format.channels)]))

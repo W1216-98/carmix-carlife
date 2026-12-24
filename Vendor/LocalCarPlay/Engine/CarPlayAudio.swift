@@ -234,6 +234,16 @@ final class CarPlayAudio {
     }
 
 
+    /// CarMix 加的：语音上行（type 100 带 input/dataPort）不等播放启动就开采集。
+    /// 之前挂在 startPlayback 里，导航/微信只来几个包，播放没起来麦克风就一直没启动，
+    /// 表现就是微信发语音对方听不到。
+    func beginVoiceCapture() {
+        guard let microphone else { return }
+        microphone.onLog = onLog
+        onLog?("语音上行：开始采集 iPhone 麦克风并回送车机侧")
+        DispatchQueue.main.async { microphone.start() }
+    }
+
     /// 启动本机播放。每一步单独兜错并记日志，失败返回 false，下一包再试。
     private func startPlayback(packetTimestamp: UInt32) -> Bool {
         var step = "准备"
@@ -250,7 +260,13 @@ final class CarPlayAudio {
                     try? session.overrideOutputAudioPort(.none)
                     Self.hasSpeakerOverride = false
                 }
-                try session.setCategory(.playback, mode: .default, options: options)
+                if microphone != nil {
+                    // 要同时录麦克风，类别必须是 playAndRecord，否则采集拿不到数据。
+                    options.insert(.defaultToSpeaker)
+                    try session.setCategory(.playAndRecord, mode: .default, options: options)
+                } else {
+                    try session.setCategory(.playback, mode: .default, options: options)
+                }
                 step = "激活音频会话"
                 try session.setActive(true)
                 var ports = session.currentRoute.outputs
@@ -507,6 +523,11 @@ private final class NativeMicrophone {
     }
     private func beginCapture() {
         do {
+            #if os(iOS)
+            let session = AVAudioSession.sharedInstance()
+            try? session.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker, .mixWithOthers])
+            try? session.setActive(true)
+            #endif
             if format.isOpus { opusEncoder = try NativeOpusEncoder(rate: rate) }
             let input = engine.inputNode.outputFormat(forBus: 0)
             guard input.sampleRate > 0, input.channelCount > 0,
