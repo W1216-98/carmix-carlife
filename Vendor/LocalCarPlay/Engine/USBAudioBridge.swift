@@ -61,6 +61,8 @@ final class CarLifeUSBAudioBridge {
     /// 导航/提示音（CarPlay type 101）最近一次到达的时刻；在此之前 music 走 duck 增益。
     private var alertUntil: Double = 0
     private var ducking = false
+    /// 语音已经叠到 outQueue 的哪个样本位置（跨包连续，避免同一块被叠两包导致吃字）。
+    private var alertCursor = 0
     private var sink: ((CarLifeAudioLane, Data?, UInt32) -> Void)?
     var onLog: ((String) -> Void)?
 
@@ -122,15 +124,30 @@ final class CarLifeUSBAudioBridge {
                 let nowUp = ProcessInfo.processInfo.systemUptime
                 let isAlert = descriptor.type == 101 || descriptor.audioType.contains("alert") || descriptor.audioType.contains("speech")
                 let isMedia = descriptor.type == 102 || descriptor.audioType.contains("media")
-                let shouldDuck = isMedia && nowUp < self.alertUntil
-                stream.targetGain = shouldDuck ? 0.30 : 1.0
-                if shouldDuck != self.ducking {
-                    self.ducking = shouldDuck
-                    self.onLog?(shouldDuck ? "audio_duck on gain=0.30（导航播报，音乐压低）" : "audio_duck off gain=1.00")
+                // 只有 music 包才评估 ducking。之前拿 101 的包也走这段，
+                // 于是 on/off 每秒抖几十次，音乐音量跟着抽——这才是上一版音乐"忽大忽小"的原因。
+                if isMedia {
+                    let shouldDuck = nowUp < self.alertUntil
+                    stream.targetGain = shouldDuck ? 0.30 : 1.0
+                    if shouldDuck != self.ducking {
+                        self.ducking = shouldDuck
+                        self.onLog?(shouldDuck ? "audio_duck on gain=0.30（导航播报，音乐压低）" : "audio_duck off gain=1.00")
+                    }
                 }
                 guard let data = self.resample48Stereo16(buffer, through: stream) else { return }
-                // 只有 101 流里真有声音（峰值 > 500）才算播报，避免它空转的静音包把音乐一直压着。
-                if isAlert, Self.peak(data) > 500 { self.alertUntil = nowUp + 0.8 }
+                if isAlert {
+                    // 导航播报不能按 nextFrame 顺序追加：那会把 101 的帧排到音乐后面，
+                    // 两路各 48k 帧/秒往同一个 48k 播放时钟里塞，输入速率翻倍，
+                    // mixer 两秒就顶到上限开始丢头 → 语音被砍成碎片（一卡一卡），
+                    // 歌曲也跟着被丢 → 切歌后十几秒才对上。
+                    // 正确做法：语音直接叠加到"即将发送的队首块"上，不占时间轴、不增长队列。
+                    let loud = Self.peak(data) > 500
+                    if loud { self.alertUntil = nowUp + 0.8 }
+                    self.overlayAlert(data)
+                    self.pump()
+                    self.debugNs += Int64((ProcessInfo.processInfo.systemUptime - tBeg) * 1_000_000)
+                    return
+                }
                 if self.startMicros == nil { self.startMicros = timestampMicros }
                 let frames48 = data.count / (CarLifePCMAccumulator.channels * 2)
                 self.debugIn += Int64(buffer.frameLength); self.debugOut += Int64(frames48)
@@ -144,7 +161,11 @@ final class CarLifeUSBAudioBridge {
                 stream.lastAt = ProcessInfo.processInfo.systemUptime
                 self.outQueue.append(contentsOf: self.mixer.drain())
                 // 积压太多说明下游跟不上，丢掉旧的保住实时性。
-                if self.outQueue.count > 12 { self.outQueue.removeFirst(self.outQueue.count - 4) }
+                if self.outQueue.count > 12 {
+                    let drop = self.outQueue.count - 4
+                    self.outQueue.removeFirst(drop)
+                    self.alertCursor = max(0, self.alertCursor - drop * CarLifePCMAccumulator.packetFrames * CarLifePCMAccumulator.channels)
+                }
                 self.pump()
                 self.debugNs += Int64((ProcessInfo.processInfo.systemUptime - tBeg) * 1_000_000)
             } catch {
@@ -158,6 +179,49 @@ final class CarLifeUSBAudioBridge {
     /// 之前用 AVAudioConverter 一次 convert：它报 inputRanDry 时只吐出半包（约 557/1115 帧），
     /// Logger 实测 43 包/秒只发出 23 块/秒（应 47 块），声音被拉长一倍、越走越不同步、车机欠载卡顿。
     /// 现在改成手写线性插值：每包严格出 round(1024×48000/44100)=1115 帧，跨包用上一包末帧衔接。
+    /// 把导航/提示音 PCM 叠进待发送队列的头部：队首就是下一个要发的块，
+    /// 叠加后最多晚一个块（21ms）就出声，队列长度不变。
+    private func overlayAlert(_ data: Data) {
+        let src = data.withUnsafeBytes { Array($0.bindMemory(to: Int16.self)) }
+        guard !src.isEmpty else { return }
+        let blockSamples = CarLifePCMAccumulator.packetFrames * CarLifePCMAccumulator.channels
+        if outQueue.isEmpty {
+            // 音乐停了或还在等起播：语音自己凑成整块，别憋着。
+            var pcm = src
+            if pcm.count < blockSamples { pcm.append(contentsOf: repeatElement(0, count: blockSamples - pcm.count)) }
+            var offset = 0
+            while offset + blockSamples <= pcm.count {
+                let chunk = Array(pcm[offset..<(offset + blockSamples)])
+                let d = chunk.withUnsafeBufferPointer { Data(buffer: $0) }
+                outQueue.append((d, emittedFrames + Int64(offset / 2)))
+                offset += blockSamples
+            }
+            alertCursor = outQueue.count * blockSamples
+            return
+        }
+        var written = 0
+        var blockIndex = alertCursor / blockSamples
+        var within = alertCursor % blockSamples
+        while written < src.count, blockIndex < outQueue.count {
+            var block = outQueue[blockIndex].0
+            block.withUnsafeMutableBytes { raw in
+                let q = raw.bindMemory(to: Int16.self)
+                var j = within
+                while j < q.count, written < src.count {
+                    let v = Int(q[j]) + Int(src[written])
+                    q[j] = Int16(max(-32768, min(32767, v)))
+                    j += 1; written += 1
+                }
+            }
+            outQueue[blockIndex].0 = block
+            alertCursor = (blockIndex + 1) * blockSamples
+            blockIndex += 1
+            within = 0
+        }
+        // 语音比块跑得快时丢掉剩下的，实时优先，不让它往后堆。
+        if written < src.count { alertCursor = outQueue.count * blockSamples }
+    }
+
     private static func peak(_ data: Data) -> Int {
         data.withUnsafeBytes { raw in
             let p = raw.bindMemory(to: Int16.self)
@@ -274,6 +338,7 @@ final class CarLifeUSBAudioBridge {
         }
         while !outQueue.isEmpty, emittedFrames + Int64(CarLifePCMAccumulator.packetFrames) <= allowed {
             let item = outQueue.removeFirst()
+            alertCursor = max(0, alertCursor - CarLifePCMAccumulator.packetFrames * CarLifePCMAccumulator.channels)
             let ms = UInt32(max(0, item.1) * 1000 / Int64(CarLifePCMAccumulator.sampleRate))
             sink?(.music, item.0, ms)
             emittedFrames += Int64(CarLifePCMAccumulator.packetFrames)
@@ -285,6 +350,7 @@ final class CarLifeUSBAudioBridge {
         clockStart = nil
         emittedFrames = 0
         outQueue.removeAll(keepingCapacity: true)
+        alertCursor = 0
     }
 
     private func emit(_ packets: [(Data, Int64)]) {
