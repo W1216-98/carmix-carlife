@@ -55,6 +55,8 @@
 	</array>
 	<key>NSHotspotConfigurationUsageDescription</key>
 	<string>需要加入车机自己开启的 Wi-Fi 热点，才能和车机处在同一网络。</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>车机上的语音输入（微信发语音、Siri、通话）需要把 iPhone 麦克风的声音送回 CarPlay，否则对方听不到。</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>在本机接收 CarPlay 画面，并通过 USB 或 Wi-Fi 把它发送到车机；车机需要发现这台手机。</string>
 	<key>UIApplicationSceneManifest</key>

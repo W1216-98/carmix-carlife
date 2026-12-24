@@ -79,6 +79,13 @@ final class CarPlayMediaSession {
                           let bits = stream["audioFormat"] as? NSNumber else { throw ProtocolError.malformed(CWL("音频 SETUP 字段")) }
                     let format = try ReceiverAudioFormat(bits: bits.uint64Value)
                     let audioType = (stream["audioType"] as? String ?? "").lowercased()
+                    if type.intValue == 100 {
+                        // 微信发语音/通话时 iOS 会单独 SETUP 一条 type=100 流；
+                        // 只有它带了 dataPort 或 input 才说明 iPhone 想让本机（车机侧）上行麦克风。
+                        let inFlag = (stream["input"] as? Bool) == true
+                        let portNum = (stream["dataPort"] as? NSNumber)?.intValue ?? 0
+                        onLog?(CWL("语音流字段：type=100 audioType={1} input={2} dataPort={3}", [audioType, String(inFlag), String(portNum)]))
+                    }
                     let requestsMicrophone = type.intValue == 100 && ["telephony", "speechrecognition", "default"].contains(audioType)
                         && ((stream["input"] as? Bool) == true || (stream["dataPort"] as? NSNumber)?.intValue ?? 0 > 0)
                     let microphonePort = requestsMicrophone ? (stream["dataPort"] as? NSNumber).flatMap { UInt16(exactly: $0.intValue) }.flatMap { $0 > 0 ? $0 : nil } : nil

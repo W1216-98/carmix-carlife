@@ -14,6 +14,8 @@ struct HomeView: View {
     @State private var showOutputs = false
     @State private var showMirror = false
     @State private var alertText: String?
+    /// 开关点下去到真正连上之间有个空档，用它撑住开关，不然会自己弹回去。
+    @State private var connecting = false
 
     private var isLocal: Bool { store.target == .local }
     private var running: Bool {
@@ -90,6 +92,15 @@ struct HomeView: View {
                 Text(store.target.title)
                     .font(.footnote.weight(.medium))
                     .foregroundStyle(.secondary)
+                Button {
+                    refreshStatus()
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.footnote.weight(.semibold))
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(.secondary)
+                .accessibilityLabel("刷新启动状态")
             }
             Text(engine.phaseTitle)
                 .font(.footnote)
@@ -101,15 +112,6 @@ struct HomeView: View {
                          : engine.localAddress)
                 infoPair("网关", engine.gatewayAddress.isEmpty ? "—" : engine.gatewayAddress)
             }
-            Toggle(isOn: $engine.phoneActsAsHotspot) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("车机连我的热点").font(.subheadline.weight(.medium))
-                    Text("手机开个人热点、车机连它，手机不用连别人的 Wi-Fi")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-            }
-            .tint(.accentColor)
             if store.target == .browser {
                 HStack(spacing: 6) {
                     Image(systemName: "safari").font(.caption)
@@ -150,6 +152,25 @@ struct HomeView: View {
         .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+    }
+
+    private var connectionHint: String {
+        if connecting && !running { return "正在连接…" }
+        if running { return "已连接，关掉这个开关就断开" }
+        if engine.returnedToCarUI { return "画面已回到车机桌面，打开开关恢复投屏" }
+        return store.target.isReady ? "打开就开始连接" : "先切一个可用的输出"
+    }
+
+    private func refreshStatus() {
+        engine.refreshNetwork()
+        // 卡在「已激活但没画面」时，刷新这一下顺手把它重启，比来回开关更省事。
+        if engine.carPlay.isActive && !engine.carPlay.isReady {
+            engine.carPlay.stop()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
+                engine.startLocalCarPlay()
+            }
+            alertText = "资源已重新启动，看两秒后状态是否变成运行中"
+        }
     }
 
     private func infoPair(_ title: String, _ value: String) -> some View {
@@ -259,16 +280,24 @@ struct HomeView: View {
 
     private var controlBar: some View {
         VStack(spacing: 10) {
-            Button {
+            // 用户要求：这里不再是一个按钮，改成开关，避免反复点重复触发。
+            Toggle(isOn: Binding(get: { running || connecting }, set: { want in
+                if want == (running || connecting) { return }
+                connecting = want
                 toggle()
-            } label: {
-                Text(running ? "停止" : (engine.returnedToCarUI ? "恢复投屏" : "开始"))
-                    .font(.headline)
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 15)
-                    .foregroundStyle(.white)
-                    .background(running ? Color.red : Color.accentColor, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            })) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(store.target.isReady ? "连接" : "连接（该输出还没接通）")
+                        .font(.headline)
+                    Text(connectionHint)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
             }
+            .tint(running ? .green : .accentColor)
+            .padding(16)
+            .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .onChange(of: running) { _, _ in connecting = false }
             if !store.target.isReady {
                 Text("\(store.target.title) 输出还在接入中，当前版本请先用本机投屏或有线／无线 CarLife。")
                     .font(.caption)

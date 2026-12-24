@@ -154,8 +154,9 @@ final class ProbeModel: NSObject, ObservableObject {
     /// 而且 bridge 接口要等车机连上才出现，所以不能按「等不到 Wi-Fi 就超时」处理。
     @Published var phoneActsAsHotspot: Bool = false {
         didSet {
-            defaults.set(phoneActsAsHotspot, forKey: "carmix.phoneActsAsHotspot")
-            carPlay.hotspotMode = phoneActsAsHotspot
+            // 1.6.2 起按用户要求取消「手机开热点」这条路径：永远关闭，不再写盘、不再影响启动。
+            if phoneActsAsHotspot { phoneActsAsHotspot = false; return }
+            carPlay.hotspotMode = false
         }
     }
     @Published var strictWiredOnly = false {
@@ -326,7 +327,8 @@ final class ProbeModel: NSObject, ObservableObject {
         keepPhonePreview = defaults.object(forKey: "carmix.keepPhonePreview") as? Bool ?? true
         vehicleName = defaults.string(forKey: "carmix.vehicleName") ?? "CarMix"
         showVehicleButton = defaults.object(forKey: "carmix.showVehicleButton") as? Bool ?? true
-        phoneActsAsHotspot = defaults.object(forKey: "carmix.phoneActsAsHotspot") as? Bool ?? false
+        phoneActsAsHotspot = false
+        defaults.set(false, forKey: "carmix.phoneActsAsHotspot")
         strictWiredOnly = defaults.bool(forKey: "carmix.strictWiredOnly")
         if !defaults.bool(forKey: "performance.v094") {
             defaults.set(true, forKey: "economyMode"); defaults.set(false, forKey: "keepAwake")
