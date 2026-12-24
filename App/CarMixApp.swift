@@ -15,6 +15,10 @@ struct CarMixApp: App {
                 .environmentObject(display)
                 .environmentObject(vehicles)
                 .onAppear { engine.prepare() }
+                .onOpenURL { url in
+                    guard let command = CarLifeProjectionURL.parse(url) else { return }
+                    engine.handleProjectionRequest(command, source: "url")
+                }
         }
     }
 }

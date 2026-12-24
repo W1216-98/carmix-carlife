@@ -183,6 +183,12 @@ final class ProbeModel: NSObject, ObservableObject {
     /// The USB tethering listener observer, present only while wired mode runs both transports.
     private var listenerObserver: ProbeTransportObserver?
     private var accessoryWakeupObserver: NSObjectProtocol?
+    /// App Intents / Shortcuts commands arrive as notifications; keep the tokens so the
+    /// observers die with the model instead of piling up.
+    private var projectionRequestObservers: [NSObjectProtocol] = []
+    /// Last thing a Shortcut asked for, shown in the 自动连接 settings page so a test is visible
+    /// without digging into the log.
+    @Published var shortcutTestNote = ""
     private var projectionRetry: DispatchWorkItem?
     private var projectionRetryAttempt = 0
     private var lastProjectionTrigger = CarLifeProjectionTrigger.manual.rawValue
@@ -273,6 +279,8 @@ final class ProbeModel: NSObject, ObservableObject {
     private var hasSavedWiFiProfile: Bool {
         !hotspotSSID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
+    /// Read-only view for settings: 自动连接 only works once a Wi-Fi profile exists.
+    var wifiProfileReady: Bool { hasSavedWiFiProfile }
     private var declaredAccessoryProtocols: [String] {
         Bundle.main.object(forInfoDictionaryKey: "UISupportedExternalAccessoryProtocols") as? [String] ?? []
     }
@@ -386,6 +394,14 @@ final class ProbeModel: NSObject, ObservableObject {
             Task { @MainActor in self?.handleAccessoryConnected(note) }
         }
         #endif
+        // Shortcuts (and Siri) talk to the app through these three names while it is running;
+        // a cold launch is covered by the pending command consumed in prepare().
+        projectionRequestObservers = ProjectionIntentNotifications.all.map { name in
+            NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                guard let command = ProjectionIntentNotifications.command(for: name) else { return }
+                Task { @MainActor in self?.handleProjectionRequest(command, source: "intent") }
+            }
+        }
         #if DEBUG
         // Deterministic, stopped previews for simulator screenshots; absent from Release.
         if ProcessInfo.processInfo.arguments.contains("--preview-wired") { selection.select(.wired); autoStart = false }
@@ -520,6 +536,12 @@ final class ProbeModel: NSObject, ObservableObject {
 
         if !launchMarked { launchMarked = true; log("app_launch") }
         foreground = true
+        // A Shortcut that cold-launched the app left its command in UserDefaults before the
+        // views existed; consume it once here so it is not replayed on the next foreground.
+        if let pending = CarLifePendingProjectionCommand.take() {
+            log("projection_pending_consumed command=\(pending.rawValue)")
+            handleProjectionRequest(pending, source: "intent")
+        }
         refreshNetwork()
         wifiPath.start()
         carPlay.resume()
@@ -996,8 +1018,34 @@ final class ProbeModel: NSObject, ObservableObject {
         projectionRetryAttempt = 0
     }
 
-    private func handleAccessoryConnected(_ note: Notification) {
-        #if os(iOS)
+    /// One entry point for anything outside the UI that wants the projection to run: a Shortcut,
+    /// Siri, a `carmix://start` link, or the test button in the 自动连接 page.
+    func handleProjectionRequest(_ command: CarLifeProjectionCommand, source: String) {
+        log("projection_request command=\(command.rawValue) source=\(source) running=\(isRunning)")
+        switch command {
+        case .start:
+            if isRunning {
+                shortcutTestNote = "已在运行，忽略这次开始请求"
+                return
+            }
+            guard hasSavedWiFiProfile else {
+                shortcutTestNote = "还没保存车机 Wi-Fi，自动连接不会启动。先去「Wi-Fi 预设」保存一次。"
+                phaseTitle = "请先在设置中保存车机 Wi-Fi"
+                log("projection_request_blocked reason=no_wifi_profile source=\(source)")
+                return
+            }
+            shortcutTestNote = "已收到开始请求（\(source)），正在启动"
+            startProjection(trigger: source == "url" ? .url : .intent)
+        case .stop:
+            shortcutTestNote = "已收到停止请求（\(source)）"
+            stop()
+        case .diagnostics:
+            shortcutTestNote = "已收到诊断请求（\(source)），详情见运行日志"
+            refreshLogSnapshot()
+        }
+    }
+
+    private func handleAccessoryConnected(_ note: Notification) {        #if os(iOS)
         let declared = declaredAccessoryProtocols
         let reported = (note.userInfo?[EAAccessoryKey] as? EAAccessory)?.protocolStrings
             ?? EAAccessoryManager.shared().connectedAccessories.flatMap(\.protocolStrings)

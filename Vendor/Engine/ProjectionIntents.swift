@@ -13,6 +13,18 @@ enum ProjectionIntentNotifications {
         case .diagnostics: return diagnostics
         }
     }
+
+    /// Reverse lookup so the app can watch all three names and dispatch straight to the command.
+    static func command(for name: Notification.Name) -> CarLifeProjectionCommand? {
+        switch name {
+        case start: return .start
+        case stop: return .stop
+        case diagnostics: return .diagnostics
+        default: return nil
+        }
+    }
+
+    static var all: [Notification.Name] { [start, stop, diagnostics] }
 }
 
 /// App Intents run outside the SwiftUI view hierarchy. The pending UserDefaults value covers

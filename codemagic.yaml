@@ -6,8 +6,8 @@ workflows:
     environment:
       xcode: latest
       vars:
-        MARKETING_VERSION: "1.6.4"
-        CURRENT_PROJECT_VERSION: "51"
+        MARKETING_VERSION: "1.6.5"
+        CURRENT_PROJECT_VERSION: "52"
     scripts:
       - name: 生成 Xcode 工程
         script: |

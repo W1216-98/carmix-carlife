@@ -42,6 +42,7 @@
 			<key>CFBundleURLSchemes</key>
 			<array>
 				<string>carmix</string>
+				<string>xingge-carlife</string>
 			</array>
 		</dict>
 	</array>

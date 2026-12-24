@@ -34,6 +34,12 @@ struct SettingsView: View {
                     }
                 }
 
+                Section("自动连接") {
+                    NavigationLink { AutoConnectView() } label: {
+                        row("bolt.fill", .green, "快捷指令与自动启动", detail: engine.autoStartOnLaunch ? "开" : "关")
+                    }
+                }
+
                 Section("CarPlay") {
                     NavigationLink { PictureView() } label: {
                         row("rectangle.inset.filled", .green, "画面", detail: "跟随车机")
@@ -128,6 +134,97 @@ struct SettingsView: View {
 }
 
 // MARK: - 连接与输出
+
+struct AutoConnectView: View {
+    @EnvironmentObject private var engine: ProbeModel
+    @Environment(\.openURL) private var openURL
+    @State private var copied = false
+
+    private var presetTitle: String {
+        guard engine.wifiProfileReady else { return "未保存" }
+        return engine.hotspotSSID.isEmpty ? "已保存" : engine.hotspotSSID
+    }
+
+    var body: some View {
+        List {
+            Section {
+                Toggle(isOn: $engine.autoStartOnLaunch) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("打开 App 就自动连接")
+                        Text("App 一启动就直接进入投屏，不用再点开始")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                Toggle(isOn: $engine.autoStartOnAccessory) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("插上 USB 车机自动连接")
+                        Text("App 还在前台或后台运行时有效，被系统清掉就收不到通知")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                HStack {
+                    Text("车机 Wi-Fi 预设")
+                    Spacer()
+                    Text(presetTitle)
+                        .foregroundStyle(engine.wifiProfileReady ? Color.secondary : Color.red)
+                }
+            } header: {
+                Text("自动启动")
+            } footer: {
+                Text("两个开关都依赖“已保存的车机 Wi-Fi 预设”，没保存过就不会自动连。")
+            }
+
+            Section {
+                Text("1. 打开“快捷指令”App，新建一个快捷指令")
+                Text("2. 加动作“打开 URL”，填入 carmix://start")
+                Text("3. 进“自动化”，新建“连接车载蓝牙时”（或“充电器连接时”）")
+                Text("4. 选中刚建的快捷指令，关掉“运行前询问”")
+            } header: {
+                Text("四步配好，免手点")
+            } footer: {
+                Text("iOS 不允许第三方 App 被系统在插线那一刻静默拉起，快捷指令自动化是唯一能免手点的入口。也可以直接选动作“开始投屏”，那是本 App 提供的 App Intent。")
+            }
+
+            Section("现在试一下") {
+                Button {
+                    UIPasteboard.general.string = "carmix://start"
+                    copied = true
+                } label: {
+                    Label("复制链接 carmix://start", systemImage: "doc.on.doc")
+                }
+                Button {
+                    if let url = URL(string: "shortcuts://") { openURL(url) }
+                } label: {
+                    Label("打开快捷指令 App", systemImage: "square.stack.3d.up")
+                }
+                Button {
+                    engine.handleProjectionRequest(.start, source: "test")
+                } label: {
+                    Label("在这里试一次开始（不走快捷指令）", systemImage: "play.circle.fill")
+                }
+                Button(role: .destructive) {
+                    engine.handleProjectionRequest(.stop, source: "test")
+                } label: {
+                    Label("停止", systemImage: "stop.circle.fill")
+                }
+                if !engine.shortcutTestNote.isEmpty {
+                    Text(engine.shortcutTestNote)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+        .navigationTitle("快捷指令与自动启动")
+        .navigationBarTitleDisplayMode(.inline)
+        .alert("已复制", isPresented: $copied) {
+            Button("知道了", role: .cancel) {}
+        } message: {
+            Text("链接 carmix://start 已放进剪贴板。")
+        }
+    }
+}
 
 struct HelpView: View {
     var body: some View {

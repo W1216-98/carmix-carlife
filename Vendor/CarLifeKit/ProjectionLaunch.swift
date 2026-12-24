@@ -10,14 +10,19 @@ enum CarLifeProjectionCommand: String, CaseIterable, Equatable {
 /// Parses the small URL surface used by Shortcuts and other apps.
 ///
 /// Accepted forms:
-///   xingge-carlife://start
-///   xingge-carlife:///start
-///   xingge-carlife:start
+///   carmix://start
+///   carmix:///start
+///   carmix:start
+///
+/// `xingge-carlife` is still accepted so shortcuts built against older builds keep working;
+/// `carmix` is the scheme declared in Info.plist and the one shown in the settings page.
 enum CarLifeProjectionURL {
-    static let scheme = "xingge-carlife"
+    static let scheme = "carmix"
+    static let legacySchemes = ["xingge-carlife"]
+    static var acceptedSchemes: [String] { [scheme] + legacySchemes }
 
     static func parse(_ url: URL) -> CarLifeProjectionCommand? {
-        guard url.scheme?.lowercased() == scheme else { return nil }
+        guard let raw = url.scheme?.lowercased(), acceptedSchemes.contains(raw) else { return nil }
         let opaque = url.absoluteString
             .split(separator: ":", maxSplits: 1)
             .last
