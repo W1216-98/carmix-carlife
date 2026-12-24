@@ -20,6 +20,9 @@ final class CarLifeUSBAudioBridge {
         /// 手写重采样用：上一包最后一帧的左右声道，保证包与包之间插值连续，不出爆音。
         var lastLeft: Float = 0
         var lastRight: Float = 0
+        /// 导航播报时把音乐压下去用的增益，带 21ms 斜坡，避免爆音。
+        var targetGain: Float = 1
+        var lastGain: Float = 1
         init(_ descriptor: CarPlayPCMDescriptor, input: AVAudioFormat) throws {
             self.descriptor = descriptor
             guard let format = AVAudioFormat(commonFormat: .pcmFormatInt16,
@@ -55,6 +58,9 @@ final class CarLifeUSBAudioBridge {
     private var debugOut: Int64 = 0
     private var debugNs: Int64 = 0
     private var debugDrop: Int64 = 0
+    /// 导航/提示音（CarPlay type 101）最近一次到达的时刻；在此之前 music 走 duck 增益。
+    private var alertUntil: Double = 0
+    private var ducking = false
     private var sink: ((CarLifeAudioLane, Data?, UInt32) -> Void)?
     var onLog: ((String) -> Void)?
 
@@ -110,7 +116,21 @@ final class CarLifeUSBAudioBridge {
                     self.streams[descriptor.id] = stream
                     self.onLog?("usb_audio_stream type=\(descriptor.type) input=\(buffer.format.sampleRate)/\(buffer.format.channelCount) output=48000/2 format=s16le")
                 }
+                // CarPlay 导航播报走独立 type=101（Opus 48k 单声道）流，音乐走 type=102。
+                // 两路在 mixer 里采样级相加，导航一开口就和音乐同音量，听起来像抢通道。
+                // 这里按「101 有包」把音乐压到 30%，播报结束后 0.8 秒恢复，标准 ducking。
+                let nowUp = ProcessInfo.processInfo.systemUptime
+                let isAlert = descriptor.type == 101 || descriptor.audioType.contains("alert") || descriptor.audioType.contains("speech")
+                let isMedia = descriptor.type == 102 || descriptor.audioType.contains("media")
+                let shouldDuck = isMedia && nowUp < self.alertUntil
+                stream.targetGain = shouldDuck ? 0.30 : 1.0
+                if shouldDuck != self.ducking {
+                    self.ducking = shouldDuck
+                    self.onLog?(shouldDuck ? "audio_duck on gain=0.30（导航播报，音乐压低）" : "audio_duck off gain=1.00")
+                }
                 guard let data = self.resample48Stereo16(buffer, through: stream) else { return }
+                // 只有 101 流里真有声音（峰值 > 500）才算播报，避免它空转的静音包把音乐一直压着。
+                if isAlert, Self.peak(data) > 500 { self.alertUntil = nowUp + 0.8 }
                 if self.startMicros == nil { self.startMicros = timestampMicros }
                 let frames48 = data.count / (CarLifePCMAccumulator.channels * 2)
                 self.debugIn += Int64(buffer.frameLength); self.debugOut += Int64(frames48)
@@ -138,6 +158,15 @@ final class CarLifeUSBAudioBridge {
     /// 之前用 AVAudioConverter 一次 convert：它报 inputRanDry 时只吐出半包（约 557/1115 帧），
     /// Logger 实测 43 包/秒只发出 23 块/秒（应 47 块），声音被拉长一倍、越走越不同步、车机欠载卡顿。
     /// 现在改成手写线性插值：每包严格出 round(1024×48000/44100)=1115 帧，跨包用上一包末帧衔接。
+    private static func peak(_ data: Data) -> Int {
+        data.withUnsafeBytes { raw in
+            let p = raw.bindMemory(to: Int16.self)
+            var m = 0
+            for v in p { let a = abs(Int(v)); if a > m { m = a } }
+            return m
+        }
+    }
+
     private func resample48Stereo16(_ buffer: AVAudioPCMBuffer, through stream: Stream) -> Data? {
         let inFrames = Int(buffer.frameLength)
         guard inFrames > 0 else { return nil }
@@ -187,6 +216,10 @@ final class CarLifeUSBAudioBridge {
             wrote = true
         }
         guard wrote else { return nil }
+        if inCh == 1 {
+            // 导航播报是单声道，不补齐就只从左喇叭出，右声道静音。
+            for f in 0...inFrames { work[f * 2 + 1] = work[f * 2] }
+        }
         stream.lastLeft = work[inFrames * 2]
         stream.lastRight = work[inFrames * 2 + 1]
         let ratio = inRate / Double(CarLifePCMAccumulator.sampleRate)
@@ -194,8 +227,12 @@ final class CarLifeUSBAudioBridge {
         // 之前逐字节 append（每包 2230 次），47 包/秒下把处理线程拖死，
         // pending 上限一超就开始丢包 —— 实测只剩 17 包/秒进桥，声音又卡又拖。改成一次成型。
         var pcm = [Int16](repeating: 0, count: outFrames * 2)
+        let gFrom = stream.lastGain
+        let gTo = stream.targetGain
+        let gStep = (gTo - gFrom) / Float(max(1, outFrames))
         work.withUnsafeBufferPointer { w in
             pcm.withUnsafeMutableBufferPointer { dst in
+                var g = gFrom
                 for n in 0..<outFrames {
                     let pos = 1.0 + Double(n) * ratio
                     var i = Int(pos)
@@ -205,13 +242,15 @@ final class CarLifeUSBAudioBridge {
                     let j = min(i + 1, inFrames)
                     let a0 = w[i * 2], b0 = w[j * 2]
                     let a1 = w[i * 2 + 1], b1 = w[j * 2 + 1]
-                    let v0 = a0 + (b0 - a0) * frac
-                    let v1 = a1 + (b1 - a1) * frac
+                    let v0 = (a0 + (b0 - a0) * frac) * g
+                    let v1 = (a1 + (b1 - a1) * frac) * g
                     dst[n * 2] = Int16(max(-32768, min(32767, v0 * 32767)))
                     dst[n * 2 + 1] = Int16(max(-32768, min(32767, v1 * 32767)))
+                    g += gStep
                 }
             }
         }
+        stream.lastGain = gTo
         return pcm.withUnsafeBufferPointer { Data(buffer: $0) }
     }
 
@@ -222,13 +261,13 @@ final class CarLifeUSBAudioBridge {
         if clockStart == nil { clockStart = now; emittedFrames = 0 }
         // 起播先垫 3 块（64ms），之后按真实时间放行。
         if !primed48 {
-            guard outQueue.count >= 3 else { return }
+            guard outQueue.count >= 2 else { return }
             primed48 = true
             emittedFrames = 0
             clockStart = now
         }
         var allowed = Int64(max(0, now - (clockStart ?? now)) * Double(CarLifePCMAccumulator.sampleRate))
-            + Int64(CarLifePCMAccumulator.packetFrames * 3)
+            + Int64(CarLifePCMAccumulator.packetFrames * 2)
         // 队列堆到 8 块（170ms）说明我们已经落后，直接快发回到 4 块，不然延迟只会越滚越大。
         if outQueue.count > 8 {
             allowed = max(allowed, emittedFrames + Int64((outQueue.count - 4) * CarLifePCMAccumulator.packetFrames))

@@ -6,11 +6,11 @@ on:
       marketing_version:
         description: "MARKETING_VERSION"
         required: false
-        default: "1.5.39"
+        default: "1.5.40"
       build_number:
         description: "CURRENT_PROJECT_VERSION"
         required: false
-        default: "45"
+        default: "46"
 
 jobs:
   build:
