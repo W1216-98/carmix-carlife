@@ -116,20 +116,43 @@ final class CarLifeUSBAudioBridge {
         }
     }
 
+    /// 44.1k AAC 解出来的 PCM 要转成 48k 双声道 Int16。
+    /// 以前只调一次 convert：converter 报 inputRanDry 时往往只转出了一半帧（512/1115），
+    /// 我们把这个半截当整包用，于是每秒只凑出 23 块（应 47 块），车机永远欠载、一卡一卡。
+    /// 现在一直循环到 converter 把这一包榨干为止，再把各段拼成完整一包。
     private func convert(_ buffer: AVAudioPCMBuffer, through stream: Stream) throws -> AVAudioPCMBuffer {
         guard let converter = stream.converter else { return buffer }
         let capacity = AVAudioFrameCount(ceil(Double(buffer.frameLength) *
-            stream.output.sampleRate / buffer.format.sampleRate) + 64)
+            stream.output.sampleRate / buffer.format.sampleRate) + 256)
         guard let out = AVAudioPCMBuffer(pcmFormat: stream.output, frameCapacity: capacity) else {
             throw ProtocolError.malformed("USB PCM output buffer")
         }
+        let target = UnsafeMutableAudioBufferListPointer(out.mutableAudioBufferList)
+        let bytesPerFrame = Int(stream.output.streamDescription.pointee.mBytesPerFrame)
         var supplied = false
-        var error: NSError?
-        let status = converter.convert(to: out, error: &error) { _, state in
-            if supplied { state.pointee = .noDataNow; return nil }
-            supplied = true; state.pointee = .haveData; return buffer
+        var total: AVAudioFrameCount = 0
+        var guardCount = 0
+        while total < capacity, guardCount < 16 {
+            guardCount += 1
+            guard let chunk = AVAudioPCMBuffer(pcmFormat: stream.output, frameCapacity: capacity - total) else { break }
+            var error: NSError?
+            let status = converter.convert(to: chunk, error: &error) { _, state in
+                if supplied { state.pointee = .noDataNow; return nil }
+                supplied = true; state.pointee = .haveData; return buffer
+            }
+            if status == .error { throw error ?? ProtocolError.malformed("USB PCM conversion") }
+            let produced = Int(chunk.frameLength)
+            if produced > 0 {
+                let source = UnsafeMutableAudioBufferListPointer(chunk.mutableAudioBufferList)
+                if let src = source[0].mData, let dst = target[0].mData {
+                    memcpy(dst.advanced(by: Int(total) * bytesPerFrame), src, produced * bytesPerFrame)
+                }
+                total += chunk.frameLength
+            }
+            if produced == 0, status == .inputRanDry { break }
+            if status == .inputRanDry, produced == 0 { break }
         }
-        guard status != .error else { throw error ?? ProtocolError.malformed("USB PCM conversion") }
+        out.frameLength = total
         return out
     }
 
