@@ -41,6 +41,11 @@ final class CarLifeUSBAudioBridge {
     /// 批量解码后一个 7168 帧的块带的是它末尾的时间戳，换算成帧位置会比上一块末尾还早，
     /// 累加器把整块当“过期”扔掉，听感就是一顿一顿。累计帧永远接在上一块后面，不会重叠也不会丢。
     private var nextFrame: Int64 = 0
+    /// CarMix 加的：解出来的 PCM 不再“有多少发多少”，先攒 3 块（约 64ms）再用定时器匀速发，
+    /// 否则每个包一到就发一块，Wi-Fi 一抖车机就欠载，听感是一卡一卡。
+    private var outQueue: [(Data, Int64)] = []
+    private var ticker: DispatchSourceTimer?
+    private var primed48 = false
     private var timer: DispatchSourceTimer?
     private var sink: ((CarLifeAudioLane, Data?, UInt32) -> Void)?
     var onLog: ((String) -> Void)?
@@ -69,7 +74,7 @@ final class CarLifeUSBAudioBridge {
     private func clear() {
         if let packet = mixer.finish() { emit([packet]) }
         mixer.reset()
-        streams.removeAll(); ended.removeAll(); startMicros = nil; nextFrame = 0
+        streams.removeAll(); ended.removeAll(); startMicros = nil; nextFrame = 0; stopTicker()
         timer?.setEventHandler {}
         timer?.cancel(); timer = nil
         if !streams.isEmpty || sink != nil { sink?(.music, nil, 0) }
@@ -99,7 +104,10 @@ final class CarLifeUSBAudioBridge {
                 self.mixer.add(data, atFrame: self.nextFrame, boost: descriptor.type == 100)
                 self.nextFrame += Int64(frames48)
                 stream.lastAt = ProcessInfo.processInfo.systemUptime
-                self.emit(self.mixer.drain())
+                self.outQueue.append(contentsOf: self.mixer.drain())
+                // 积压太多说明下游跟不上，丢掉旧的保住实时性。
+                if self.outQueue.count > 24 { self.outQueue.removeFirst(self.outQueue.count - 6) }
+                self.startTicker()
             } catch {
                 self.onLog?("usb_audio_error \(error.localizedDescription)")
                 self.endOnQueue(descriptor.id, epoch: epoch)
@@ -157,6 +165,38 @@ final class CarLifeUSBAudioBridge {
         return data
     }
 
+    private func startTicker() {
+        guard ticker == nil else { return }
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        // 1024 帧 @48kHz = 21.33ms，一块一拍。
+        timer.schedule(deadline: .now() + 0.0213, repeating: 0.02133, leeway: .milliseconds(2))
+        timer.setEventHandler { [weak self] in self?.tick() }
+        timer.resume()
+        ticker = timer
+    }
+
+    private func stopTicker() {
+        ticker?.setEventHandler {}
+        ticker?.cancel(); ticker = nil
+        primed48 = false
+        outQueue.removeAll(keepingCapacity: true)
+    }
+
+    private func tick() {
+        guard !outQueue.isEmpty else { return }
+        if !primed48 {
+            guard outQueue.count >= 3 else { return }
+            primed48 = true
+        }
+        // 积压时一次追两块，避免延迟越拖越大。
+        let take = outQueue.count > 6 ? 2 : 1
+        for _ in 0..<min(take, outQueue.count) {
+            let item = outQueue.removeFirst()
+            let ms = UInt32(max(0, item.1) * 1000 / Int64(CarLifePCMAccumulator.sampleRate))
+            sink?(.music, item.0, ms)
+        }
+    }
+
     private func emit(_ packets: [(Data, Int64)]) {
         for (data, frame) in packets {
             let ms = UInt32(max(0, frame) * 1000 / Int64(CarLifePCMAccumulator.sampleRate))
@@ -178,7 +218,7 @@ final class CarLifeUSBAudioBridge {
         guard streams.isEmpty else { return }
         if let packet = mixer.finish() { emit([packet]) }
         mixer.reset()
-        startMicros = nil; nextFrame = 0
+        startMicros = nil; nextFrame = 0; stopTicker()
         sink?(.music, nil, 0)
     }
 
@@ -191,7 +231,7 @@ final class CarLifeUSBAudioBridge {
         for id in expired { streams.removeValue(forKey: id) }
         guard streams.isEmpty else { return }
         if let packet = mixer.finish() { emit([packet]) }
-        mixer.reset(); startMicros = nil; nextFrame = 0
+        mixer.reset(); startMicros = nil; nextFrame = 0; stopTicker()
         sink?(.music, nil, 0)
     }
 
