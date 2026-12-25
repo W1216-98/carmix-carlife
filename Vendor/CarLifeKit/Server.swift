@@ -179,6 +179,27 @@ final class CarLifeServer: CarLifeSessionHost {
 
     /// CarMix 加的：只断开当前车机会话、保留监听，用于“回原厂桌面”后再让车机自己连回来，
     /// 比把整个服务关掉再重建快，也不会因为重新 bind 失败而彻底连不上。
+    /// 让车机回到自己的桌面，但保留这条会话（不 close、不丢 peer）。
+    func notifyCarBackground() {
+        queue.async { [weak self] in
+            guard let self else { return }
+            guard self.running, let session = self.session else {
+                self.log("car_background_skipped reason=no_session")
+                return
+            }
+            session.notifyBackgroundToCar()
+        }
+    }
+
+    /// 回到车机上的 CarLife 画面时，重新宣告前台。
+    func notifyCarForeground() {
+        queue.async { [weak self] in
+            guard let self else { return }
+            guard self.running, let session = self.session else { return }
+            session.notifyForegroundToCar()
+        }
+    }
+
     func dropSession(cause: String) {
         queue.async { [weak self] in
             guard let self, self.running, let session = self.session else { return }

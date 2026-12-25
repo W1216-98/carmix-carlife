@@ -31,6 +31,8 @@ final class LocalCarPlaySource: ObservableObject {
     var vehicleButtonVisible = true
     /// 驾驶位：false 左舵，true 右舵。
     var rightHandDrive = false
+    /// CarPlay 界面缩放：屏幕物理宽度毫米数。0 = 用默认 200 mm。
+    var iconPhysicalMM = 0
     /// 用户选的 CarPlay 渲染尺寸与帧率上限。0 = 用默认 1280x720 / 30fps。
     /// 以前这里永远是 1280x720，「显示」里的分辨率只作用于编码缩放——
     /// 于是选 1920x1080 等于把小图放大，既糊又费带宽。现在直接把用户的选择告诉 iOS。
@@ -147,6 +149,7 @@ final class LocalCarPlaySource: ObservableObject {
             // CarPlay 首页左上角那个空格就是车辆按钮位：没图标时它是个灰色空框。
             // 有用户自选图标就用它，没有就用 App 自己的图标，点了由下面 requestCarUI 回退到车机界面。
             config.rightHandDrive = rightHandDrive
+            if iconPhysicalMM > 0 { config.widthPhysicalMM = iconPhysicalMM }
             if vehicleButtonVisible {
                 if let icon = try? Data(contentsOf: Self.vehicleIconURL), !icon.isEmpty {
                     config.oemIconPNG = icon

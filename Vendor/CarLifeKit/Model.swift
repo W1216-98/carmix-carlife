@@ -60,6 +60,9 @@ struct CarLifeConfig: Equatable {
     /// 「屏幕方向」选了竖屏：自动档把对端画布转 90°，给竖屏车机用。
     var preferPortrait = false
     var fps = 30
+    /// 用户在「显示 → 帧率上限」里手动设的值。>0 时按它出帧，不再被对端上报的 fps 压回去；
+    /// 0 = 自动，取对端上报值与 `fps` 的较小者。
+    var forcedFPS = 0
     /// The head unit connects to these seven ports, one per CarLife channel.
     var ports = [7240, 8240, 9240, 9241, 9242, 9340, 9440]
     /// `CONNECT_TYPE` reported at 98380: 2 for the USB accessory stream, 5 for Wi-Fi.

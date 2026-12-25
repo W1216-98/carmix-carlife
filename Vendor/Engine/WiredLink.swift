@@ -50,6 +50,8 @@ final class CarLifeWiredLink: NSObject, StreamDelegate, CarLifeSessionHost {
     /// 「显示」里手动设的输出尺寸；nil 表示自动跟随车机上报。由 ProbeModel 每次启动前写入。
     var preferredOutput: (width: Int, height: Int)?
     var preferPortrait = false
+    /// 「显示 → 帧率上限」手动值；0 = 自动，听对端。
+    var preferredFPS = 0
     private var startedAt: Double = 0
     private var firstReadHeader = ""
     private var scanFingerprint = ""
@@ -206,6 +208,8 @@ final class CarLifeWiredLink: NSObject, StreamDelegate, CarLifeSessionHost {
         config.preferredOutputWidth = preferredOutput?.width
         config.preferredOutputHeight = preferredOutput?.height
         config.preferPortrait = preferPortrait
+        config.forcedFPS = preferredFPS
+        if preferredFPS > 0 { config.fps = preferredFPS }
         var deviceInfo = CarLifeDeviceInfo()
         deviceInfo.model = UIDevice.current.model
         var machine = utsname()
@@ -459,6 +463,20 @@ final class CarLifeWiredLink: NSObject, StreamDelegate, CarLifeSessionHost {
         delegate?.serverDidNegotiate(width: width, height: height, fps: fps,
                                      frameWidth: frameWidth, frameHeight: frameHeight)
     }
+    /// 车辆按钮回桌面：让车机 CarLife 退回自己的桌面，会话保留。
+    func notifyCarBackground() {
+        if let carlife {
+            carlife.notifyBackgroundToCar()
+        } else {
+            log("wired_car_background skipped reason=no_carlife_session")
+        }
+    }
+
+    /// 回到车机上的 CarLife 画面：重新宣告前台。
+    func notifyCarForeground() {
+        carlife?.notifyForegroundToCar()
+    }
+
     func sessionRequestsKeyframe() { delegate?.serverRequestsKeyframe() }
     func sessionDidTouch(_ event: CarLifeTouchEvent) { delegate?.serverDidTouch(event) }
     func sessionDidReceiveFeatures(_ features: [CarLifeReceiverFeature]) { delegate?.serverDidReceiveFeatures(features) }

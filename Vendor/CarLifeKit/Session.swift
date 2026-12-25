@@ -187,6 +187,24 @@ final class CarLifeSession {
 
     func ownsChannel(_ channel: Int) -> Bool { channels[channel] != nil }
 
+    /// 车辆按钮「回车机桌面」：告诉车机「手机端退到后台」，让车机上的 CarLife 退回它自己的桌面，
+    /// 但这条会话完全保留 —— 不关 socket、不重置协议状态、心跳继续，回来只需重推画面。
+    /// 65562 = 0x1001A，和启动时发的前台通知 65563(0x1001B) 成对。
+    @discardableResult
+    func notifyBackgroundToCar() -> Bool {
+        let ok = send(1, 65562)
+        diagnostic("car_background_notice sent=\(ok) id=65562 session_kept=true")
+        return ok
+    }
+
+    /// 从「已退到后台」回到前台：告诉车机可以继续收画面。
+    @discardableResult
+    func notifyForegroundToCar() -> Bool {
+        let ok = send(1, 65563)
+        diagnostic("car_foreground_notice sent=\(ok) id=65563")
+        return ok
+    }
+
     func close(cause: String = "local_close") {
         guard isActive else { return }
         isActive = false
@@ -575,7 +593,14 @@ final class CarLifeSession {
         frameWidth = width
         frameHeight = height
         let requestedFps = payload.number(3).map(Int.init) ?? 0
-        fps = requestedFps > 0 ? min(max(requestedFps, 1), config.fps) : config.fps
+        if config.forcedFPS > 0 {
+            // 手动设了帧率上限就按它出帧：对端（安卓车机端 / 真车机）通常只报 30，
+            // 之前会被 min() 压回 30，所以「选 60 没变化」。这里以用户设置为准。
+            fps = config.forcedFPS
+            diagnostic("fps_manual requested=\(requestedFps) used=\(fps) source=user")
+        } else {
+            fps = requestedFps > 0 ? min(max(requestedFps, 1), config.fps) : config.fps
+        }
         encoderChannel = message.channel
         diagnostic("video_negotiated requested=\(requestedWidth)x\(requestedHeight) selected=\(width)x\(height) fps=\(fps)")
         stage("video_negotiated")

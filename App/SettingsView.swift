@@ -80,6 +80,9 @@ struct SettingsView: View {
                     NavigationLink { AuthorView() } label: {
                         row("heart.fill", .red, "关注作者", detail: "仓库")
                     }
+                    NavigationLink { CoffeeView() } label: {
+                        row("cup.and.saucer.fill", .orange, "请我喝杯咖啡", detail: nil)
+                    }
                     NavigationLink { DiagnosticsView() } label: {
                         row("stethoscope", .mint, "诊断与实验", detail: nil)
                     }
@@ -502,6 +505,16 @@ struct PictureView: View {
                 NavigationLink("无线车机") { PresetDetailView(kind: .wireless) }
             }
             Section {
+                Picker("CarPlay 图标大小", selection: $engine.carPlayIconMM) {
+                    ForEach(ProbeModel.iconMMChoices, id: \.mm) { item in
+                        Text(item.mm == 0 ? item.label : "\(item.label)（\(item.mm) mm）").tag(item.mm)
+                    }
+                }
+                .pickerStyle(.menu)
+            } footer: {
+                Text("CarPlay 按屏幕物理尺寸决定图标和文字多大，这个值真实下发到 display.widthPhysical：数字越小，图标和文字显示得越大。「自动」= 200 mm，和之前一样。改完重新开始一次投屏生效。")
+            }
+            Section {
                 Picker("本机预览圆角", selection: $corner) {
                     Text("圆角").tag("圆角")
                     Text("直角").tag("直角")
@@ -808,6 +821,12 @@ struct VehicleButtonsView: View {
                 Toggle(isOn: $engine.showVehicleButton) {
                     Label("显示车辆按钮", systemImage: "car.fill")
                 }
+                Picker("点车辆图标", selection: $engine.returnCarUIKeepsSession) {
+                    Text("回到车机桌面（连接不断）").tag(true)
+                    Text("回到车机桌面并断开").tag(false)
+                }
+                .pickerStyle(.inline)
+                .labelsHidden()
                 LabeledContent {
                     Text(iconName.isEmpty ? "默认" : "自定义")
                 } label: {
@@ -839,7 +858,7 @@ struct VehicleButtonsView: View {
             } header: {
                 Text("方向盘与导航")
             } footer: {
-                Text("图标会居中裁成正方形，下次启动 CarPlay 时生效。")
+                Text("图标会居中裁成 192 的正方形，下次启动 CarPlay 时生效。「回到车机桌面（连接不断）」会通知车机退回自己的桌面，CarPlay 和 CarLife 会话都保留，回来只要重推画面。")
             }
         }
         .navigationTitle("车辆名称与按钮")

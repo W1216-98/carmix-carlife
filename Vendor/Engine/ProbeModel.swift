@@ -313,6 +313,22 @@ final class ProbeModel: NSObject, ObservableObject {
             carPlay.vehicleButtonVisible = showVehicleButton
         }
     }
+    /// 车辆按钮回桌面时是否保持 CarLife 会话（默认保留，不断连）。
+    @Published var returnCarUIKeepsSession = true {
+        didSet { defaults.set(returnCarUIKeepsSession, forKey: "carmix.returnCarUI.keepSession") }
+    }
+    /// CarPlay 界面缩放：用屏幕物理宽度（mm）控制，数字越小图标和文字显示越大。
+    /// 0 = 自动（200 mm，和之前一致）。这个值真实下发到 CarPlay 的 display.widthPhysical。
+    @Published var carPlayIconMM = 0 {
+        didSet {
+            defaults.set(carPlayIconMM, forKey: "carmix.carplay.iconMM")
+            carPlay.iconPhysicalMM = carPlayIconMM
+            if isRunning { log("carplay_icon_mm value=\(carPlayIconMM)（重新开始投屏后生效）") }
+        }
+    }
+    static let iconMMChoices: [(label: String, mm: Int)] = [
+        ("自动（标准）", 0), ("大图标", 150), ("标准", 200), ("小图标", 250)
+    ]
     /// 驾驶位：左舵（默认）/ 右舵。真实下发给 CarPlay 的 rightHandDrive。
     @Published var rightHandDrive: Bool = false {
         didSet {
@@ -405,6 +421,10 @@ final class ProbeModel: NSObject, ObservableObject {
         vehicleName = defaults.string(forKey: "carmix.vehicleName") ?? "CarMix"
         showVehicleButton = defaults.object(forKey: "carmix.showVehicleButton") as? Bool ?? true
         rightHandDrive = defaults.bool(forKey: "carmix.rightHandDrive")
+        carPlayIconMM = defaults.integer(forKey: "carmix.carplay.iconMM")
+        if defaults.object(forKey: "carmix.returnCarUI.keepSession") != nil {
+            returnCarUIKeepsSession = defaults.bool(forKey: "carmix.returnCarUI.keepSession")
+        }
         phoneActsAsHotspot = false
         defaults.set(false, forKey: "carmix.phoneActsAsHotspot")
         strictWiredOnly = defaults.bool(forKey: "carmix.strictWiredOnly")
@@ -503,8 +523,11 @@ final class ProbeModel: NSObject, ObservableObject {
         }
         carPlay.onRequestCarUI = { [weak self] in
             Task { @MainActor in
-                // 用户要求：这个图标先别管，点了不要有任何反应，等音频调顺了再做。
-                self?.log("car_ui_ignored 车辆图标已暂停响应（先不动投屏）")
+                guard let self else { return }
+                // iOS 点了 CarPlay 首页那颗车辆图标（requestUI）：回车机自己的桌面，
+                // 但默认不断开——只停推流并通知车机退到后台。
+                self.log("car_ui_tapped 车辆图标被点击")
+                self.returnToCarUI()
             }
         }
         carPlay.onRouteChanged = { [weak self] state in
@@ -719,6 +742,7 @@ final class ProbeModel: NSObject, ObservableObject {
                 link.preferredOutput = outputWidthOverride > 0 && outputHeightOverride > 0
                     ? (outputWidthOverride, outputHeightOverride) : nil
                 link.preferPortrait = displayOrientationIsPortrait
+                link.preferredFPS = outputFrameCap
                 link.delegate = accessoryObserver
                 wired = link
                 carPlay.audioBridge.setSink { [weak link] lane, bytes, stamp in
@@ -744,6 +768,8 @@ final class ProbeModel: NSObject, ObservableObject {
                     config.preferredOutputWidth = outputWidthOverride > 0 ? outputWidthOverride : nil
                     config.preferredOutputHeight = outputHeightOverride > 0 ? outputHeightOverride : nil
                     config.preferPortrait = displayOrientationIsPortrait
+                    config.forcedFPS = outputFrameCap
+                    config.fps = outputFrameCap > 0 ? outputFrameCap : config.fps
                     #if DEBUG
                     config.forceNativeV2 = forceNativeV2
                     #endif
@@ -768,6 +794,8 @@ final class ProbeModel: NSObject, ObservableObject {
                 config.preferredOutputWidth = outputWidthOverride > 0 ? outputWidthOverride : nil
                 config.preferredOutputHeight = outputHeightOverride > 0 ? outputHeightOverride : nil
                 config.preferPortrait = displayOrientationIsPortrait
+                config.forcedFPS = outputFrameCap
+                config.fps = outputFrameCap > 0 ? outputFrameCap : config.fps
                 #if DEBUG
                 config.forceNativeV2 = forceNativeV2
                 #endif
@@ -1207,16 +1235,24 @@ final class ProbeModel: NSObject, ObservableObject {
     /// CarPlay 首页车辆按钮：只停 CarLife 投屏，让车机回到自己的桌面；
     /// CarPlay 会话照常连着，所以这不是断开连接，随时可以恢复推画面。
     func returnToCarUI() {
-        // 用户要的是“真的回车机”，不是冻在最后一帧。
-        // 车机前台就是 CarLife 这个 App，所以必须让这条会话结束，车机才会露出自己的桌面；
-        // 但 iPhone 这边的 CarPlay 会话和 7240 监听全部留着，车机上点 CarLife 图标就能马上连回来。
+        // 点 CarPlay 首页的车辆图标 = 「回车机自己的桌面」，但连接不能断。
+        // 做法：不再推画面 + 给车机发「手机端退到后台」，车机上的 CarLife 会退回自己的桌面，
+        // 这条 CarLife 会话和 CarPlay 会话都原样保留（心跳不断、端口不断），回来只需重推画面。
         returnedToCarUI = true
         stopVideo()
         carPlay.audioBridge.setSink(nil)
-        server?.dropSession(cause: "return_to_car_ui")
-        status = CarLifeStatus(state: .closed)
-        phaseTitle = "已回到车机桌面：CarPlay 与监听都在，车机上点 CarLife 图标即可回来"
-        log("car_ui_return 停画面并结束当前会话（保留 CarPlay 与监听）")
+        if returnCarUIKeepsSession {
+            server?.notifyCarBackground()
+            wired?.notifyCarBackground()
+            phaseTitle = "已回到车机桌面：连接保持，车机上点 CarLife 图标立刻回来"
+            log("car_ui_return mode=keep_session background_notice=true 停画面不断连")
+        } else {
+            server?.dropSession(cause: "return_to_car_ui")
+            wired?.notifyCarBackground()
+            status = CarLifeStatus(state: .closed)
+            phaseTitle = "已回到车机桌面：CarPlay 与监听都在，车机上点 CarLife 图标即可回来"
+            log("car_ui_return mode=drop_session 停画面并结束当前会话（保留 CarPlay 与监听）")
+        }
     }
 
     /// 从车机桌面回到 CarPlay 画面：复用原有监听，等车机再次回连。
@@ -1225,6 +1261,15 @@ final class ProbeModel: NSObject, ObservableObject {
         returnedToCarUI = false
         guard carPlay.isReady else {
             phaseTitle = "CarPlay 画面还没就绪，请点「开始」重新建立"; return
+        }
+        if returnCarUIKeepsSession, isRunning, carPlay.isReady {
+            // 会话没断：直接重推画面，车机那边是同一个连接，不用重连。
+            server?.notifyCarForeground()
+            wired?.notifyCarForeground()
+            startEncoding()
+            phaseTitle = "已回到 CarPlay 画面（连接一直没断）"
+            log("car_ui_resume mode=keep_session 直接重推画面")
+            return
         }
         if server != nil || wired != nil {
             // 监听还在，车机重连上来就会自动接上，不重建服务。
@@ -1463,12 +1508,14 @@ final class ProbeModel: NSObject, ObservableObject {
         // 车辆按钮、驾驶位：存储属性默认值不会触发 didSet，启动前先同步一次。
         carPlay.vehicleButtonVisible = showVehicleButton
         carPlay.rightHandDrive = rightHandDrive
+        carPlay.iconPhysicalMM = carPlayIconMM
         if outputWidthOverride > 0 || outputHeightOverride > 0 || outputFrameCap > 0 {
             log("carplay_geometry_pending size=\(outputWidthOverride)x\(outputHeightOverride) fps=\(outputFrameCap)（下次开始投屏按此渲染）")
         }
     }
 
     func applyVideoPreferences() {
+        wired?.preferredFPS = outputFrameCap
         syncCarPlayGeometry()
         guard isRunning, carPlay.isReady, width > 0, height > 0 else { return }
         startEncoding()
