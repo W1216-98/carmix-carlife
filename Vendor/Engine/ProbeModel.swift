@@ -339,11 +339,11 @@ final class ProbeModel: NSObject, ObservableObject {
     /// 点车辆图标时额外发给车机的候选「回桌面」消息号（0 = 只发通道 2 STOP）。
     /// CarMode 那个 receiver_home 是它自己 Rust 库的私有消息，号查不到明文，
     /// 这里把候选号列出来逐个试，找到车机真认的那一个再固化。
-    @Published var homeProbeID = 65569 {
+    @Published var homeProbeID = 0 {
         didSet { defaults.set(homeProbeID, forKey: "carmix.homeProbe.id") }
     }
     let homeProbeChoices: [(String, Int)] = [
-        ("不发（只等 1.5 秒兜底 STOP）", 0),
+        ("什么都不发（画面与声音完全保持）", 0),
         ("0x10020（65568）", 65568),
         ("0x10021（65569）", 65569),
         ("0x10026（65574）", 65574),
@@ -471,7 +471,9 @@ final class ProbeModel: NSObject, ObservableObject {
         rightHandDrive = defaults.bool(forKey: "carmix.rightHandDrive")
         carPlayIconMM = defaults.integer(forKey: "carmix.carplay.iconMM")
         // 65569（0x10021）已实测能让车机退回它自己的 Android 桌面，作为默认固化值。
-        homeProbeID = (defaults.object(forKey: "carmix.homeProbe.id") as? Int) ?? 65569
+        // 默认 0 = 什么都不发。65569 会让车机 video_stopped，然后 6 秒后 peer_closed 整条断掉，
+        // 用户实测就是「点返回，音乐全断、手机显示画面已暂停」。默认值改成保持原样。
+        homeProbeID = (defaults.object(forKey: "carmix.homeProbe.id") as? Int) ?? 0
         if defaults.object(forKey: "carmix.returnCarUI.keepSession") != nil {
             returnCarUIKeepsSession = defaults.bool(forKey: "carmix.returnCarUI.keepSession")
         }
@@ -1436,6 +1438,15 @@ final class ProbeModel: NSObject, ObservableObject {
     /// CarPlay 会话照常连着，所以这不是断开连接，随时可以恢复推画面。
     func returnToCarUI() {
         returnedToCarUI = true
+        // 用户要「一点都别变」：不发任何消息、不停视频，会话/画面/声音/导航全部原样。
+        // 以前这里发 probe 65569，车机回 video_stopped，紧接着 6 秒 peer_closed 整条断掉，
+        // 表现就是「点返回，音乐全断、手机显示画面已暂停」。
+        if returnCarUIKeepsSession && homeProbeID == 0 {
+            phaseTitle = "画面和声音一直保持（车辆图标不改动任何东西）"
+            discovery = "会话保持 · 画面 / 声音 / 导航都在"
+            log("car_ui_return mode=hold 不发消息、不停视频，一切保持")
+            return
+        }
         stopVideo()
         actualFPS = 0
         // 只有「断开连接回桌面」才把音频汇点摘掉。保持连接那一档必须继续把音频往车机送：
@@ -1447,7 +1458,7 @@ final class ProbeModel: NSObject, ObservableObject {
             // 车机端 CarLife 结束投屏、退回自己的桌面，再点进来时我们重播编码信息就继续。
             server?.notifyCarBackground(probeID: homeProbeID)
             wired?.notifyCarBackground()
-            phaseTitle = "已返回 Android 桌面（连接保持）：在车机上点 CarLife 图标，画面立刻接回"
+            phaseTitle = "已返回车机桌面（连接保持）：在车机上点 CarLife 图标，画面立刻接回"
             discovery = "已返回 Android 桌面 · 连接没断，点 CarLife 图标立刻接回"
             log("car_ui_return mode=keep_session 发回桌面请求 probe=\(homeProbeID)，会话/心跳/音频全保留")
         } else {

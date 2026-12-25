@@ -21,13 +21,23 @@ import AVFoundation
 /// else stops it.
 final class BackgroundKeepAlive {
     private var player: AVAudioPlayer?
+    /// AVAudioPlayer 被系统反复掐断时的兜底：AVAudioEngine + playerNode 循环播静音。
+    /// engine 由音频硬件时钟驱动，路由变化、后台维护之后比 AVAudioPlayer 更能自己撑住。
+    private var engine: AVAudioEngine?
+    private var node: AVAudioPlayerNode?
     private var observers: [NSObjectProtocol] = []
     private var watchdog: DispatchSourceTimer?
     private let queue = DispatchQueue(label: "xingge.background.audio", qos: .utility)
     private let queueKey = DispatchSpecificKey<UInt8>()
     private var restarts = 0
     private var active = false
-    var isRunning: Bool { onQueue { self.active && self.player?.isPlaying == true } }
+    var isRunning: Bool { onQueue { self.active && self.silentIsPlaying } }
+    /// AVAudioPlayer 或引擎任一路在响就算活着。锁屏后系统会悄悄停掉 AVAudioPlayer，
+    /// 但它的 isPlaying 有时仍报 true，所以引擎那一路也要看。
+    private var silentIsPlaying: Bool {
+        if player?.isPlaying == true { return true }
+        return engine?.isRunning == true && node?.isPlaying == true
+    }
     init() { queue.setSpecific(key: queueKey, value: 1) }
     private func onQueue<T>(_ body: () -> T) -> T {
         if DispatchQueue.getSpecific(key: queueKey) != nil { return body() }
@@ -75,11 +85,13 @@ final class BackgroundKeepAlive {
         // Catches every other way the player can be stopped (session deactivated, category change).
         let timer = DispatchSource.makeTimerSource(queue: queue)
         var ticks = 0
-        timer.schedule(deadline: .now() + 2, repeating: 2, leeway: .milliseconds(250))
+        // 2 秒太慢：锁屏后被系统掐掉，2 秒一次的巡检意味着最长 2 秒空窗，
+        // 而 iOS 给的后台宽限只有几秒。压到 0.5 秒，掐掉就当场接回来。
+        timer.schedule(deadline: .now() + 0.5, repeating: 0.5, leeway: .milliseconds(80))
         timer.setEventHandler { [weak self] in
             guard let self, self.active else { return }
             let session = AVAudioSession.sharedInstance()
-            if self.player?.isPlaying != true || (session.category != .playback && session.category != .playAndRecord) {
+            if !self.silentIsPlaying || (session.category != .playback && session.category != .playAndRecord) {
                 self.revive(reason: CWL("后台音频维护"))
             }
             ticks += 1
@@ -100,6 +112,10 @@ final class BackgroundKeepAlive {
         observers = []
         player?.stop()
         player = nil
+        node?.stop()
+        engine?.stop()
+        node = nil
+        engine = nil
         CarPlayAudio.endMediaSession()
         onLog?(CWL("后台保持已关闭"))
     }
@@ -107,7 +123,13 @@ final class BackgroundKeepAlive {
     private func revive(reason: String) {
         guard active else { return }
         restarts += 1
-        let ok = play(reason: reason)
+        var ok = play(reason: reason)
+        if !ok, restarts >= 3 {
+            // 连着三下都起不来（日志里「后台保持恢复失败（后台音频维护）」就是这种），
+            // 说明 AVAudioPlayer 这条路已经被系统按住了，换 AVAudioEngine 循环静音撑住。
+            ok = startSilentEngine()
+            if ok { onLog?(CWL("后台保持切换 AVAudioEngine（第 {1} 次）", [String(describing: restarts)])) }
+        }
         // Log the first few and then every 10th so a flapping session cannot flood the log.
         if restarts <= 5 || restarts % 20 == 0 {
             onLog?(ok ? CWL("后台保持已恢复（{1}，第 {2} 次）", [String(describing: reason), String(describing: restarts)]) : CWL("后台保持恢复失败（{1}）", [String(describing: reason)]))
@@ -150,6 +172,40 @@ final class BackgroundKeepAlive {
             return false
         } catch {
             if reason == nil { onLog?(CWL("后台保持开启失败：{1}", [String(describing: error.localizedDescription)])) }
+            return false
+        }
+    }
+
+    /// 用 AVAudioEngine 循环播一段静音：不发声，只为把 App 钉在后台运行状态。
+    /// AVAudioPlayer 在锁屏/后台维护后经常 play() 直接返回 false，engine 没这个问题。
+    private func startSilentEngine() -> Bool {
+        if engine?.isRunning == true, node?.isPlaying == true { return true }
+        do {
+            let session = AVAudioSession.sharedInstance()
+            try? session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+            try session.setActive(true)
+            let e = engine ?? AVAudioEngine()
+            if node == nil {
+                let n = AVAudioPlayerNode()
+                e.attach(n)
+                node = n
+            }
+            guard let n = node,
+                  let fmt = AVAudioFormat(standardFormatWithSampleRate: 44_100, channels: 1) else { return false }
+            e.connect(n, to: e.mainMixerNode, format: fmt)
+            e.prepare()
+            try e.start()
+            guard let buf = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: 44_100) else { return false }
+            buf.frameLength = 44_100
+            if let ch = buf.floatChannelData {
+                for c in 0..<Int(fmt.channelCount) { memset(ch[c], 0, 44_100 * MemoryLayout<Float>.size) }
+            }
+            n.volume = 0
+            n.scheduleBuffer(buf, at: nil, options: .loops, completionHandler: nil)
+            n.play()
+            engine = e
+            return e.isRunning && n.isPlaying
+        } catch {
             return false
         }
     }
