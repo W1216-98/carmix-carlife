@@ -161,6 +161,20 @@ final class ProbeModel: NSObject, ObservableObject {
         didSet { defaults.set(keepAwake, forKey: "keepAwake"); applyIdleTimer() }
     }
     @Published var autoStart = false { didSet { defaults.set(autoStart, forKey: "autoStart") } }
+    /// CarMix：车机掉线后自己把链路拉回来。0.8 秒先重播发现广播，2.2 秒再补一轮，
+    /// 5 秒、9 秒各重建一次链路。全程不拆本机 CarPlay 源，回连后画面/声音/导航按原参数继续。
+    @Published var autoReconnect = true {
+        didSet { defaults.set(autoReconnect, forKey: "carmix.autoReconnect") }
+    }
+    /// CarMix：回到前台或冷启动时，如果上一次是在投屏中被挂起/杀掉，直接恢复那条会话。
+    @Published var autoResumeLastSession = true {
+        didSet { defaults.set(autoResumeLastSession, forKey: "carmix.autoResumeLastSession") }
+    }
+    /// 上一次会话真的跑到过 streaming。只有它为真才自动恢复，避免空启动白连。
+    private var lastSessionWasLive = false
+    private var autoReconnectAttempts = 0
+    private var autoReconnectTimer: Timer?
+    private var userStopped = false
     /// Start the whole projection chain (local CarPlay + CarLife transport) when the app opens.
     @Published var autoStartOnLaunch = true {
         didSet { defaults.set(autoStartOnLaunch, forKey: "autoStartOnLaunch") }
@@ -439,6 +453,11 @@ final class ProbeModel: NSObject, ObservableObject {
         hotspotBand = defaults.string(forKey: "hotspotBand").flatMap(CarLifeHotspot.Band.init(rawValue:)) ?? .any
         if defaults.object(forKey: "keepAwake") != nil { keepAwake = defaults.bool(forKey: "keepAwake") }
         autoStart = defaults.bool(forKey: "autoStart")
+        autoReconnect = defaults.object(forKey: "carmix.autoReconnect") == nil
+            ? true : defaults.bool(forKey: "carmix.autoReconnect")
+        autoResumeLastSession = defaults.object(forKey: "carmix.autoResumeLastSession") == nil
+            ? true : defaults.bool(forKey: "carmix.autoResumeLastSession")
+        lastSessionWasLive = defaults.bool(forKey: "carmix.lastSessionWasLive")
         autoStartOnLaunch = defaults.object(forKey: "autoStartOnLaunch") == nil
             ? true : defaults.bool(forKey: "autoStartOnLaunch")
         autoStartOnAccessory = defaults.object(forKey: "autoStartOnAccessory") == nil
@@ -580,7 +599,17 @@ final class ProbeModel: NSObject, ObservableObject {
             // A phone-side source stop must not close the head unit's seven channels: the
             // source restarts on its own and the car link keeps its negotiated picture.
             if CarLifeSourceLinkPolicy.shouldStopTransport(sourceReady: ready, recovering: self.carPlay.isRecovering),
-               self.isRunning { self.stop() }
+               self.isRunning {
+                if self.autoReconnect || self.connectWhenReady {
+                    // 断连自动回连：绝不拆车机那七条通道，只停视频，等 CarPlay 源自己回来，
+                    // 源回来以后会话、分辨率、音频、导航订阅全都还在，接着推就是原来的画面。
+                    self.stopVideo()
+                    self.log("source_lost_keep_transport auto_reconnect=true")
+                    self.armAutoReconnect(reason: "source_lost")
+                } else {
+                    self.stop()
+                }
+            }
             // Auto-start is the default for a drive; a restart during a drive must not start
             // a second transport, only re-attach when the link had been stopped.
             if CarLifeSourceLinkPolicy.shouldStartTransport(sourceReady: ready, autoStart: self.autoStart || self.connectWhenReady, running: self.isRunning) {
@@ -670,10 +699,21 @@ final class ProbeModel: NSObject, ObservableObject {
             RunLoop.main.add(timer, forMode: .common)
             uiTimer = timer
         }
+        // 回前台：上次在投屏、现在链路是断的，就自动接回来。
+        // 退后台被系统收走 socket 之后，就靠这里把会话拉回来，用户不用去车机上重新点 CarLife。
+        if prepared, autoResumeLastSession, lastSessionWasLive, !userStopped,
+           !isRunning, hasSavedWiFiProfile {
+            log("foreground_resume_last_session source_ready=\(carPlay.isReady) active=\(carPlay.isActive)")
+            startProjection(trigger: .launch)
+        }
         guard !prepared else { return }
         prepared = true
         if autoStart { start() }
-        if CarLifeLaunchPolicy.shouldAutoStartOnLaunch(
+        let resumeLast = autoResumeLastSession && lastSessionWasLive && !userStopped
+        if resumeLast {
+            log("auto_resume_last_session 上次是在投屏中被挂起/杀掉，冷启动直接恢复")
+            startProjection(trigger: .launch)
+        } else if CarLifeLaunchPolicy.shouldAutoStartOnLaunch(
             enabled: autoStartOnLaunch,
             alreadyRunning: isRunning,
             hasSavedWiFi: hasSavedWiFiProfile
@@ -858,8 +898,97 @@ final class ProbeModel: NSObject, ObservableObject {
         }
     }
 
+    // MARK: - CarMix 加的：断连自动回连 + 恢复上一次会话
+
+    /// 会话真正跑到 streaming 才算"上一次是活的"，供回前台/冷启动恢复判断。
+    private func markSessionLive() {
+        lastSessionWasLive = true
+        defaults.set(true, forKey: "carmix.lastSessionWasLive")
+        autoReconnectAttempts = 0
+        cancelAutoReconnect()
+    }
+
+    /// 用户自己点的停止：明确清掉"上次是活的"，别再自动恢复。
+    func stopByUser() {
+        userStopped = true
+        lastSessionWasLive = false
+        defaults.set(false, forKey: "carmix.lastSessionWasLive")
+        cancelAutoReconnect()
+        log("session_stopped_by_user")
+        stop()
+    }
+
+    private func cancelAutoReconnect() {
+        autoReconnectTimer?.invalidate()
+        autoReconnectTimer = nil
+    }
+
+    /// 车机掉线后开始自救。失败不报错，四轮结束就把话说明白让用户去车机上点一下。
+    private func armAutoReconnect(reason: String) {
+        guard autoReconnect, !userStopped, connectWhenReady || lastSessionWasLive else { return }
+        guard autoReconnectTimer == nil else { return }
+        autoReconnectAttempts = 0
+        log("auto_reconnect_armed reason=\(reason) source_ready=\(carPlay.isReady) running=\(isRunning)")
+        server?.pokeDiscovery(reason: reason)
+        scheduleAutoReconnectTick()
+    }
+
+    private func scheduleAutoReconnectTick() {
+        let delays: [Double] = [0.8, 2.2, 5, 9]
+        let index = min(autoReconnectAttempts, delays.count - 1)
+        autoReconnectTimer?.invalidate()
+        let timer = Timer(timeInterval: delays[index], repeats: false) { [weak self] _ in
+            Task { @MainActor in self?.autoReconnectTick() }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        autoReconnectTimer = timer
+    }
+
+    private func autoReconnectTick() {
+        autoReconnectTimer = nil
+        guard autoReconnect, !userStopped, connectWhenReady || lastSessionWasLive else { return }
+        if status.state == .streaming || videoTransport != nil {
+            log("auto_reconnect_done attempts=\(autoReconnectAttempts) state=\(status.state)")
+            autoReconnectAttempts = 0
+            return
+        }
+        autoReconnectAttempts += 1
+        if autoReconnectAttempts > 4 {
+            log("auto_reconnect_give_up 四轮都没连回车机")
+            phaseTitle = "车机没连回来：请在车机上点一下 CarLife 图标"
+            return
+        }
+        if autoReconnectAttempts <= 2 {
+            // 前两轮链路本身还活着，只是车机没发现我们：重新广播一轮探测包即可。
+            server?.pokeDiscovery(reason: "auto_\(autoReconnectAttempts)")
+            log("auto_reconnect_poke round=\(autoReconnectAttempts)")
+        } else if carPlay.isReady {
+            // 后两轮说明监听或会话已经废了，重建一次链路。本机 CarPlay 源不动，画面一回来就接着推。
+            log("auto_reconnect_rebuild round=\(autoReconnectAttempts)")
+            rebuildTransportKeepingSource()
+        } else {
+            // 连 CarPlay 源都没了（后台被系统收走）：先把它拉起来，链路会在 ready 后自己起。
+            log("auto_reconnect_source_restart round=\(autoReconnectAttempts)")
+            carPlay.stop()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
+                guard let self, self.autoReconnect, !self.userStopped else { return }
+                self.startLocalCarPlay()
+            }
+        }
+        scheduleAutoReconnectTick()
+    }
+
+    /// 只重建车机链路，不动本机 CarPlay 源：会话参数（分辨率、帧率、音频、导航订阅）由重新握手带回。
+    private func rebuildTransportKeepingSource() {
+        let keepConnecting = connectWhenReady || lastSessionWasLive
+        stop()
+        connectWhenReady = keepConnecting
+        start()
+    }
+
     func stop() {
         stopAudioRouteGuard()
+        cancelAutoReconnect()
         cancelProjectionRetry()
         stopLyricMarquee()
         carPlay.audioBridge.setSink(nil)
@@ -931,6 +1060,11 @@ final class ProbeModel: NSObject, ObservableObject {
                     accessoryStreaming = origin == .wired
                     discovery = "车机已回连 \(peer)（\(origin == .wired ? "USB 配件会话" : "USB 共享网络")）"
                     if changed { log("transport_selected origin=\(origin.rawValue) peer=\(peer)") }
+                    // 会话真的通了：记住"上次是活的"，并停掉自动回连的计时。
+                    markSessionLive()
+                    if status.state == .streaming {
+                        log("session_live peer=\(peer) origin=\(origin.rawValue) 画面/声音/导航按原参数继续")
+                    }
                     if origin == .wired { server?.setExternalAccessoryActive(true) }
                 }
             }
@@ -946,6 +1080,12 @@ final class ProbeModel: NSObject, ObservableObject {
                     : "车机已断开，等待重新回连"
                 if origin == .wired { server?.setExternalAccessoryActive(false) }
                 lastForwardedTurn = nil
+                // 不是用户主动回桌面，就是真掉线了：立刻开始自救，不用等用户去点开始。
+                if returnedToCarUI {
+                    log("auto_reconnect_skipped reason=returned_to_car_ui")
+                } else {
+                    armAutoReconnect(reason: "session_ended")
+                }
             }
         case .discovery(let progress):
             if status.peer == nil, videoTransport == nil { discovery = progress.summary }
@@ -968,6 +1108,11 @@ final class ProbeModel: NSObject, ObservableObject {
                 returnedToCarUI = false
                 phaseTitle = "已回到 CarPlay 画面"
                 log("car_ui_resume_auto 车机重连后自动恢复")
+            } else if lastSessionWasLive {
+                // 掉线后自己接回来的：分辨率、帧率、音频、导航订阅都按重新握手带回，
+                // 这里只确认一句，方便你在日志里一眼看到"恢复了"。
+                phaseTitle = "已自动接回上次会话：画面 / 声音 / 导航继续"
+                log("session_auto_restored size=\(width)x\(height) fps=\(fps) nav=\(navigationStreaming.count)")
             }
             // 自动档：车机报上来的屏幕就是目标画布，让 iOS 立刻按它重渲染一次，
             // 这样画面是原生 1:1，不会先渲染 1280×720 再缩放。手动档不动。
@@ -1045,6 +1190,7 @@ final class ProbeModel: NSObject, ObservableObject {
         }
         lastProjectionStartAt = now
         lastProjectionTrigger = trigger.rawValue
+        userStopped = false
         connectWhenReady = true
         if isRunning {
             log("projection_start_ignored trigger=\(trigger.rawValue) reason=already_running")

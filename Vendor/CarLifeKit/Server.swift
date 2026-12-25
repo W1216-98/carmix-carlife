@@ -243,6 +243,23 @@ final class CarLifeServer: CarLifeSessionHost {
 
     var isDiscoveryPaused: Bool { discoveryPaused }
 
+    /// CarMix：车机掉线后立刻补一轮探测包，不等 2 秒的固定周期。
+    /// CarMode 的实测日志里车机 1 秒内就把 7 条通道全连回来了，靠的就是对方不停探测；
+    /// 我们这侧主动再补一发，能把回连窗口压到 1 秒级。
+    func pokeDiscovery(reason: String) {
+        queue.async { [weak self] in
+            guard let self, self.running else { return }
+            if self.discoveryPaused {
+                self.discoveryPaused = false
+                self.log("discovery_unpaused reason=\(reason)")
+            }
+            self.probeTicks = 0
+            self.lastProbeTargets = []
+            self.sendProbe()
+            self.log("discovery_poked reason=\(reason) peer=\(self.peer ?? "none")")
+        }
+    }
+
     private func stopOnQueue() {
         externalAccessoryActive = false
         guard running else { return }
@@ -332,6 +349,10 @@ final class CarLifeServer: CarLifeSessionHost {
                 // resumes here rather than leaving the UI waiting forever.
                 self.publish(CarLifeStatus(state: .listening, reason: Self.describe(cause)))
                 self.log("carlife_session_ended cause=\(cause) discovery_resumed=true")
+                // 掉线立刻补一轮探测，不等下一个 2 秒周期，车机才能马上发现我们。
+                self.probeTicks = 0
+                self.sendProbe()
+                self.log("discovery_poked reason=session_ended")
             }
         }
     }

@@ -336,7 +336,9 @@ struct HomeView: View {
             return
         }
         if engine.isRunning {
-            engine.stop()
+            // 用 stopByUser 而不是 stop：只有用户主动停才算"别再自动恢复"，
+            // 掉线自救走的是 stop()，不会被这里连带清掉恢复标记。
+            engine.stopByUser()
             engine.stopLocalCarPlay()
             return
         }

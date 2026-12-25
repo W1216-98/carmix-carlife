@@ -164,6 +164,22 @@ struct AutoConnectView: View {
                             .foregroundStyle(.secondary)
                     }
                 }
+                Toggle(isOn: $engine.autoReconnect) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("掉线自动回连（约 1 秒）")
+                        Text("车机断开后立刻补发探测，0.8 秒、2.2 秒各一轮，还不回来就在 5 秒、9 秒各重建一次链路，全程不拆本机 CarPlay")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                Toggle(isOn: $engine.autoResumeLastSession) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("回到 App 就恢复上次投屏")
+                        Text("退后台被系统收走、或 App 被杀掉后重进，自动接回上次那条会话，画面、音乐、导航按原参数继续")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                }
                 HStack {
                     Text("车机 Wi-Fi 预设")
                     Spacer()
@@ -173,7 +189,7 @@ struct AutoConnectView: View {
             } header: {
                 Text("自动启动")
             } footer: {
-                Text("两个开关都依赖“已保存的车机 Wi-Fi 预设”，没保存过就不会自动连。")
+                Text("都依赖“已保存的车机 Wi-Fi 预设”，没保存过就不会自动连。“掉线自动回连”需要你在首页仍然处于投屏状态，主动点停止后不会再自动连。")
             }
 
             Section {
