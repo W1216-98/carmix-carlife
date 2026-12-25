@@ -68,6 +68,8 @@ final class CarLifeUSBAudioBridge {
     private var alertBuf: [Int16] = []
     /// 导航播报在 48k 主时间轴上的写指针。语音包天然连续，靠它把 960 帧一包铺成无缝一条。
     private var alertFrame: Int64?
+    /// 断档补静音块计数，只用于日志诊断。
+    private var silenceFed = 0
     private static let alertCap = 48_000 * 2
     /// 语音先攒够 3 块（约 64ms）再开口，把解码和网络的抖动吸收掉；语音停了自动复位。
     private var alertPrimed = false
@@ -98,11 +100,16 @@ final class CarLifeUSBAudioBridge {
         queue.async {
             self.clear()
             let timer = DispatchSource.makeTimerSource(queue: self.queue)
-            timer.schedule(deadline: .now() + 0.2, repeating: 0.2, leeway: .milliseconds(30))
+            // 心跳从 200 ms 缩到 20 ms：断档补静音必须按 21.3 ms 一块的粒度顶，
+            // 200 ms 一次心跳只能事后发现欠载，车机端早就抽干了。
+            timer.schedule(deadline: .now() + 0.02, repeating: 0.02, leeway: .milliseconds(4))
+            var ticks = 0
             timer.setEventHandler { [weak self] in
-                self?.expireIdle()
+                guard let self else { return }
+                ticks += 1
+                if ticks % 10 == 0 { self.expireIdle() }
                 // 音乐停着时也靠这口心跳把缓冲里的语音推出去。
-                self?.pump()
+                self.pump()
             }
             self.timer = timer
             timer.resume()
@@ -388,12 +395,29 @@ final class CarLifeUSBAudioBridge {
             sink?(.music, item.0, ms)
             emittedFrames += Int64(CarLifePCMAccumulator.packetFrames)
         }
+        // 数据断档（Wi-Fi 抖动、iOS 重建音频流、切歌瞬间）时，按 48k 主机时钟补静音块顶住，
+        // 别让车机端播放缓冲被抽干 —— 一抽干就是「一顿一顿」。CarMode 同样有「补静音」计数。
+        if outQueue.isEmpty, primed48, sink != nil {
+            let due = Int64(max(0, now - (clockStart ?? now)) * Double(CarLifePCMAccumulator.sampleRate))
+                + Int64(CarLifePCMAccumulator.packetFrames * blocks)
+            if due - emittedFrames >= Int64(CarLifePCMAccumulator.packetFrames) {
+                let silence = Data(count: CarLifeAudioLane.music.packetBytes)
+                let ms = UInt32(max(0, emittedFrames) * 1000 / Int64(CarLifePCMAccumulator.sampleRate))
+                sink?(.music, silence, ms)
+                emittedFrames += Int64(CarLifePCMAccumulator.packetFrames)
+                silenceFed += 1
+                if silenceFed == 1 || silenceFed % 200 == 0 {
+                    onLog?("audio_silence_fed 断档补静音保时钟 count=\(silenceFed)")
+                }
+            }
+        }
     }
 
     private func stopTicker() {
         primed48 = false
         clockStart = nil
         emittedFrames = 0
+        silenceFed = 0
         outQueue.removeAll(keepingCapacity: true)
         alertBuf.removeAll(keepingCapacity: true)
         alertFrame = nil
