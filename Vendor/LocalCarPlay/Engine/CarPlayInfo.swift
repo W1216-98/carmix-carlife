@@ -86,7 +86,10 @@ enum CarPlayInfo {
                 // 只给 48000 的 AAC-LC：CarLife 的 PCM 通道本来就是 48k，
                 // 原来 0xc00000 让 iOS 选了 44100，每包都要 44.1→48 手写插值，
                 // 输出严格 1115 帧而实际应为 1114.6 帧，每秒漂 17 帧。DiPlay 也是只给 0x800000。
-                (102, "media", 0x800000, 0)]
+                // 照搬 CarMode 实测值：它声明 4194304(0x400000) = AAC-LC 44100，日志里
+                // udp=205 / decoded=205，一个包都没丢、没出空洞，音乐通道「补静音 0 包，丢弃 0 采样帧」。
+                // 我上一版改成 0x800000 拿 48k 反而让 iOS 送 960 帧/包、静音包解不出帧。
+                (102, "media", 0x400000, 0)]
             info["audioFormats"] = profiles.map { type, audioType, output, input -> [String: Any] in
                 var entry: [String: Any] = ["type": type, "audioType": audioType, "audioOutputFormats": output]
                 if input != 0 { entry["audioInputFormats"] = input }

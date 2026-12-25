@@ -34,6 +34,10 @@ final class LocalNativeReceiver {
     /// CarMix 加的：iOS 通过 /command 的 requestUI 告诉车机“回你自己的界面”，
     /// 这才是点 CarPlay 首页那个自有软件图标的正规路径。
     var onRequestCarUI: (() -> Void)?
+    /// CarMix 加的：iOS 会直接下 duckAudio / unduckAudio 命令告诉我们压低/恢复音乐。
+    /// 以前完全没解析，只靠自己按 alertUntil 猜 0.8 秒，导航播报尾音一长就被提前抬起。
+    /// 参数：目标增益（0~1）、持续毫秒（0 表示一直到 unduck）。
+    var onDuckAudio: ((Float, Int) -> Void)?
 
     private final class Session {
         let connection: NWConnection
@@ -253,6 +257,20 @@ final class LocalNativeReceiver {
                 if type.lowercased().contains("requestui") {
                     log("carplay_request_ui type=\(type)")
                     DispatchQueue.main.async { [weak self] in self?.onRequestCarUI?() }
+                } else if type.lowercased().contains("duck") {
+                    let params = (dict["params"] as? [String: Any]) ?? [:]
+                    let ms = (params["durationMs"] as? NSNumber)?.intValue
+                        ?? (params["DurationMs"] as? NSNumber)?.intValue ?? 0
+                    let volume = (params["volume"] as? NSNumber)?.floatValue
+                        ?? (params["Volume"] as? NSNumber)?.floatValue
+                    if type.lowercased().contains("unduck") {
+                        log("carplay_unduck type=\(type)")
+                        DispatchQueue.main.async { [weak self] in self?.onDuckAudio?(1.0, 0) }
+                    } else {
+                        log("carplay_duck type=\(type) ms=\(ms) volume=\(volume.map { String(format: "%.2f", $0) } ?? "none")")
+                        let gain = volume.map { min(max($0, 0.05), 1.0) } ?? 0.30
+                        DispatchQueue.main.async { [weak self] in self?.onDuckAudio?(gain, ms) }
+                    }
                 }
             } else {
                 log("carplay_command bytes=\(request.body.count)")

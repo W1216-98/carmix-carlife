@@ -61,6 +61,9 @@ final class CarLifeUSBAudioBridge {
     private var debugDrop: Int64 = 0
     /// 导航/提示音（CarPlay type 101）最近一次到达的时刻；在此之前 music 走 duck 增益。
     private var alertUntil: Double = 0
+    /// iOS 通过 duckAudio/unduckAudio 下发的目标增益和到期时间（载波时间）。
+    private var duckGain: Float = 1
+    private var duckUntil: Double = 0
     private var ducking = false
     private var loggedStreams: Set<String> = []
     /// 导航/提示音先攒在这里，由 pump 按输出时钟逐块混进去。
@@ -168,8 +171,12 @@ final class CarLifeUSBAudioBridge {
                 // 只有 music 包才评估 ducking。之前拿 101 的包也走这段，
                 // 于是 on/off 每秒抖几十次，音乐音量跟着抽——这才是上一版音乐"忽大忽小"的原因。
                 if isMedia {
-                    let shouldDuck = nowUp < self.alertUntil
-                    stream.targetGain = shouldDuck ? 0.30 : 1.0
+                    // 优先听 iOS 的 duckAudio / unduckAudio（照 CarMode 的做法），
+                    // 没收到命令时才退回自己按 101 包推断的 alertUntil。
+                    let ducking = nowUp < self.duckUntil
+                    let shouldDuck = ducking || nowUp < self.alertUntil
+                    let gain: Float = ducking ? self.duckGain : 0.30
+                    stream.targetGain = shouldDuck ? gain : 1.0
                     if shouldDuck != self.ducking {
                         self.ducking = shouldDuck
                         self.onLog?(shouldDuck ? "audio_duck on gain=0.30（导航播报，音乐压低）" : "audio_duck off gain=1.00")
@@ -232,6 +239,23 @@ final class CarLifeUSBAudioBridge {
     /// Logger 实测 43 包/秒只发出 23 块/秒（应 47 块），声音被拉长一倍、越走越不同步、车机欠载卡顿。
     /// 现在改成手写线性插值：每包严格出 round(1024×48000/44100)=1115 帧，跨包用上一包末帧衔接。
     /// 语音只入缓冲，不碰 outQueue、不占时间轴；怎么混进块由 pump 决定。
+    /// iOS 的 duckAudio / unduckAudio 落地。
+    /// milliseconds 为 0 表示一直压着，等 unduckAudio 再抬；gain >= 0.99 视为恢复。
+    func applyDuck(gain: Float, milliseconds: Int) {
+        queue.async { [weak self] in
+            guard let self else { return }
+            if gain >= 0.99 {
+                self.duckUntil = 0
+                self.duckGain = 1
+            } else {
+                self.duckGain = gain
+                self.duckUntil = milliseconds > 0
+                    ? ProcessInfo.processInfo.systemUptime + Double(milliseconds) / 1000
+                    : Double.greatestFiniteMagnitude
+            }
+        }
+    }
+
     private func overlayAlert(_ data: Data) {
         let src = data.withUnsafeBytes { Array($0.bindMemory(to: Int16.self)) }
         guard !src.isEmpty else { return }

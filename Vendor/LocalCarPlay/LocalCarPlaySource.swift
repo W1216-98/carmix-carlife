@@ -63,6 +63,7 @@ final class LocalCarPlaySource: ObservableObject {
     var onNowPlaying: ((IAP2NowPlayingState) -> Void)?
     /// CarPlay 首页那个车辆按钮被点了：车机要回自己的界面。
     var onRequestCarUI: (() -> Void)?
+    var onDuckAudio: ((Float, Int) -> Void)?
     private let receiver = LocalNativeReceiver()
     private let probe = SameDeviceProbe()
     private let keepAlive = BackgroundKeepAlive()
@@ -102,6 +103,10 @@ final class LocalCarPlaySource: ObservableObject {
         }
         receiver.onRequestCarUI = { [weak self] in
             DispatchQueue.main.async { self?.onRequestCarUI?() }
+        }
+        receiver.onDuckAudio = { [weak self] gain, ms in
+            self?.audioBridge.applyDuck(gain: gain, milliseconds: ms)
+            DispatchQueue.main.async { self?.onDuckAudio?(gain, ms) }
         }
         surface.onFrameEnqueued = { [weak self] in self?.checkDisplayReady() }
         surface.onLog = { [weak self] in self?.onLog?($0) }
