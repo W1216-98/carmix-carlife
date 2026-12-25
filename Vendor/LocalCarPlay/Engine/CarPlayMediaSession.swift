@@ -86,8 +86,12 @@ final class CarPlayMediaSession {
                         let portNum = (stream["dataPort"] as? NSNumber)?.intValue ?? 0
                         onLog?(CWL("语音流字段：type=100 audioType={1} input={2} dataPort={3}", [audioType, String(inFlag), String(portNum)]))
                     }
-                    let requestsMicrophone = type.intValue == 100 && ["telephony", "speechrecognition", "default"].contains(audioType)
-                        && ((stream["input"] as? Bool) == true || (stream["dataPort"] as? NSNumber)?.intValue ?? 0 > 0)
+                    // 微信发语音时 iOS 也会开 type=100，但 audioType 不一定是 telephony/speechrecognition/default。
+                    // 只要对端明确要 input 或给了 dataPort，就按「需要麦克风上行」处理，否则对方听不到。
+                    let wantsInput = (stream["input"] as? Bool) == true
+                        || (stream["dataPort"] as? NSNumber)?.intValue ?? 0 > 0
+                    let requestsMicrophone = type.intValue == 100 && wantsInput
+                        && (["telephony", "speechrecognition", "default", "voice", "wechat"].contains(audioType) || audioType.isEmpty)
                     let microphonePort = requestsMicrophone ? (stream["dataPort"] as? NSNumber).flatMap { UInt16(exactly: $0.intValue) }.flatMap { $0 > 0 ? $0 : nil } : nil
                     stopAudio(type.intValue)
                     let output = try CarPlayAudio(secret: secret, peerAddress: peerAddress,

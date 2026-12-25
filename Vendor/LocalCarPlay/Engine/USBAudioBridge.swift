@@ -69,8 +69,6 @@ final class CarLifeUSBAudioBridge {
     private static let alertCap = 48_000 * 2
     /// 语音先攒够 3 块（约 64ms）再开口，把解码和网络的抖动吸收掉；语音停了自动复位。
     private var alertPrimed = false
-    /// 导航语音在 48k 时间轴上的写入位置（独立于音乐 nextFrame，不推进它）。
-    private var alertFrame: Int64 = 0
     private var lastAlertAt: Double = 0
     private var sink: ((CarLifeAudioLane, Data?, UInt32) -> Void)?
     var onLog: ((String) -> Void)?
@@ -157,7 +155,11 @@ final class CarLifeUSBAudioBridge {
                 // 两路在 mixer 里采样级相加，导航一开口就和音乐同音量，听起来像抢通道。
                 // 这里按「101 有包」把音乐压到 30%，播报结束后 0.8 秒恢复，标准 ducking。
                 let nowUp = ProcessInfo.processInfo.systemUptime
-                let isAlert = descriptor.type == 101 || descriptor.audioType.contains("alert") || descriptor.audioType.contains("speech")
+                // 101 = 导航播报；100 = 微信语音/通话这类短语音。
+                // 100 以前按普通音频走 nextFrame，和音乐抢同一个时间轴（两路都 +frames），
+                // 结果队列翻倍、音乐被丢、微信语音反而听不到。100 也按语音处理才正确。
+                let isAlert = descriptor.type == 101 || descriptor.type == 100
+                    || descriptor.audioType.contains("alert") || descriptor.audioType.contains("speech")
                 let isMedia = descriptor.type == 102 || descriptor.audioType.contains("media")
                 // 只有 music 包才评估 ducking。之前拿 101 的包也走这段，
                 // 于是 on/off 每秒抖几十次，音乐音量跟着抽——这才是上一版音乐"忽大忽小"的原因。
@@ -171,19 +173,14 @@ final class CarLifeUSBAudioBridge {
                 }
                 guard let data = self.resample48Stereo16(buffer, through: stream) else { return }
                 if isAlert {
-                    // 导航语音（101）每包 20ms＝960 帧，输出块是 1024 帧＝21.33ms，两者永不整除：
-                    // 老办法"把语音塞进另一个缓冲、每块只混 min(库存, 一块)"，每块末尾都会差
-                    // 64 帧（1.33ms）语音缺口，50 次/秒 → 听感就是一卡一卡、一顿一顿；
-                    // 库存多起来还会在 1 秒上限处整段丢头 → 播报和路口对不上。
-                    // 现在语音直接按 48k 帧位置叠加进 mixer 时间轴（只推进 alertFrame，不动 nextFrame），
-                    // 由 mixer 按块统一出片段，块边界上不会有任何语音空洞。
+                    // 导航播报不能按 nextFrame 顺序追加：那会把 101 的帧排到音乐后面，
+                    // 两路各 48k 帧/秒往同一个 48k 播放时钟里塞，输入速率翻倍，
+                    // mixer 两秒就顶到上限开始丢头 → 语音被砍成碎片（一卡一卡），
+                    // 歌曲也跟着被丢 → 切歌后十几秒才对上。
+                    // 正确做法：语音直接叠加到"即将发送的队首块"上，不占时间轴、不增长队列。
                     let loud = Self.peak(data) > 500
                     if loud { self.alertUntil = nowUp + 0.8 }
-                    let frames = Int64(data.count / (CarLifePCMAccumulator.channels * 2))
-                    let at = max(self.nextFrame, self.alertFrame)
-                    self.mixer.add(data, atFrame: at, boost: false)
-                    self.alertFrame = at + frames
-                    self.outQueue.append(contentsOf: self.mixer.drain())
+                    self.overlayAlert(data)
                     self.pump()
                     self.debugNs += Int64((ProcessInfo.processInfo.systemUptime - tBeg) * 1_000_000)
                     return
@@ -345,6 +342,16 @@ final class CarLifeUSBAudioBridge {
         let now = ProcessInfo.processInfo.systemUptime
         if clockStart == nil { clockStart = now; emittedFrames = 0 }
         let blockSamples = CarLifePCMAccumulator.packetFrames * CarLifePCMAccumulator.channels
+        // 语音播完、缓冲也空了，过 0.6 秒复位，下次开口重新预垫。
+        if alertPrimed, alertBuf.isEmpty, now - lastAlertAt > 0.6 { alertPrimed = false }
+        // 音乐没在播（或还没起播）时，语音自己凑块，不然会一直憋在缓冲里不出声。
+        if outQueue.isEmpty, alertPrimed, alertBuf.count >= blockSamples {
+            var block = [Int16](repeating: 0, count: blockSamples)
+            for i in 0..<blockSamples { block[i] = alertBuf[i] }
+            alertBuf.removeFirst(blockSamples)
+            outQueue.append((block.withUnsafeBufferPointer { Data(buffer: $0) }, emittedFrames))
+            if !primed48 { primed48 = true; clockStart = now }
+        }
         // 起播先垫 targetBlocks 块（默认 2 块 = 43ms），之后按真实时间放行。
         let blocks = max(2, targetBlocks)
         if !primed48 {
@@ -361,6 +368,7 @@ final class CarLifeUSBAudioBridge {
         }
         while !outQueue.isEmpty, emittedFrames + Int64(CarLifePCMAccumulator.packetFrames) <= allowed {
             var item = outQueue.removeFirst()
+            if alertPrimed, !alertBuf.isEmpty { item.0 = mixAlert(into: item.0) }
             let ms = UInt32(max(0, item.1) * 1000 / Int64(CarLifePCMAccumulator.sampleRate))
             sink?(.music, item.0, ms)
             emittedFrames += Int64(CarLifePCMAccumulator.packetFrames)
