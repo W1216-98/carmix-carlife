@@ -75,20 +75,22 @@ final class ProbeModel: NSObject, ObservableObject {
     }
     /// 音乐缓冲（毫秒）。无线和 USB 有线分开设：无线链路抖，默认给多一点；有线几乎不抖。
     /// 值只是目标缓冲，实际换算成 21.33ms 的音频块；调大抗抖动、延迟变大，调小反过来。
-    @Published var audioBufferWirelessMS: Int = 48 {
+    @Published var audioBufferWirelessMS: Int = 288 {
         didSet {
             defaults.set(audioBufferWirelessMS, forKey: "carmix.audioBuffer.wireless")
             applyAudioBufferTarget()
         }
     }
-    @Published var audioBufferWiredMS: Int = 48 {
+    @Published var audioBufferWiredMS: Int = 288 {
         didSet {
             defaults.set(audioBufferWiredMS, forKey: "carmix.audioBuffer.wired")
             applyAudioBufferTarget()
         }
     }
     /// 设置页可选的档位。48ms 就是 1.5.x 后期验证过的手感，作为默认。
-    static let audioBufferChoices = [24, 48, 96, 144, 192, 288]
+    // 24 / 48 这两档实测每个输出块都在欠载（q=0、每秒 50 次 audio_underrun），
+    // 声音一听就是断的，直接从选项里下架。
+    static let audioBufferChoices = [96, 144, 192, 288, 384]
     var currentAudioBufferMS: Int { selectedMode == .wired ? audioBufferWiredMS : audioBufferWirelessMS }
     /// 把当前模式的缓冲值交给音频桥；切模式、改设置、开始投屏时都会调。
     func applyAudioBufferTarget() {
@@ -488,8 +490,11 @@ final class ProbeModel: NSObject, ObservableObject {
         audioRoute = CarLifeAudioRoute.decode(defaults.string(forKey: "audio.output.route"))
         receiveCarPlayAudio = defaults.object(forKey: "carmix.receiveAudio") as? Bool ?? true
         carPlay.receiveAudio = receiveCarPlayAudio
-        audioBufferWirelessMS = defaults.object(forKey: "carmix.audioBuffer.wireless") as? Int ?? 48
-        audioBufferWiredMS = defaults.object(forKey: "carmix.audioBuffer.wired") as? Int ?? 48
+        // 旧版本存过 24/48 的，读出来也按 96 兜底，不然升级完还是卡的。
+        let savedWireless = defaults.object(forKey: "carmix.audioBuffer.wireless") as? Int
+        let savedWired = defaults.object(forKey: "carmix.audioBuffer.wired") as? Int
+        audioBufferWirelessMS = max(96, savedWireless ?? 288)
+        audioBufferWiredMS = max(96, savedWired ?? 288)
         applyAudioBufferTarget()
         outputFrameCap = defaults.integer(forKey: "carmix.output.frameCap")
         outputBitrateMbps = defaults.integer(forKey: "carmix.output.bitrateMbps")

@@ -71,6 +71,9 @@ final class CarLifeUSBAudioBridge {
     private var alertBuf: [Int16] = []
     /// 导航播报在 48k 主时间轴上的写指针。语音包天然连续，靠它把 960 帧一包铺成无缝一条。
     private var alertFrame: Int64?
+    /// 语音连续队列第一帧对应的主机帧号，-1 表示队列为空、下次开口要重新预垫。
+    /// 语音靠它按「绝对位置」叠进输出块，不再被音乐的 1024 帧网格拖着走。
+    private var alertCursor: Int64 = -1
     /// 桥侧真实欠载计数（按 48k 主机时钟落后两块以上算一次），只用于日志诊断。
     private var underrunEvents = 0
     private static let alertCap = 48_000 * 2
@@ -82,14 +85,15 @@ final class CarLifeUSBAudioBridge {
     /// 音乐缓冲目标（毫秒），设置页分无线 / USB 有线两套，切模式时由 ProbeModel 下发。
     /// 换算成“块数”后同时决定起播预垫、时钟余量和积压快发/丢弃阈值：
     /// 调大 = 更抗抖动也更钝，调小 = 更跟手但更容易欠载。
-    var bufferTargetMS: Int = 48 {
+    var bufferTargetMS: Int = 288 {
         didSet { targetBlocks = CarLifeUSBAudioBridge.blocks(forMS: bufferTargetMS) }
     }
     private var targetBlocks = 2
 
     /// 一块 = 1024 帧 @48k ≈ 21.33ms。默认 48ms 两档，正好等于 1.5.x 后期验证过的手感。
     static func blocks(forMS ms: Int) -> Int {
-        let clamped = max(24, min(400, ms))
+        // 下限抬到 96ms：48ms 只有 2 块，实测每个输出块都在欠载（q=0、每秒 50 次 audio_underrun）。
+        let clamped = max(96, min(400, ms))
         let blockMS = Double(CarLifePCMAccumulator.packetFrames) * 1000 / Double(CarLifePCMAccumulator.sampleRate)
         return max(2, Int((Double(clamped) / blockMS).rounded()))
     }
@@ -179,32 +183,33 @@ final class CarLifeUSBAudioBridge {
                     stream.targetGain = shouldDuck ? gain : 1.0
                     if shouldDuck != self.ducking {
                         self.ducking = shouldDuck
-                        self.onLog?(shouldDuck ? "audio_duck on gain=0.30（导航播报，音乐压低）" : "audio_duck off gain=1.00")
+                        self.onLog?(shouldDuck
+                            ? String(format: "audio_duck on gain=%.2f（导航播报，音乐压低）", gain)
+                            : "audio_duck off gain=1.00")
                     }
                 }
                 guard let data = self.resample48Stereo16(buffer, through: stream) else { return }
                 if isAlert {
-                    // 1.7.5 之前：语音整包塞进 alertBuf，pump 每块只混 min(库存, 1024)。
-                    // 101 每包 960 帧、输出块 1024 帧，每块末尾永远差 64 帧没有语音 →
-                    // 每秒 47 次 1.33ms 的断裂，听感就是「一卡一卡、一顿一顿」。
-                    // 1.7.5 起改成：语音按自己的真实帧时间轴直接叠进 mixer（不占音乐时间轴），
-                    // 语音连续铺满，音乐照旧。
-                    guard Self.peak(data) > 260 else { return }   // 静音包不占时间轴
+                    // 静音包不占时间轴：101 建流时 iOS 会连发一串 3 字节 Opus DTX 空帧
+                    // （日志里 110 个），102 那边还有 6 字节 AAC 占位包，解出来峰值都是 0。
+                    guard Self.peak(data) > 260 else { return }
                     let frames48 = Int64(data.count / (CarLifePCMAccumulator.channels * 2))
                     guard frames48 > 0 else { return }
-                    var at = self.nextFrame
-                    if let af = self.alertFrame {
-                        // 语音和音乐的帧速率都是 48000/s（960 帧/20ms、1024 帧/21.33ms），
-                        // 正常情况下两者同步漂移不到一帧。只允许超前一块，防止顶飞音乐。
-                        at = max(self.nextFrame, min(af, self.nextFrame + Int64(CarLifePCMAccumulator.packetFrames)))
+                    // 语音不再写进音乐 mixer，也不再被 nextFrame 拖着走。
+                    // 以前是 at = max(nextFrame, min(af, nextFrame + 1024))：
+                    // 音乐每包 1024 帧、语音每包 960 帧，语音每包被顶掉 64 帧，
+                    // 包与包之间固定留 1.33ms 空洞，每秒约 47 次 → 一个字被切成三截。
+                    // 现在语音进自己的连续队列，出块时按「绝对帧位置」逐采样叠加，
+                    // 起点不需要对齐 1024 的块边界，铺出来是一条无缝的线。
+                    if self.alertCursor < 0 {
+                        // 开口前预垫两整块（约 43ms），先把解码和网络抖动吃掉，不让第一块就欠着放。
+                        self.alertCursor = self.emittedFrames + Int64(CarLifePCMAccumulator.packetFrames * 2)
                     }
-                    self.mixer.add(data, atFrame: at, boost: false)
-                    self.alertFrame = at + frames48
+                    data.withUnsafeBytes { raw in
+                        let p = raw.bindMemory(to: Int16.self)
+                        self.alertBuf.append(contentsOf: p)
+                    }
                     self.alertUntil = nowUp + 0.8
-                    self.outQueue.append(contentsOf: self.mixer.drain())
-                    if self.outQueue.count > self.targetBlocks + 10 {
-                        self.outQueue.removeFirst(self.outQueue.count - (self.targetBlocks + 2))
-                    }
                     self.pump()
                     self.debugNs += Int64((ProcessInfo.processInfo.systemUptime - tBeg) * 1_000_000)
                     return
@@ -249,35 +254,47 @@ final class CarLifeUSBAudioBridge {
                 self.duckGain = 1
             } else {
                 self.duckGain = gain
-                self.duckUntil = milliseconds > 0
-                    ? ProcessInfo.processInfo.systemUptime + Double(milliseconds) / 1000
-                    : Double.greatestFiniteMagnitude
+                // iOS 每 500ms 会重发一次 duckAudio。以前按它给的 durationMs 到点就恢复，
+                // 于是半秒抬一次、音乐忽大忽小（日志里 10 秒翻了 6 次）。
+                // 现在一直压着，只在 unduckAudio 时才抬；6 秒兜底防止它不发 unduck 把音乐压死。
+                let hold = max(6.0, Double(milliseconds) / 1000)
+                self.duckUntil = ProcessInfo.processInfo.systemUptime + hold
             }
         }
     }
 
-    private func overlayAlert(_ data: Data) {
-        let src = data.withUnsafeBytes { Array($0.bindMemory(to: Int16.self)) }
-        guard !src.isEmpty else { return }
-        alertBuf.append(contentsOf: src)
-        if alertBuf.count > Self.alertCap { alertBuf.removeFirst(alertBuf.count - Self.alertCap) }
-        lastAlertAt = ProcessInfo.processInfo.systemUptime
-        let blockSamples = CarLifePCMAccumulator.packetFrames * CarLifePCMAccumulator.channels
-        if !alertPrimed, alertBuf.count >= blockSamples * 3 { alertPrimed = true }
-    }
-
-    /// 把一个播出块和缓冲区里的语音混在一起（采样级相加，超限削顶）。
-    private func mixAlert(into block: Data) -> Data {
-        let need = CarLifePCMAccumulator.packetFrames * CarLifePCMAccumulator.channels
-        let n = min(alertBuf.count, need)
-        guard n > 0 else { return block }
-        var out = block.withUnsafeBytes { Array($0.bindMemory(to: Int16.self)) }
-        guard out.count >= n else { return block }
-        for i in 0..<n {
-            let v = Int(out[i]) + Int(alertBuf[i])
-            out[i] = Int16(max(-32768, min(32767, v)))
+    /// 把语音队列里落在这一块（frame ..< frame+1024）的采样按绝对位置叠上去。
+    /// 语音起点可以是任意帧号，跨块自动拆分，所以 960 帧一包也能铺成连续的线。
+    private func mixAlert(into block: Data, atFrame frame: Int64) -> Data {
+        guard alertCursor >= 0, !alertBuf.isEmpty else { return block }
+        let ch = CarLifePCMAccumulator.channels
+        let blockFrames = Int64(CarLifePCMAccumulator.packetFrames)
+        let blockEnd = frame + blockFrames
+        let queued = Int64(alertBuf.count / ch)
+        // 语音还整段排在这块后面：这一块不动它。
+        if alertCursor >= blockEnd { return block }
+        if alertCursor + queued <= frame {
+            // 语音整段都落在已经播过的位置（队列被饿死了），丢掉重新预垫，
+            // 否则游标永远卡在过去，后面每一包都对不上。
+            alertBuf.removeAll(keepingCapacity: true)
+            alertCursor = -1
+            return block
         }
-        alertBuf.removeFirst(n)
+        var out = block.withUnsafeBytes { Array($0.bindMemory(to: Int16.self)) }
+        guard out.count >= Int(blockFrames) * ch else { return block }
+        let from = max(frame, alertCursor)
+        let to = min(blockEnd, alertCursor + queued)
+        guard to > from else { return block }
+        let srcStart = Int((from - alertCursor) * Int64(ch))
+        let dstStart = Int((from - frame) * Int64(ch))
+        let count = Int((to - from) * Int64(ch))
+        for i in 0..<count {
+            let v = Int(out[dstStart + i]) + Int(alertBuf[srcStart + i])
+            out[dstStart + i] = Int16(max(-32768, min(32767, v)))
+        }
+        // 已经播出（或已经过期）的部分丢掉。
+        let consumed = Int((to - alertCursor) * Int64(ch))
+        if consumed > 0 { alertBuf.removeFirst(consumed); alertCursor = to }
         return out.withUnsafeBufferPointer { Data(buffer: $0) }
     }
 
@@ -384,13 +401,17 @@ final class CarLifeUSBAudioBridge {
         if clockStart == nil { clockStart = now; emittedFrames = 0 }
         let blockSamples = CarLifePCMAccumulator.packetFrames * CarLifePCMAccumulator.channels
         // 语音播完、缓冲也空了，过 0.6 秒复位，下次开口重新预垫。
-        if alertPrimed, alertBuf.isEmpty, now - lastAlertAt > 0.6 { alertPrimed = false }
+        if alertCursor >= 0, alertBuf.isEmpty, now - lastAlertAt > 0.6 {
+            alertPrimed = false
+            alertCursor = -1
+        }
         // 音乐没在播（或还没起播）时，语音自己凑块，不然会一直憋在缓冲里不出声。
-        if outQueue.isEmpty, alertPrimed, alertBuf.count >= blockSamples {
-            var block = [Int16](repeating: 0, count: blockSamples)
-            for i in 0..<blockSamples { block[i] = alertBuf[i] }
+        if outQueue.isEmpty, alertCursor >= 0, alertBuf.count >= blockSamples {
+            // 音乐没在播（或还没起播）：语音自己成块发出去，不然会一直憋在队列里不出声。
+            let block = Array(alertBuf.prefix(blockSamples))
             alertBuf.removeFirst(blockSamples)
             outQueue.append((block.withUnsafeBufferPointer { Data(buffer: $0) }, emittedFrames))
+            alertCursor = emittedFrames + Int64(CarLifePCMAccumulator.packetFrames)
             if !primed48 { primed48 = true; clockStart = now }
         }
         // 起播先垫 targetBlocks 块（默认 2 块 = 43ms），之后按真实时间放行。
@@ -409,7 +430,7 @@ final class CarLifeUSBAudioBridge {
         }
         while !outQueue.isEmpty, emittedFrames + Int64(CarLifePCMAccumulator.packetFrames) <= allowed {
             var item = outQueue.removeFirst()
-            if alertPrimed, !alertBuf.isEmpty { item.0 = mixAlert(into: item.0) }
+            if alertCursor >= 0 { item.0 = mixAlert(into: item.0, atFrame: item.1) }
             let ms = UInt32(max(0, item.1) * 1000 / Int64(CarLifePCMAccumulator.sampleRate))
             sink?(.music, item.0, ms)
             emittedFrames += Int64(CarLifePCMAccumulator.packetFrames)
@@ -443,6 +464,7 @@ final class CarLifeUSBAudioBridge {
         outQueue.removeAll(keepingCapacity: true)
         alertBuf.removeAll(keepingCapacity: true)
         alertFrame = nil
+        alertCursor = -1
     }
 
     private func emit(_ packets: [(Data, Int64)]) {

@@ -261,14 +261,26 @@ final class LocalNativeReceiver {
                     let params = (dict["params"] as? [String: Any]) ?? [:]
                     let ms = (params["durationMs"] as? NSNumber)?.intValue
                         ?? (params["DurationMs"] as? NSNumber)?.intValue ?? 0
-                    let volume = (params["volume"] as? NSNumber)?.floatValue
-                        ?? (params["Volume"] as? NSNumber)?.floatValue
+                    // iOS 这里的 volume 是「字符串形式的 dB」——日志实录：
+                    // volume = "-13.97939968109131"，durationMs = 500。
+                    // 以前只按 NSNumber 取，字符串取不到就退回写死的 0.30，
+                    // 等于完全没照它的意思压。现在字符串 / 数字都收，负值按 dB 换算成线性。
+                    let rawVolume: Float? = {
+                        if let n = params["volume"] as? NSNumber { return n.floatValue }
+                        if let n = params["Volume"] as? NSNumber { return n.floatValue }
+                        if let str = params["volume"] as? String { return Float(str) }
+                        if let str = params["Volume"] as? String { return Float(str) }
+                        return nil
+                    }()
+                    let linearVolume: Float? = rawVolume.map { v in
+                        v <= 0 ? powf(10, v / 20) : min(v, 1)
+                    }
                     if type.lowercased().contains("unduck") {
                         log("carplay_unduck type=\(type)")
                         DispatchQueue.main.async { [weak self] in self?.onDuckAudio?(1.0, 0) }
                     } else {
-                        log("carplay_duck type=\(type) ms=\(ms) volume=\(volume.map { String(format: "%.2f", $0) } ?? "none")")
-                        let gain = volume.map { min(max($0, 0.05), 1.0) } ?? 0.30
+                        log("carplay_duck type=\(type) ms=\(ms) raw=\(rawVolume.map { String(format: "%.2f", $0) } ?? "none") linear=\(linearVolume.map { String(format: "%.2f", $0) } ?? "none")")
+                        let gain = linearVolume.map { min(max($0, 0.05), 1.0) } ?? 0.30
                         DispatchQueue.main.async { [weak self] in self?.onDuckAudio?(gain, ms) }
                     }
                 }
