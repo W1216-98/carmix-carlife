@@ -127,9 +127,7 @@ final class CarLifeSession {
 
     /// Newer receivers (CarLife 4.3) send no challenge and wait for the sender's 65611.
     private static let unsolicitedAuthAfterNs: Int64 = 3_000_000_000
-    // 无线每 5 秒才要一次关键帧，丢一帧后车机端要干等 5 秒才有新 IDR 可用，
-    // 表现就是花屏/卡住好一会儿。CarMode 是每秒要一次，照样跑得动，这里对齐它。
-    private static let keyframeRefreshIntervalNs: Int64 = 1_000_000_000
+    private static let keyframeRefreshIntervalNs: Int64 = 5_000_000_000
     private static let quietRxIds: Set<Int> = [131074, 425985, 425998, 360449]
     private static let quietTxIds: Set<Int> = [
         131073, 131074, 0x30001, 0x30002, 0x30006,

@@ -67,15 +67,19 @@ enum CarPlayInfo {
         if config.audioEnabled {
             // Wireless CarPlay requires a compressed codec for every interactive
             // voice/alternate category, even when only music is currently playing.
-            let types: [(Int, String)] = [(100,"compatibility"),(100,"default"),
-                (100,"telephony"),(100,"speechRecognition")]
+            let types: [(Int, String)] = [(100,"compatibility"),(101,"compatibility"),(100,"default"),
+                (100,"media"),(100,"alert"),(100,"telephony"),(100,"speechRecognition"),(101,"default")]
             let profiles: [(Int, String, Int, Int)] = [
                 (100, "compatibility", 0x8854, 0x54),
+                (101, "compatibility", 0x8800, 0),
                 // 实测：这组声明下 iOS 会真的送 662~715 字节的 AAC 真实音频包，
                 // 改成 LPCM 反而让音频流起不来，所以保持原样。
                 (100, "default", 0x30000050, 0x30000050),
+                (100, "media", 0x8800, 0),
+                (100, "alert", 0x40008800, 0),
                 (100, "telephony", 0x70000150, 0x70000150),
                 (100, "speechRecognition", 0x20000040, 0x20000040),
+                (101, "default", 0x40008800, 0),
                 (102, "media", 0xc00000, 0)]
             info["audioFormats"] = profiles.map { type, audioType, output, input -> [String: Any] in
                 var entry: [String: Any] = ["type": type, "audioType": audioType, "audioOutputFormats": output]
@@ -85,7 +89,7 @@ enum CarPlayInfo {
             // A type-only latency entry is the fallback for requests without an audioType.
             // Non-zero output latency matches the real prebuffer in CarPlayAudio (40 ms PCM/Opus, 180 ms AAC).
             info["audioLatencies"] = (types + [(102,"media"),(102,"default")]).map { ["type": $0.0, "audioType": $0.1, "inputLatencyMicros": 0, "outputLatencyMicros": $0.0 == 102 ? 200000 : 50000] as [String: Any] }
-                + [100, 102].map { ["type": $0, "inputLatencyMicros": 0, "outputLatencyMicros": $0 == 102 ? 200000 : 50000] as [String: Any] }
+                + [100, 101, 102].map { ["type": $0, "inputLatencyMicros": 0, "outputLatencyMicros": $0 == 102 ? 200000 : 50000] as [String: Any] }
         }
         return info
     }
