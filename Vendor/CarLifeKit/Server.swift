@@ -9,6 +9,8 @@ protocol CarLifeServerDelegate: AnyObject {
     func serverDidTouch(_ event: CarLifeTouchEvent)
     func serverDidKey(_ key: CarLifeKey)
     func serverRequestsKeyframe()
+    /// 车机自己从桌面点回 CarLife，重新要视频。
+    func serverDidResumeVideo()
     func serverDidSendVideo(bytes: Int)
     func serverDidReceiveFeatures(_ features: [CarLifeReceiverFeature])
     func serverDidUpdateDiscovery(_ progress: CarLifeDiscoveryProgress)
@@ -393,6 +395,7 @@ final class CarLifeServer: CarLifeSessionHost {
         notify { $0.serverDidNegotiate(width: width, height: height, fps: fps, frameWidth: frameWidth, frameHeight: frameHeight) }
     }
     func sessionRequestsKeyframe() { notify { $0.serverRequestsKeyframe() } }
+    func sessionDidResumeVideo() { notify { $0.serverDidResumeVideo() } }
     func sessionDidTouch(_ event: CarLifeTouchEvent) { notify { $0.serverDidTouch(event) } }
     func sessionDidReceiveFeatures(_ features: [CarLifeReceiverFeature]) { notify { $0.serverDidReceiveFeatures(features) } }
     func sessionDidRequestDataSubscription(_ modules: [CarLifeDataModule]) {

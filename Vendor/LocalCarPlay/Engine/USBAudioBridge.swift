@@ -66,6 +66,8 @@ final class CarLifeUSBAudioBridge {
     /// 导航/提示音先攒在这里，由 pump 按输出时钟逐块混进去。
     /// 直接改队首块会被 pump 抢在前面发走，语音就断成一段一段——这正是"一卡一卡"的来源。
     private var alertBuf: [Int16] = []
+    /// 导航播报在 48k 主时间轴上的写指针。语音包天然连续，靠它把 960 帧一包铺成无缝一条。
+    private var alertFrame: Int64?
     private static let alertCap = 48_000 * 2
     /// 语音先攒够 3 块（约 64ms）再开口，把解码和网络的抖动吸收掉；语音停了自动复位。
     private var alertPrimed = false
@@ -173,14 +175,27 @@ final class CarLifeUSBAudioBridge {
                 }
                 guard let data = self.resample48Stereo16(buffer, through: stream) else { return }
                 if isAlert {
-                    // 导航播报不能按 nextFrame 顺序追加：那会把 101 的帧排到音乐后面，
-                    // 两路各 48k 帧/秒往同一个 48k 播放时钟里塞，输入速率翻倍，
-                    // mixer 两秒就顶到上限开始丢头 → 语音被砍成碎片（一卡一卡），
-                    // 歌曲也跟着被丢 → 切歌后十几秒才对上。
-                    // 正确做法：语音直接叠加到"即将发送的队首块"上，不占时间轴、不增长队列。
-                    let loud = Self.peak(data) > 500
-                    if loud { self.alertUntil = nowUp + 0.8 }
-                    self.overlayAlert(data)
+                    // 1.7.5 之前：语音整包塞进 alertBuf，pump 每块只混 min(库存, 1024)。
+                    // 101 每包 960 帧、输出块 1024 帧，每块末尾永远差 64 帧没有语音 →
+                    // 每秒 47 次 1.33ms 的断裂，听感就是「一卡一卡、一顿一顿」。
+                    // 1.7.5 起改成：语音按自己的真实帧时间轴直接叠进 mixer（不占音乐时间轴），
+                    // 语音连续铺满，音乐照旧。
+                    guard Self.peak(data) > 260 else { return }   // 静音包不占时间轴
+                    let frames48 = Int64(data.count / (CarLifePCMAccumulator.channels * 2))
+                    guard frames48 > 0 else { return }
+                    var at = self.nextFrame
+                    if let af = self.alertFrame {
+                        // 语音和音乐的帧速率都是 48000/s（960 帧/20ms、1024 帧/21.33ms），
+                        // 正常情况下两者同步漂移不到一帧。只允许超前一块，防止顶飞音乐。
+                        at = max(self.nextFrame, min(af, self.nextFrame + Int64(CarLifePCMAccumulator.packetFrames)))
+                    }
+                    self.mixer.add(data, atFrame: at, boost: false)
+                    self.alertFrame = at + frames48
+                    self.alertUntil = nowUp + 0.8
+                    self.outQueue.append(contentsOf: self.mixer.drain())
+                    if self.outQueue.count > self.targetBlocks + 10 {
+                        self.outQueue.removeFirst(self.outQueue.count - (self.targetBlocks + 2))
+                    }
                     self.pump()
                     self.debugNs += Int64((ProcessInfo.processInfo.systemUptime - tBeg) * 1_000_000)
                     return
@@ -381,6 +396,7 @@ final class CarLifeUSBAudioBridge {
         emittedFrames = 0
         outQueue.removeAll(keepingCapacity: true)
         alertBuf.removeAll(keepingCapacity: true)
+        alertFrame = nil
     }
 
     private func emit(_ packets: [(Data, Int64)]) {

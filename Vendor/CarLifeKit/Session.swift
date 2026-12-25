@@ -17,6 +17,8 @@ protocol CarLifeSessionHost: AnyObject {
     func sessionDidNegotiateVideo(width: Int, height: Int, fps: Int, frameWidth: Int, frameHeight: Int)
     /// Asks the video source for a keyframe.
     func sessionRequestsKeyframe()
+    /// 车机自己从 Android 桌面点回 CarLife，重新要视频：需要重播编码信息和关键帧。
+    func sessionDidResumeVideo()
     func sessionDidTouch(_ event: CarLifeTouchEvent)
     func sessionDidReceiveFeatures(_ features: [CarLifeReceiverFeature])
     func sessionDidKey(_ key: CarLifeKey)
@@ -30,6 +32,7 @@ extension CarLifeSessionHost {
     func sessionDidReceiveFeatures(_ features: [CarLifeReceiverFeature]) {}
     func sessionDidRequestDataSubscription(_ modules: [CarLifeDataModule]) {}
     func sessionDidChangeDataSubscription(started: Bool, modules: [CarLifeDataModule]) {}
+    func sessionDidResumeVideo() {}
 }
 
 /// One CarLife session driving the head unit's handshake.
@@ -74,6 +77,7 @@ final class CarLifeSession {
     private(set) var authenticated = false
     /// Exposed so the server stops probing once the head unit has authenticated.
     private(set) var streaming = false
+    private var videoRequestedOnce = false
     private(set) var width = 0
     private(set) var height = 0
     private(set) var fps: Int
@@ -198,15 +202,25 @@ final class CarLifeSession {
         // 视频走通道 2，发 0x20002 = 131074 就是对端「这一路投屏结束」的标准语义：
         // 车机端 CarLife 收到后结束投屏、退回它自己的桌面，而控制通道和心跳完全保留。
         // 之前猜的 SCREEN_OFF(65561) 只是让车机停解码，所以画面冻在最后一帧。
-        let videoStop = send(2, 131074)
+        let videoStop = false
         // 调试用：逐个试候选的「回桌面」消息号，找到车机认的那一个再固化。
         var probe = false
         if probeID > 0 {
             probe = send(1, probeID)
             diagnostic("car_home_probe id=\(probeID) sent=\(probe)")
         }
-        diagnostic("car_background_notice sent=\(background) id=65562 video_stop=\(videoStop) id=131074(ch2) probe=\(probeID) sent=\(probe) session_kept=true")
-        return background || videoStop || probe
+        // 刻意不再主动发通道 2 的 STOP：那把「投屏结束」告诉 iOS 以后，iOS 会把 CarPlay 音频
+        // 静音掉（音乐跟着没声），再点进来还会黑屏。车机认 probe 号后会自己回 video_stopped。
+        // 万一 1.5 秒没退，再补一次标准 STOP 兜底，保证一定回得去桌面。
+        if probeID > 0 {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+                guard let self, self.isActive, self.streaming else { return }
+                let ok = self.send(2, 131074)
+                self.diagnostic("car_home_fallback video_stop id=131074(ch2) sent=\(ok) cause=no_video_stopped_in_1s5")
+            }
+        }
+        diagnostic("car_background_notice sent=\(background) id=65562 video_stop=\(videoStop) probe=\(probeID) sent=\(probe) session_kept=true")
+        return background || probe
     }
 
     /// 从车机桌面回来时重播一次视频编码信息，车机才知道接下来该怎么解画面。
@@ -290,6 +304,10 @@ final class CarLifeSession {
             case 98311: try handleVideoNegotiation(message)
             case 98313:
                 try require(authenticated && width > 0, "unexpected_phase")
+                // 车机从自己的桌面点回 CarLife 时会再要一次视频。这时候编码器可能被停过，
+                // 必须重播编码信息 + 重新起编码（强制 IDR），否则车机拿到码流也解不出画面 —— 黑屏。
+                let reentered = !streaming && videoRequestedOnce
+                videoRequestedOnce = true
                 if accessorySession {
                     accessoryHandshakeComplete = true
                     accessoryVideo.start()
@@ -302,6 +320,10 @@ final class CarLifeSession {
                 stage("video_requested")
                 lastKeyframeRequestAt = clock()
                 host?.sessionRequestsKeyframe()
+                if reentered {
+                    diagnostic("car_reentered_video 车机点回 CarLife，重播编码信息并强制关键帧")
+                    host?.sessionDidResumeVideo()
+                }
             case 98315:
                 if authenticated { host?.sessionRequestsKeyframe() }
             case 98314:

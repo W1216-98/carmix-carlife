@@ -525,18 +525,24 @@ private final class NativeMicrophone {
         do {
             #if os(iOS)
             let session = AVAudioSession.sharedInstance()
-            try? session.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker, .mixWithOthers])
-            try? session.setActive(true)
+            do {
+                try session.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker, .mixWithOthers])
+            } catch {
+                onLog?(CWL("麦克风会话类别设置失败：{1}，退回不混音", [String(describing: error.localizedDescription)]))
+                try? session.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker])
+            }
+            do { try session.setActive(true) } catch {
+                onLog?(CWL("麦克风会话激活失败：{1}", [String(describing: error.localizedDescription)]))
+            }
             #endif
             if format.isOpus { opusEncoder = try NativeOpusEncoder(rate: rate) }
-            let input = engine.inputNode.outputFormat(forBus: 0)
-            guard input.sampleRate > 0, input.channelCount > 0,
-                  let output = AVAudioFormat(standardFormatWithSampleRate: Double(rate), channels: 1),
-                  let converter = AVAudioConverter(from: input, to: output) else { throw ProtocolError.malformed(CWL("麦克风格式")) }
-            self.converter = converter
             connection.start(queue: .main)
             let slots = self.slots
-            engine.inputNode.installTap(onBus: 0, bufferSize: 1024, format: input) { [weak self] buffer, _ in
+            // 关键：tap 的格式交给系统自己定（format: nil），转换器等第一次拿到真实 buffer 再建。
+            // 之前在这里直接用 inputNode.outputFormat 建 converter，会话刚从 Playback 切到
+            // playAndRecord 时那个格式还没就绪，就会抛「麦克风格式」，麦克风一直起不来 ——
+            // 微信发语音对方就听不到。
+            engine.inputNode.installTap(onBus: 0, bufferSize: 1024, format: nil) { [weak self] buffer, _ in
                 guard slots.wait(timeout: .now()) == .success else { return }
                 guard let copy = AVAudioPCMBuffer(pcmFormat: buffer.format, frameCapacity: buffer.frameLength) else { slots.signal(); return }
                 copy.frameLength = buffer.frameLength
@@ -558,8 +564,27 @@ private final class NativeMicrophone {
             onLog?(CWL("{1} 麦克风已启动：{2} Hz 单声道", [String(describing: format.name), String(describing: rate)]))
         } catch { onLog?(CWL("无法启动麦克风：{1}", [String(describing: error.localizedDescription)])); stop() }
     }
+    /// 第一次拿到真实 buffer 时按它建转换器，之后一直复用。
+    private func makeConverter(for input: AVAudioFormat) -> AVAudioConverter? {
+        guard let output = AVAudioFormat(standardFormatWithSampleRate: Double(rate), channels: 1),
+              let made = AVAudioConverter(from: input, to: output) else { return nil }
+        converter = made
+        onLog?(CWL("麦克风格式已就绪：{1} Hz / {2} 声道 → {3} Hz 单声道", [
+            String(describing: Int(input.sampleRate)),
+            String(describing: input.channelCount),
+            String(describing: rate)]))
+        return made
+    }
+
     private func send(_ input: AVAudioPCMBuffer) {
-        guard let converter else { return }
+        let converter: AVAudioConverter
+        if let existing = self.converter { converter = existing }
+        else if let made = makeConverter(for: input.format) { converter = made }
+        else {
+            failures += 1
+            if failures <= 3 { onLog?(CWL("麦克风转换器建立失败：{1} Hz / {2} 声道", [String(describing: Int(input.format.sampleRate)), String(describing: input.format.channelCount)])) }
+            return
+        }
         do {
             let capacity = AVAudioFrameCount(ceil(Double(input.frameLength) * Double(rate) / input.format.sampleRate)) + 32
             guard let output = AVAudioPCMBuffer(pcmFormat: converter.outputFormat, frameCapacity: capacity) else { return }
@@ -598,6 +623,16 @@ private final class NativeMicrophone {
         guard active else { return }; active = false
         if installedTap { engine.inputNode.removeTap(onBus: 0); installedTap = false }
         engine.stop(); connection.cancel(); converter = nil; pending.removeAll()
+        #if os(iOS)
+        // 采集结束必须把会话类别退回纯播放：挂在 playAndRecord 上会让 iOS 认为这是通话类
+        // 会话，CarPlay 的音乐/微信语音混音会被打断 —— 表现就是「音乐突然没声、微信语音静音」。
+        let session = AVAudioSession.sharedInstance()
+        if session.category == .playAndRecord {
+            try? session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+            try? session.setActive(true)
+            onLog?(CWL("麦克风已停止，音频会话恢复为播放"))
+        }
+        #endif
     }
 }
 

@@ -836,7 +836,7 @@ struct VehicleButtonsView: View {
                     }
                 }
                 .pickerStyle(.navigationLink)
-                Text("官方车机端不认通道 2 STOP 之外的「回桌面」命令，CarMode 用的是它自己私有库里的 receiver_home，消息号查不到明文。这里把候选号逐个列出来：选一个、点一次车辆图标、看车机是不是退回自己的 Android 桌面。哪一项有效就告诉我，我固化成正式功能。每次只会额外发一条，不影响画面和连接。")
+                Text("默认 0x10021（65569）已实测有效：点车辆图标，车机退回它自己的 Android 桌面，连接和音频都不断，在车机上再点 CarLife 图标画面立刻接回。这一项一般不用改，留着给别的车机试。\n「不发」＝只发回桌面请求，1.5 秒还没退才补一条标准 STOP（那条会把投屏结束告诉 iOS，音乐会被静音，所以只作兜底）。")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
                 LabeledContent {

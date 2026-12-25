@@ -477,7 +477,11 @@ final class CarLifeWiredLink: NSObject, StreamDelegate, CarLifeSessionHost {
         carlife?.notifyForegroundToCar()
     }
 
+    /// 车机点回 CarLife 重进：重播视频编码信息，车机才按新码流解画面。
+    func reannounceVideoInfo() { _ = carlife?.reannounceVideoInfo() }
+
     func sessionRequestsKeyframe() { delegate?.serverRequestsKeyframe() }
+    func sessionDidResumeVideo() { delegate?.serverDidResumeVideo() }
     func sessionDidTouch(_ event: CarLifeTouchEvent) { delegate?.serverDidTouch(event) }
     func sessionDidReceiveFeatures(_ features: [CarLifeReceiverFeature]) { delegate?.serverDidReceiveFeatures(features) }
     func sessionDidRequestDataSubscription(_ modules: [CarLifeDataModule]) {

@@ -323,11 +323,11 @@ final class ProbeModel: NSObject, ObservableObject {
     /// 点车辆图标时额外发给车机的候选「回桌面」消息号（0 = 只发通道 2 STOP）。
     /// CarMode 那个 receiver_home 是它自己 Rust 库的私有消息，号查不到明文，
     /// 这里把候选号列出来逐个试，找到车机真认的那一个再固化。
-    @Published var homeProbeID = 0 {
+    @Published var homeProbeID = 65569 {
         didSet { defaults.set(homeProbeID, forKey: "carmix.homeProbe.id") }
     }
     let homeProbeChoices: [(String, Int)] = [
-        ("不发（只用通道 2 STOP）", 0),
+        ("不发（只等 1.5 秒兜底 STOP）", 0),
         ("0x10020（65568）", 65568),
         ("0x10021（65569）", 65569),
         ("0x10026（65574）", 65574),
@@ -449,7 +449,8 @@ final class ProbeModel: NSObject, ObservableObject {
         showVehicleButton = defaults.object(forKey: "carmix.showVehicleButton") as? Bool ?? true
         rightHandDrive = defaults.bool(forKey: "carmix.rightHandDrive")
         carPlayIconMM = defaults.integer(forKey: "carmix.carplay.iconMM")
-        homeProbeID = defaults.integer(forKey: "carmix.homeProbe.id")
+        // 65569（0x10021）已实测能让车机退回它自己的 Android 桌面，作为默认固化值。
+        homeProbeID = (defaults.object(forKey: "carmix.homeProbe.id") as? Int) ?? 65569
         if defaults.object(forKey: "carmix.returnCarUI.keepSession") != nil {
             returnCarUIKeepsSession = defaults.bool(forKey: "carmix.returnCarUI.keepSession")
         }
@@ -982,6 +983,15 @@ final class ProbeModel: NSObject, ObservableObject {
             }
             telemetry.recordTouch()
             carPlay.carTouches(event.contacts, width: width, height: height)
+        case .videoResumed:
+            guard videoTransport == nil || videoTransport == origin else { return }
+            log("car_ui_reenter 车机点回 CarLife：重播编码信息 + 重新起编码（强制 IDR）")
+            returnedToCarUI = false
+            phaseTitle = "车机已回到 CarPlay 画面（连接一直没断）"
+            server?.reannounceVideoInfo()
+            wired?.reannounceVideoInfo()
+            resumeAudioSinkIfNeeded()
+            startEncoding()
         case .features(let features): receiverFeatures = features
         case .dataSubscription(let modules):
             guard videoTransport == nil || videoTransport == origin else { return }
@@ -1277,7 +1287,10 @@ final class ProbeModel: NSObject, ObservableObject {
         returnedToCarUI = true
         stopVideo()
         actualFPS = 0
-        carPlay.audioBridge.setSink(nil)
+        // 只有「断开连接回桌面」才把音频汇点摘掉。保持连接那一档必须继续把音频往车机送：
+        // 一旦置空，iOS 侧认为没人听，CarPlay 主音频会变静音（音乐跟着停），
+        // 再点进来还会黑屏（1.7.6 实测）。
+        if !returnCarUIKeepsSession { carPlay.audioBridge.setSink(nil) }
         if returnCarUIKeepsSession {
             // 会话一点不动：控制通道、心跳、所有 TCP 连接全保留，只把视频这一路按协议 STOP 掉。
             // 车机端 CarLife 结束投屏、退回自己的桌面，再点进来时我们重播编码信息就继续。
@@ -1285,7 +1298,7 @@ final class ProbeModel: NSObject, ObservableObject {
             wired?.notifyCarBackground()
             phaseTitle = "已返回 Android 桌面（连接保持）：在车机上点 CarLife 图标，画面立刻接回"
             discovery = "已返回 Android 桌面 · 连接没断，点 CarLife 图标立刻接回"
-            log("car_ui_return mode=keep_session 视频通道 STOP，会话与心跳保留")
+            log("car_ui_return mode=keep_session 发回桌面请求 probe=\(homeProbeID)，会话/心跳/音频全保留")
         } else {
             // 「返回 Android 桌面」：结束这次投屏，同时暂停发现广播 —— 不暂停的话车机 CarLife
             // 十几秒后收到广播又自己连回来，看着就像点了没返回（1.7.2 就是这个毛病）。
@@ -1574,6 +1587,23 @@ final class ProbeModel: NSObject, ObservableObject {
         startEncoding()
     }
 
+    /// 从车机桌面回来后，把音频汇点接回去（保持连接那一档本来没摘，这里兜一层，幂等）。
+    func resumeAudioSinkIfNeeded() {
+        if let server, audioRoute.usesCarLifeAudio {
+            carPlay.audioBridge.setSink { [weak server] lane, bytes, stamp in
+                server?.sendPCM(lane, data: bytes, timestamp: stamp)
+            }
+            log("car_ui_reenter audio_sink=restored wireless")
+            return
+        }
+        if let link = wired {
+            carPlay.audioBridge.setSink { [weak link] lane, bytes, stamp in
+                link?.sendPCM(lane, data: bytes, timestamp: stamp)
+            }
+            log("car_ui_reenter audio_sink=restored wired")
+        }
+    }
+
     private func startEncoding() {
         guard width > 0, height > 0, carPlay.isReady else { return }
         // Bind the negotiated link once. Per-frame main-actor tasks used to form an unbounded
@@ -1731,6 +1761,7 @@ private final class ProbeTransportObserver: CarLifeServerDelegate {
         case features([CarLifeReceiverFeature])
         case dataSubscription([CarLifeDataModule])
         case dataSubscriptionChange(Bool, [CarLifeDataModule])
+        case videoResumed
     }
     let origin: CarLifeConnectionMode
     private let receive: (Event) -> Void
@@ -1754,5 +1785,7 @@ private final class ProbeTransportObserver: CarLifeServerDelegate {
     }
     func serverDidKey(_ key: CarLifeKey) { receive(.key(key)) }
     func serverRequestsKeyframe() { receive(.keyframe) }
-    func serverDidSendVideo(bytes: Int) { receive(.videoWritten(bytes)) }
+    func serverDidResumeVideo() { receive(.videoResumed) }
+
+
 }
