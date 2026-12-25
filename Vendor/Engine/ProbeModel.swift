@@ -12,6 +12,8 @@ final class ProbeModel: NSObject, ObservableObject {
     @Published private(set) var touches: [CarLifeTouchContact] = []
     @Published private(set) var lastKey: CarLifeKey?
     @Published private(set) var negotiated = "未协商"
+    /// 真正在用的出帧帧率（协商后写进来），和车机上报值分开显示，避免「设了 60 却还显示 30」的误解。
+    @Published private(set) var actualFPS = 0
     @Published private(set) var stats = CarLifeTelemetrySnapshot()
     @Published private(set) var localAddress = ""
     @Published private(set) var gatewayAddress = ""
@@ -910,8 +912,11 @@ final class ProbeModel: NSObject, ObservableObject {
             if idle, videoTransport == origin {
                 videoTransport = nil
                 accessoryStreaming = false
-                stopVideo(); negotiated = "未协商"
-                discovery = "车机已断开，等待重新回连"
+                stopVideo(); negotiated = "未协商"; actualFPS = 0
+                // 是我们自己让车机回桌面导致的断开：别报成故障，等它点 CarLife 回来即可。
+                discovery = returnedToCarUI
+                    ? "车机已回到自己的桌面（不是断线）· 在车机上点 CarLife 图标就回来"
+                    : "车机已断开，等待重新回连"
                 if origin == .wired { server?.setExternalAccessoryActive(false) }
                 lastForwardedTurn = nil
             }
@@ -929,6 +934,14 @@ final class ProbeModel: NSObject, ObservableObject {
                 log("transport_negotiated origin=\(origin.rawValue)")
             }
             negotiated = "\(width)×\(height) · \(fps) fps（请求 \(frameWidth)×\(frameHeight)）"
+            actualFPS = fps
+            log("fps_shown actual=\(actualFPS) manual_cap=\(outputFrameCap)")
+            if returnedToCarUI {
+                // 车机点回 CarLife 重连上了：状态复位，画面继续。
+                returnedToCarUI = false
+                phaseTitle = "已回到 CarPlay 画面"
+                log("car_ui_resume_auto 车机重连后自动恢复")
+            }
             // 自动档：车机报上来的屏幕就是目标画布，让 iOS 立刻按它重渲染一次，
             // 这样画面是原生 1:1，不会先渲染 1280×720 再缩放。手动档不动。
             if outputWidthOverride == 0 && outputHeightOverride == 0 {
@@ -1240,12 +1253,14 @@ final class ProbeModel: NSObject, ObservableObject {
         // 这条 CarLife 会话和 CarPlay 会话都原样保留（心跳不断、端口不断），回来只需重推画面。
         returnedToCarUI = true
         stopVideo()
+        actualFPS = 0
         carPlay.audioBridge.setSink(nil)
         if returnCarUIKeepsSession {
             server?.notifyCarBackground()
             wired?.notifyCarBackground()
-            phaseTitle = "已回到车机桌面：连接保持，车机上点 CarLife 图标立刻回来"
-            log("car_ui_return mode=keep_session background_notice=true 停画面不断连")
+            phaseTitle = "已让车机回到自己的桌面：会话不断，车机上点 CarLife 图标立刻回来"
+            discovery = "车机已回到自己的桌面（连接保持）"
+            log("car_ui_return mode=keep_session background+screen_off 停画面不断连")
         } else {
             server?.dropSession(cause: "return_to_car_ui")
             wired?.notifyCarBackground()

@@ -187,22 +187,26 @@ final class CarLifeSession {
 
     func ownsChannel(_ channel: Int) -> Bool { channels[channel] != nil }
 
-    /// 车辆按钮「回车机桌面」：告诉车机「手机端退到后台」，让车机上的 CarLife 退回它自己的桌面，
+    /// 车辆按钮「回车机桌面」：告诉车机「手机端退到后台 + 关屏」，让车机上的 CarLife 退回它自己的桌面，
     /// 但这条会话完全保留 —— 不关 socket、不重置协议状态、心跳继续，回来只需重推画面。
-    /// 65562 = 0x1001A，和启动时发的前台通知 65563(0x1001B) 成对。
+    /// 65561 = 0x10019 SCREEN_OFF，与启动时发的 65560(0x10018 SCREEN_ON) 成对；
+    /// 65562 = 0x1001A BACKGROUND，与启动时发的前台通知 65563(0x1001B) 成对。
+    /// 实测只发 BACKGROUND 时车机端 CarLife 不理会，必须连着 SCREEN_OFF 一起发它才会退出投屏页。
     @discardableResult
     func notifyBackgroundToCar() -> Bool {
-        let ok = send(1, 65562)
-        diagnostic("car_background_notice sent=\(ok) id=65562 session_kept=true")
-        return ok
+        let background = send(1, 65562)
+        let screenOff = send(1, 65561)
+        diagnostic("car_background_notice sent=\(background) id=65562 screen_off=\(screenOff) id=65561 session_kept=true")
+        return background || screenOff
     }
 
-    /// 从「已退到后台」回到前台：告诉车机可以继续收画面。
+    /// 从「已退到后台」回到前台：开屏 + 宣告前台，并要一个关键帧，车机一回来就有画面。
     @discardableResult
     func notifyForegroundToCar() -> Bool {
-        let ok = send(1, 65563)
-        diagnostic("car_foreground_notice sent=\(ok) id=65563")
-        return ok
+        let screenOn = send(1, 65560)
+        let foreground = send(1, 65563)
+        diagnostic("car_foreground_notice screen_on=\(screenOn) id=65560 sent=\(foreground) id=65563")
+        return screenOn || foreground
     }
 
     func close(cause: String = "local_close") {

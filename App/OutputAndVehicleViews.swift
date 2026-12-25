@@ -41,10 +41,29 @@ struct OutputDetailView: View {
             } footer: {
                 Text("「自动」用对端上报的方向（车机基本都是横屏）；选「竖屏」会把 CarPlay 渲染成竖着的一块，给竖屏车机用。改完下次连车机生效。")
             }
-            Section("自动适配") {
-                Text(engine.negotiated == "未协商" ? "自动适配：连上车机后按它报的尺寸和帧率运行" : engine.negotiated)
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
+            Section {
+                if engine.negotiated == "未协商" {
+                    Text("自动适配：连上车机后按它报的尺寸和帧率运行")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                } else {
+                    Text(engine.negotiated)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+                HStack {
+                    Text("实际出帧").font(.footnote)
+                    Spacer()
+                    Text(engine.actualFPS > 0
+                         ? "\(engine.actualFPS) fps（\(engine.outputFrameCap > 0 ? "手动" : "跟随车机")）"
+                         : "还没开始出帧")
+                        .font(.footnote)
+                        .foregroundStyle(engine.actualFPS > 0 ? .primary : .secondary)
+                }
+            } header: {
+                Text("自动适配")
+            } footer: {
+                Text("上面一行是车机报给我们的画布和帧率，下面「实际出帧」才是真正在编码的帧率。车机上只报 30，但你在「帧率上限」里选 60，这里就会显示 60 fps（手动）——两个数字不一样是正常的。")
             }
         }
         .navigationTitle("显示")
@@ -88,7 +107,7 @@ struct FrameRateView: View {
                     }
                 }
             } footer: {
-                Text("这是编码帧率上限，同时会作为 iOS 渲染的帧率上限（最低 30）。连接中改编码立刻重开、画面闪一下；渲染帧率要重新开始一次投屏才变。车机自己要求更低时按车机的来。")
+                Text("手动选了就以你的为准：编码按这个出帧，iOS 也按它渲染（上限 60）。车机通常只上报 30，那是它的屏幕能力，不会再把你压回 30。想确认真的生效，去「显示」页看「实际出帧」，那里会写 60 fps（手动）。渲染帧率要重新开始一次投屏才变，编码是立即重开。")
             }
         }
         .navigationTitle("帧率上限")

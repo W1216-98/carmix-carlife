@@ -827,6 +827,9 @@ struct VehicleButtonsView: View {
                 }
                 .pickerStyle(.inline)
                 .labelsHidden()
+                Text("「连接不断」＝点一下 CarPlay 首页那颗车辆图标，App 会同时给车机发「退到后台 + 关屏」，让车机上的 CarLife 退出投屏回到自己的桌面；CarPlay 会话和监听都保留。车机上再点一下 CarLife，画面立刻接回来，不用重连。")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
                 LabeledContent {
                     Text(iconName.isEmpty ? "默认" : "自定义")
                 } label: {
