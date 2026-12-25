@@ -525,11 +525,10 @@ private final class NativeMicrophone {
         do {
             #if os(iOS)
             let session = AVAudioSession.sharedInstance()
-            // 实测日志里连续出现「麦克风会话类别设置失败 OSStatus 560557684（'!int' CannotInterruptOthers）」
-            // 和「Session activation failed / -10868」，麦克风一次都没起来，微信发语音对方听不到。
-            // 原因是音乐正在播、会话还是 playback+mixWithOthers，直接 setCategory(.playAndRecord)
-            // 等于去抢别人的音频，系统直接拒。正确顺序是先让出会话，再切类别，再激活，失败退避重试。
-            try? session.setActive(false, options: [.notifyOthersOnDeactivation])
+            // 1.7.9 的教训：这里原来先 setActive(false) 让出会话，结果把 BackgroundKeepAlive 的
+            // 静音保活播放器一起停了 —— 实测日志紧接着就是「后台保持恢复失败（音频路由变化）」
+            // 「后台保持恢复失败（后台音频维护）」，用户报「退到后台 3 秒就断连」。
+            // 保活靠的就是这个会话一直活着，所以任何时候都不许 deactivate，只切类别。
             var categoryOK = false
             for attempt in 1...3 {
                 do {
@@ -539,8 +538,7 @@ private final class NativeMicrophone {
                     break
                 } catch {
                     onLog?(CWL("麦克风会话类别设置失败（第 {1} 次）：{2}", [String(attempt), String(describing: error.localizedDescription)]))
-                    if attempt < 3 { Thread.sleep(forTimeInterval: 0.15) }
-                    try? session.setActive(false, options: [.notifyOthersOnDeactivation])
+                    if attempt < 3 { Thread.sleep(forTimeInterval: 0.1) }
                 }
             }
             if !categoryOK {
@@ -576,27 +574,55 @@ private final class NativeMicrophone {
             // 之前在这里直接用 inputNode.outputFormat 建 converter，会话刚从 Playback 切到
             // playAndRecord 时那个格式还没就绪，就会抛「麦克风格式」，麦克风一直起不来 ——
             // 微信发语音对方就听不到。
-            engine.inputNode.installTap(onBus: 0, bufferSize: 1024, format: nil) { [weak self] buffer, _ in
-                guard slots.wait(timeout: .now()) == .success else { return }
-                guard let copy = AVAudioPCMBuffer(pcmFormat: buffer.format, frameCapacity: buffer.frameLength) else { slots.signal(); return }
-                copy.frameLength = buffer.frameLength
-                let source = UnsafeMutableAudioBufferListPointer(buffer.mutableAudioBufferList)
-                let target = UnsafeMutableAudioBufferListPointer(copy.mutableAudioBufferList)
-                for index in 0..<source.count {
-                    if let src = source[index].mData, let dst = target[index].mData {
-                        dst.copyMemory(from: src, byteCount: Int(source[index].mDataByteSize))
+            installTap(slots: slots)
+            // 1.7.9 日志：setCategory 已经成功（「麦克风会话已切到 playAndRecord 并激活」），
+            // 但紧接着 engine.start() 抛 2003329396（'what'）—— 会话刚切完，inputNode 的硬件
+            // 格式还没生效，tap 装在旧格式上，引擎起不来。这里退避重装再起，三次都不行才放弃。
+            var started = false
+            for attempt in 1...3 {
+                do {
+                    try engine.start()
+                    started = true
+                    break
+                } catch {
+                    onLog?(CWL("麦克风引擎启动失败（第 {1} 次）：{2}", [String(attempt), String(describing: error.localizedDescription)]))
+                    if attempt < 3 {
+                        if installedTap { engine.inputNode.removeTap(onBus: 0); installedTap = false }
+                        engine.stop()
+                        Thread.sleep(forTimeInterval: 0.2)
+                        installTap(slots: slots)
                     }
                 }
-                DispatchQueue.main.async { [weak self] in
-                    defer { slots.signal() }
-                    guard let self, self.active else { return }
-                    self.send(copy)
-                }
             }
-            installedTap = true
-            try engine.start()
+            guard started else {
+                onLog?(CWL("麦克风引擎三次都没起来，本次语音上行不可用"))
+                stop(); return
+            }
             onLog?(CWL("{1} 麦克风已启动：{2} Hz 单声道", [String(describing: format.name), String(describing: rate)]))
         } catch { onLog?(CWL("无法启动麦克风：{1}", [String(describing: error.localizedDescription)])); stop() }
+    }
+    /// 装麦克风 tap。格式交给系统自己定（format: nil），转换器等第一次拿到真实 buffer 再建：
+    /// 会话刚从 Playback 切到 playAndRecord 时 inputNode 格式还没就绪，提前建会抛「麦克风格式」。
+    private func installTap(slots: DispatchSemaphore) {
+        guard !installedTap else { return }
+        engine.inputNode.installTap(onBus: 0, bufferSize: 1024, format: nil) { [weak self] buffer, _ in
+            guard slots.wait(timeout: .now()) == .success else { return }
+            guard let copy = AVAudioPCMBuffer(pcmFormat: buffer.format, frameCapacity: buffer.frameLength) else { slots.signal(); return }
+            copy.frameLength = buffer.frameLength
+            let source = UnsafeMutableAudioBufferListPointer(buffer.mutableAudioBufferList)
+            let target = UnsafeMutableAudioBufferListPointer(copy.mutableAudioBufferList)
+            for index in 0..<source.count {
+                if let src = source[index].mData, let dst = target[index].mData {
+                    dst.copyMemory(from: src, byteCount: Int(source[index].mDataByteSize))
+                }
+            }
+            DispatchQueue.main.async { [weak self] in
+                defer { slots.signal() }
+                guard let self, self.active else { return }
+                self.send(copy)
+            }
+        }
+        installedTap = true
     }
     /// 第一次拿到真实 buffer 时按它建转换器，之后一直复用。
     private func makeConverter(for input: AVAudioFormat) -> AVAudioConverter? {

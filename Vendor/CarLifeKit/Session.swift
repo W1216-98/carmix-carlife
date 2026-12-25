@@ -212,11 +212,15 @@ final class CarLifeSession {
         // 刻意不再主动发通道 2 的 STOP：那把「投屏结束」告诉 iOS 以后，iOS 会把 CarPlay 音频
         // 静音掉（音乐跟着没声），再点进来还会黑屏。车机认 probe 号后会自己回 video_stopped。
         // 万一 1.5 秒没退，再补一次标准 STOP 兜底，保证一定回得去桌面。
+        // 1.7.9 日志：probe 65569 发出去 1 秒内车机就回 video_stopped（03:50:05），根本用不到兜底；
+        // 反而是车机在 03:50:11 把整条 TCP 关掉（peer_closed），会话、音频一起没了 ——
+        // 这就是「点图标退出去声音立马就关」。所以兜底绝不能再发通道 2 的 STOP，
+        // 那条等于告诉车机「这次投屏彻底结束」，它会把连接一起收掉。退回再发一次 probe。
         if probeID > 0 {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
                 guard let self, self.isActive, self.streaming else { return }
-                let ok = self.send(2, 131074)
-                self.diagnostic("car_home_fallback video_stop id=131074(ch2) sent=\(ok) cause=no_video_stopped_in_1s5")
+                let ok = self.send(1, probeID)
+                self.diagnostic("car_home_retry id=\(probeID) sent=\(ok) cause=no_video_stopped_in_2s")
             }
         }
         diagnostic("car_background_notice sent=\(background) id=65562 video_stop=\(videoStop) probe=\(probeID) sent=\(probe) session_kept=true")
