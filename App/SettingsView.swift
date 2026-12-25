@@ -822,12 +822,12 @@ struct VehicleButtonsView: View {
                     Label("显示车辆按钮", systemImage: "car.fill")
                 }
                 Picker("点车辆图标", selection: $engine.returnCarUIKeepsSession) {
-                    Text("回到车机桌面（连接不断）").tag(true)
-                    Text("回到车机桌面并断开").tag(false)
+                    Text("回到车机桌面（推荐）").tag(false)
+                    Text("只停画面（连接保持）").tag(true)
                 }
                 .pickerStyle(.inline)
                 .labelsHidden()
-                Text("「连接不断」＝点一下 CarPlay 首页那颗车辆图标，App 会同时给车机发「退到后台 + 关屏」，让车机上的 CarLife 退出投屏回到自己的桌面；CarPlay 会话和监听都保留。车机上再点一下 CarLife，画面立刻接回来，不用重连。")
+                Text("「回到车机桌面」＝点一下 CarPlay 首页那颗车辆图标，App 结束这次投屏，车机上的 CarLife 会退出投屏、回它自己的桌面；CarPlay 会话和监听都保留，在车机上点回 CarLife 1–2 秒接上画面，不用重开 App。\n「只停画面」＝只停止推流、什么都不发给车机，连接不动，但车机会停在最后一帧，要它回桌面得按车机自己的返回键。")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
                 LabeledContent {

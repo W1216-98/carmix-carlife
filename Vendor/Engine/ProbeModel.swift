@@ -315,8 +315,9 @@ final class ProbeModel: NSObject, ObservableObject {
             carPlay.vehicleButtonVisible = showVehicleButton
         }
     }
-    /// 车辆按钮回桌面时是否保持 CarLife 会话（默认保留，不断连）。
-    @Published var returnCarUIKeepsSession = true {
+    /// 车辆按钮回桌面：true = 只停画面保留会话（车机会停在最后一帧）；
+    /// false = 结束这次投屏让车机真的回桌面（默认，1–2 秒可接回）。
+    @Published var returnCarUIKeepsSession = false {
         didSet { defaults.set(returnCarUIKeepsSession, forKey: "carmix.returnCarUI.keepSession") }
     }
     /// CarPlay 界面缩放：用屏幕物理宽度（mm）控制，数字越小图标和文字显示越大。
@@ -1248,25 +1249,24 @@ final class ProbeModel: NSObject, ObservableObject {
     /// CarPlay 首页车辆按钮：只停 CarLife 投屏，让车机回到自己的桌面；
     /// CarPlay 会话照常连着，所以这不是断开连接，随时可以恢复推画面。
     func returnToCarUI() {
-        // 点 CarPlay 首页的车辆图标 = 「回车机自己的桌面」，但连接不能断。
-        // 做法：不再推画面 + 给车机发「手机端退到后台」，车机上的 CarLife 会退回自己的桌面，
-        // 这条 CarLife 会话和 CarPlay 会话都原样保留（心跳不断、端口不断），回来只需重推画面。
         returnedToCarUI = true
         stopVideo()
         actualFPS = 0
         carPlay.audioBridge.setSink(nil)
         if returnCarUIKeepsSession {
-            server?.notifyCarBackground()
-            wired?.notifyCarBackground()
-            phaseTitle = "已让车机回到自己的桌面：会话不断，车机上点 CarLife 图标立刻回来"
-            discovery = "车机已回到自己的桌面（连接保持）"
-            log("car_ui_return mode=keep_session background+screen_off 停画面不断连")
+            // 只停画面：会话照旧，但车机端 CarLife 会停在最后一帧，要它自己回桌面得按返回键。
+            phaseTitle = "画面已停住（连接保持）：在车机上按返回键或用 CarLife 图标回桌面"
+            discovery = "画面已停住（连接保持，已停止推流）"
+            log("car_ui_return mode=keep_session 只停画面，不发车机命令（车机会停在最后一帧）")
         } else {
+            // 真的让车机回自己的桌面：结束这次投屏会话，车机上的 CarLife 会退出投屏界面。
+            // CarPlay 会话和监听端口都保留，车机上点回 CarLife 1–2 秒接回，不用重新开 App。
+            if accessoryStreaming { wired?.notifyCarBackground() }
             server?.dropSession(cause: "return_to_car_ui")
-            wired?.notifyCarBackground()
             status = CarLifeStatus(state: .closed)
-            phaseTitle = "已回到车机桌面：CarPlay 与监听都在，车机上点 CarLife 图标即可回来"
-            log("car_ui_return mode=drop_session 停画面并结束当前会话（保留 CarPlay 与监听）")
+            phaseTitle = "已让车机回到自己的桌面：在车机上点 CarLife 图标，1–2 秒接回画面"
+            discovery = "车机已回到自己的桌面 · 在车机上点 CarLife 图标立刻接回"
+            log("car_ui_return mode=drop_session 断开这次投屏让车机回桌面；CarPlay 与监听保留")
         }
     }
 
