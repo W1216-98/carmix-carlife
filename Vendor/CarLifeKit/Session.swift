@@ -193,10 +193,19 @@ final class CarLifeSession {
     /// 仍全屏停在最后一帧，既没回桌面又动不了 —— 这才是「点图标后车机卡住」的原因。
     @discardableResult
     func notifyBackgroundToCar() -> Bool {
-        let ok = send(1, 65562)
-        diagnostic("car_background_notice sent=\(ok) id=65562 session_kept=true screen_off=not_used")
-        return ok
+        let background = send(1, 65562)
+        // CarLife 每个数据通道都是 INIT(0x..01) / DATA(0x..06) / STOP(0x..02) 三件套。
+        // 视频走通道 2，发 0x20002 = 131074 就是对端「这一路投屏结束」的标准语义：
+        // 车机端 CarLife 收到后结束投屏、退回它自己的桌面，而控制通道和心跳完全保留。
+        // 之前猜的 SCREEN_OFF(65561) 只是让车机停解码，所以画面冻在最后一帧。
+        let videoStop = send(2, 131074)
+        diagnostic("car_background_notice sent=\(background) id=65562 video_stop=\(videoStop) id=131074(ch2) session_kept=true")
+        return background || videoStop
     }
+
+    /// 从车机桌面回来时重播一次视频编码信息，车机才知道接下来该怎么解画面。
+    @discardableResult
+    func reannounceVideoInfo() -> Bool { encoderInfo() }
 
     /// 从「已退到后台」回到前台：宣告前台，车机继续收画面。
     @discardableResult

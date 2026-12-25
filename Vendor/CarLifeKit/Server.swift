@@ -204,6 +204,14 @@ final class CarLifeServer: CarLifeSessionHost {
         }
     }
 
+    func reannounceVideoInfo() {
+        queue.async { [weak self] in
+            guard let self else { return }
+            guard self.running, let session = self.session else { return }
+            session.reannounceVideoInfo()
+        }
+    }
+
     /// 结束本次投屏。cause 带 return_to_car_ui 时顺带暂停发现广播，
     /// 这样车机端 CarLife 退回自己的桌面后不会被我们重新拉回来。
     func dropSession(cause: String) {

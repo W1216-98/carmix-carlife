@@ -317,7 +317,7 @@ final class ProbeModel: NSObject, ObservableObject {
     }
     /// 车辆按钮回桌面：true = 只停画面保留会话（车机会停在最后一帧）；
     /// false = 结束这次投屏让车机真的回桌面（默认，1–2 秒可接回）。
-    @Published var returnCarUIKeepsSession = false {
+    @Published var returnCarUIKeepsSession = true {
         didSet { defaults.set(returnCarUIKeepsSession, forKey: "carmix.returnCarUI.keepSession") }
     }
     /// CarPlay 界面缩放：用屏幕物理宽度（mm）控制，数字越小图标和文字显示越大。
@@ -1254,10 +1254,13 @@ final class ProbeModel: NSObject, ObservableObject {
         actualFPS = 0
         carPlay.audioBridge.setSink(nil)
         if returnCarUIKeepsSession {
-            // 只停画面：会话照旧，但车机端 CarLife 会停在最后一帧，要它自己回桌面得按返回键。
-            phaseTitle = "画面已停住（连接保持）：在车机上按返回键或用 CarLife 图标回桌面"
-            discovery = "画面已停住（连接保持，已停止推流）"
-            log("car_ui_return mode=keep_session 只停画面，不发车机命令（车机会停在最后一帧）")
+            // 会话一点不动：控制通道、心跳、所有 TCP 连接全保留，只把视频这一路按协议 STOP 掉。
+            // 车机端 CarLife 结束投屏、退回自己的桌面，再点进来时我们重播编码信息就继续。
+            server?.notifyCarBackground()
+            wired?.notifyCarBackground()
+            phaseTitle = "已返回 Android 桌面（连接保持）：在车机上点 CarLife 图标，画面立刻接回"
+            discovery = "已返回 Android 桌面 · 连接没断，点 CarLife 图标立刻接回"
+            log("car_ui_return mode=keep_session 视频通道 STOP，会话与心跳保留")
         } else {
             // 「返回 Android 桌面」：结束这次投屏，同时暂停发现广播 —— 不暂停的话车机 CarLife
             // 十几秒后收到广播又自己连回来，看着就像点了没返回（1.7.2 就是这个毛病）。
@@ -1282,6 +1285,8 @@ final class ProbeModel: NSObject, ObservableObject {
             returnedToCarUI = false
             server?.notifyCarForeground()
             wired?.notifyCarForeground()
+            // 车机那边刚被 STOP 过视频通道，重播编码信息它才会重新按新码流解画面。
+            server?.reannounceVideoInfo()
             startEncoding()
             phaseTitle = "已回到 CarPlay 画面（连接一直没断）"
             log("car_ui_resume mode=keep_session 直接重推画面")
