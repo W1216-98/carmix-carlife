@@ -320,6 +320,30 @@ final class ProbeModel: NSObject, ObservableObject {
     @Published var returnCarUIKeepsSession = true {
         didSet { defaults.set(returnCarUIKeepsSession, forKey: "carmix.returnCarUI.keepSession") }
     }
+    /// 点车辆图标时额外发给车机的候选「回桌面」消息号（0 = 只发通道 2 STOP）。
+    /// CarMode 那个 receiver_home 是它自己 Rust 库的私有消息，号查不到明文，
+    /// 这里把候选号列出来逐个试，找到车机真认的那一个再固化。
+    @Published var homeProbeID = 0 {
+        didSet { defaults.set(homeProbeID, forKey: "carmix.homeProbe.id") }
+    }
+    let homeProbeChoices: [(String, Int)] = [
+        ("不发（只用通道 2 STOP）", 0),
+        ("0x10020（65568）", 65568),
+        ("0x10021（65569）", 65569),
+        ("0x10026（65574）", 65574),
+        ("0x10029（65577）", 65577),
+        ("0x10031（65585）", 65585),
+        ("0x10036（65590）", 65590),
+        ("0x10044（65604）", 65604),
+        ("0x1004B（65611）", 65611),
+        ("0x10051（65617）", 65617),
+        ("0x10064（65636）", 65636),
+        ("0x10065（65637）", 65637),
+        ("0x1006E（65646）", 65646),
+        ("0x10072（65650）", 65650),
+        ("0x10080（65664）", 65664)
+    ]
+
     /// CarPlay 界面缩放：用屏幕物理宽度（mm）控制，数字越小图标和文字显示越大。
     /// 0 = 自动（200 mm，和之前一致）。这个值真实下发到 CarPlay 的 display.widthPhysical。
     @Published var carPlayIconMM = 0 {
@@ -425,6 +449,7 @@ final class ProbeModel: NSObject, ObservableObject {
         showVehicleButton = defaults.object(forKey: "carmix.showVehicleButton") as? Bool ?? true
         rightHandDrive = defaults.bool(forKey: "carmix.rightHandDrive")
         carPlayIconMM = defaults.integer(forKey: "carmix.carplay.iconMM")
+        homeProbeID = defaults.integer(forKey: "carmix.homeProbe.id")
         if defaults.object(forKey: "carmix.returnCarUI.keepSession") != nil {
             returnCarUIKeepsSession = defaults.bool(forKey: "carmix.returnCarUI.keepSession")
         }
@@ -1256,7 +1281,7 @@ final class ProbeModel: NSObject, ObservableObject {
         if returnCarUIKeepsSession {
             // 会话一点不动：控制通道、心跳、所有 TCP 连接全保留，只把视频这一路按协议 STOP 掉。
             // 车机端 CarLife 结束投屏、退回自己的桌面，再点进来时我们重播编码信息就继续。
-            server?.notifyCarBackground()
+            server?.notifyCarBackground(probeID: homeProbeID)
             wired?.notifyCarBackground()
             phaseTitle = "已返回 Android 桌面（连接保持）：在车机上点 CarLife 图标，画面立刻接回"
             discovery = "已返回 Android 桌面 · 连接没断，点 CarLife 图标立刻接回"

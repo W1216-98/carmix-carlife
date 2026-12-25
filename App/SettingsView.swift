@@ -827,7 +827,16 @@ struct VehicleButtonsView: View {
                 }
                 .pickerStyle(.inline)
                 .labelsHidden()
-                Text("「返回 Android 桌面」＝点一下 CarPlay 首页那颗车辆图标，App 按 CarLife 协议把视频这一路 STOP 掉，车机上的 CarLife 结束投屏、回到它自己的 Android 桌面；控制通道和心跳全程保留，连接不断。在车机上再点 CarLife 图标，画面立刻接回来。\n「断开连接回桌面」＝彻底结束这次投屏并暂停广播，车机停在自己桌面且不会自己连回来，要接回得在手机首页点「开始」。")
+                Text("「返回 Android 桌面」＝点一下 CarPlay 首页那颗车辆图标，App 按 CarLife 协议把视频这一路 STOP 掉，控制通道和心跳全程保留，连接不断。在车机上再点 CarLife 图标，画面立刻接回来。\n「断开连接回桌面」＝彻底结束这次投屏并暂停广播，车机停在自己桌面且不会自己连回来，要接回得在手机首页点「开始」。")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                Picker("额外探测消息", selection: $engine.homeProbeID) {
+                    ForEach(engine.homeProbeChoices, id: \.1) { choice in
+                        Text(choice.0).tag(choice.1)
+                    }
+                }
+                .pickerStyle(.navigationLink)
+                Text("官方车机端不认通道 2 STOP 之外的「回桌面」命令，CarMode 用的是它自己私有库里的 receiver_home，消息号查不到明文。这里把候选号逐个列出来：选一个、点一次车辆图标、看车机是不是退回自己的 Android 桌面。哪一项有效就告诉我，我固化成正式功能。每次只会额外发一条，不影响画面和连接。")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
                 LabeledContent {
