@@ -44,6 +44,9 @@ final class CarLifeServer: CarLifeSessionHost {
     private(set) var localAddresses: [(name: String, address: String)] = []
     private var probeFailures = 0
     private var discoveryPlan = CarLifeDiscoveryPlan()
+    /// 「返回 Android 桌面」时暂停发现广播：不停广播的话，车机 CarLife 会在十几秒后自己连回来，
+    /// 看着就像点了没反应。暂停后车机端就老实停在它自己的桌面上。
+    private var discoveryPaused = false
     private var gateway: String?
     private var probeTicks = 0
     private var lastProbeTargets: [String] = []
@@ -105,6 +108,7 @@ final class CarLifeServer: CarLifeSessionHost {
             }
             timer.resume()
             tickTimer = timer
+            discoveryPaused = false
             if config.discovery { startDiscovery() }
             log("wireless_listening ports=\(config.ports)")
             for address in localAddresses { log("interface \(address.name) address=\(address.address)") }
@@ -125,7 +129,7 @@ final class CarLifeServer: CarLifeSessionHost {
     }
 
     private func sendProbe() {
-        guard running, !externalAccessoryActive, let prober else { return }
+        guard running, !externalAccessoryActive, !discoveryPaused, let prober else { return }
         let own = CarLifeDiscovery.interfaceAddresses().map(\.address)
         if session?.authenticated != true {
             // The build has no multicast entitlement. Do not send broadcasts or probe twice.
@@ -153,7 +157,7 @@ final class CarLifeServer: CarLifeSessionHost {
             log("discovery_resumed reason=session_ended")
         }
         wasAuthenticated = session?.authenticated == true
-        if let responder {
+        if !discoveryPaused, let responder {
             for item in responder.drain(target: config.targetAddress, own: own) {
                 log("discovery_answer peer=\(item.peer):\(item.port)")
             }
@@ -200,6 +204,8 @@ final class CarLifeServer: CarLifeSessionHost {
         }
     }
 
+    /// 结束本次投屏。cause 带 return_to_car_ui 时顺带暂停发现广播，
+    /// 这样车机端 CarLife 退回自己的桌面后不会被我们重新拉回来。
     func dropSession(cause: String) {
         queue.async { [weak self] in
             guard let self, self.running, let session = self.session else { return }
@@ -207,8 +213,25 @@ final class CarLifeServer: CarLifeSessionHost {
             session.close(cause: cause)
             self.session = nil
             self.peer = nil
+            if cause.contains("return_to_car_ui") {
+                self.discoveryPaused = true
+                self.log("discovery_paused reason=return_to_car_ui 车机停在 Android 桌面，不会再自己连回来")
+            }
         }
     }
+
+    /// 用户要接回画面时恢复发现广播，车机端 CarLife 看到广播就会重新连上来。
+    func resumeDiscovery(reason: String) {
+        queue.async { [weak self] in
+            guard let self, self.running, self.discoveryPaused else { return }
+            self.discoveryPaused = false
+            self.probeTicks = 0
+            self.log("discovery_resumed_manual reason=\(reason)")
+            self.sendProbe()
+        }
+    }
+
+    var isDiscoveryPaused: Bool { discoveryPaused }
 
     private func stopOnQueue() {
         externalAccessoryActive = false

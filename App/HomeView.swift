@@ -157,7 +157,7 @@ struct HomeView: View {
     private var connectionHint: String {
         if connecting && !running { return "正在连接…" }
         if running { return "已连接，关掉这个开关就断开" }
-        if engine.returnedToCarUI { return "已让车机回自己的桌面，连接没断 · 打开开关接回画面" }
+        if engine.returnedToCarUI { return "已返回 Android 桌面 · 打开开关接回画面" }
         return store.target.isReady ? "打开就开始连接" : "先切一个可用的输出"
     }
 

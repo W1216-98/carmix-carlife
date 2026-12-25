@@ -916,7 +916,7 @@ final class ProbeModel: NSObject, ObservableObject {
                 stopVideo(); negotiated = "未协商"; actualFPS = 0
                 // 是我们自己让车机回桌面导致的断开：别报成故障，等它点 CarLife 回来即可。
                 discovery = returnedToCarUI
-                    ? "车机已回到自己的桌面（不是断线）· 在车机上点 CarLife 图标就回来"
+                    ? "已返回 Android 桌面（不是断线）· 点「开始」接回画面"
                     : "车机已断开，等待重新回连"
                 if origin == .wired { server?.setExternalAccessoryActive(false) }
                 lastForwardedTurn = nil
@@ -1259,26 +1259,27 @@ final class ProbeModel: NSObject, ObservableObject {
             discovery = "画面已停住（连接保持，已停止推流）"
             log("car_ui_return mode=keep_session 只停画面，不发车机命令（车机会停在最后一帧）")
         } else {
-            // 真的让车机回自己的桌面：结束这次投屏会话，车机上的 CarLife 会退出投屏界面。
-            // CarPlay 会话和监听端口都保留，车机上点回 CarLife 1–2 秒接回，不用重新开 App。
+            // 「返回 Android 桌面」：结束这次投屏，同时暂停发现广播 —— 不暂停的话车机 CarLife
+            // 十几秒后收到广播又自己连回来，看着就像点了没返回（1.7.2 就是这个毛病）。
+            // 暂停后车机端老实停在它自己的 Android 桌面上；要接回时恢复广播即可。
             if accessoryStreaming { wired?.notifyCarBackground() }
             server?.dropSession(cause: "return_to_car_ui")
             status = CarLifeStatus(state: .closed)
-            phaseTitle = "已让车机回到自己的桌面：在车机上点 CarLife 图标，1–2 秒接回画面"
-            discovery = "车机已回到自己的桌面 · 在车机上点 CarLife 图标立刻接回"
-            log("car_ui_return mode=drop_session 断开这次投屏让车机回桌面；CarPlay 与监听保留")
+            phaseTitle = "已返回 Android 桌面：车机停在自己的桌面，要接回在手机上点「开始」"
+            discovery = "已返回 Android 桌面（不再广播，车机不会自己连回来）· 点「开始」接回画面"
+            log("car_ui_return mode=android_home 结束投屏并暂停广播，车机停在 Android 桌面")
         }
     }
 
     /// 从车机桌面回到 CarPlay 画面：复用原有监听，等车机再次回连。
     func resumeProjection() {
         guard returnedToCarUI else { return }
-        returnedToCarUI = false
         guard carPlay.isReady else {
             phaseTitle = "CarPlay 画面还没就绪，请点「开始」重新建立"; return
         }
         if returnCarUIKeepsSession, isRunning, carPlay.isReady {
             // 会话没断：直接重推画面，车机那边是同一个连接，不用重连。
+            returnedToCarUI = false
             server?.notifyCarForeground()
             wired?.notifyCarForeground()
             startEncoding()
@@ -1286,12 +1287,19 @@ final class ProbeModel: NSObject, ObservableObject {
             log("car_ui_resume mode=keep_session 直接重推画面")
             return
         }
-        if server != nil || wired != nil {
-            // 监听还在，车机重连上来就会自动接上，不重建服务。
+        if let server = server {
+            // 监听还在，但广播是被「返回 Android 桌面」暂停掉的，先恢复广播车机才会看到我们。
+            server.resumeDiscovery(reason: "user_resume")
+            phaseTitle = "正在接回车机：车机看到广播后 1–2 秒自动连回来"
+            log("car_ui_resume 先恢复发现广播，等待车机回连")
+            return
+        }
+        if wired != nil {
             phaseTitle = "正在等车机连回来：在车机上点一下 CarLife 图标"
             log("car_ui_resume 监听保留，等待车机回连")
             return
         }
+        returnedToCarUI = false
         start()
         log("car_ui_resume 重新开始推画面")
     }

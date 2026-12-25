@@ -66,7 +66,7 @@ final class CarLifeUSBAudioBridge {
     /// 导航/提示音先攒在这里，由 pump 按输出时钟逐块混进去。
     /// 直接改队首块会被 pump 抢在前面发走，语音就断成一段一段——这正是"一卡一卡"的来源。
     private var alertBuf: [Int16] = []
-    private static let alertCap = 48_000 * 2 / 4   // 250ms：再长就会越播越晚，听起来「不跟手」
+    private static let alertCap = 48_000 * 2
     /// 语音先攒够 3 块（约 64ms）再开口，把解码和网络的抖动吸收掉；语音停了自动复位。
     private var alertPrimed = false
     private var lastAlertAt: Double = 0
@@ -161,10 +161,10 @@ final class CarLifeUSBAudioBridge {
                 // 于是 on/off 每秒抖几十次，音乐音量跟着抽——这才是上一版音乐"忽大忽小"的原因。
                 if isMedia {
                     let shouldDuck = nowUp < self.alertUntil
-                    stream.targetGain = shouldDuck ? 0.45 : 1.0
+                    stream.targetGain = shouldDuck ? 0.30 : 1.0
                     if shouldDuck != self.ducking {
                         self.ducking = shouldDuck
-                        self.onLog?(shouldDuck ? "audio_duck on gain=0.45（导航播报，音乐压低）" : "audio_duck off gain=1.00")
+                        self.onLog?(shouldDuck ? "audio_duck on gain=0.30（导航播报，音乐压低）" : "audio_duck off gain=1.00")
                     }
                 }
                 guard let data = self.resample48Stereo16(buffer, through: stream) else { return }
@@ -341,17 +341,12 @@ final class CarLifeUSBAudioBridge {
         // 语音播完、缓冲也空了，过 0.6 秒复位，下次开口重新预垫。
         if alertPrimed, alertBuf.isEmpty, now - lastAlertAt > 0.6 { alertPrimed = false }
         // 音乐没在播（或还没起播）时，语音自己凑块，不然会一直憋在缓冲里不出声。
-        // 提醒说完后剩下不足一块的尾音（最后一个字）也要放出去，否则听起来像被吞掉半句。
-        if outQueue.isEmpty, alertPrimed, !alertBuf.isEmpty {
-            let tail = now - lastAlertAt > 0.12
-            if alertBuf.count >= blockSamples || tail {
-                var block = [Int16](repeating: 0, count: blockSamples)
-                let n = min(alertBuf.count, blockSamples)
-                for i in 0..<n { block[i] = alertBuf[i] }
-                alertBuf.removeFirst(n)
-                outQueue.append((block.withUnsafeBufferPointer { Data(buffer: $0) }, emittedFrames))
-                if !primed48 { primed48 = true; clockStart = now }
-            }
+        if outQueue.isEmpty, alertPrimed, alertBuf.count >= blockSamples {
+            var block = [Int16](repeating: 0, count: blockSamples)
+            for i in 0..<blockSamples { block[i] = alertBuf[i] }
+            alertBuf.removeFirst(blockSamples)
+            outQueue.append((block.withUnsafeBufferPointer { Data(buffer: $0) }, emittedFrames))
+            if !primed48 { primed48 = true; clockStart = now }
         }
         // 起播先垫 targetBlocks 块（默认 2 块 = 43ms），之后按真实时间放行。
         let blocks = max(2, targetBlocks)
