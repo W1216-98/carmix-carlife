@@ -525,14 +525,48 @@ private final class NativeMicrophone {
         do {
             #if os(iOS)
             let session = AVAudioSession.sharedInstance()
-            do {
-                try session.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker, .mixWithOthers])
-            } catch {
-                onLog?(CWL("麦克风会话类别设置失败：{1}，退回不混音", [String(describing: error.localizedDescription)]))
-                try? session.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker])
+            // 实测日志里连续出现「麦克风会话类别设置失败 OSStatus 560557684（'!int' CannotInterruptOthers）」
+            // 和「Session activation failed / -10868」，麦克风一次都没起来，微信发语音对方听不到。
+            // 原因是音乐正在播、会话还是 playback+mixWithOthers，直接 setCategory(.playAndRecord)
+            // 等于去抢别人的音频，系统直接拒。正确顺序是先让出会话，再切类别，再激活，失败退避重试。
+            try? session.setActive(false, options: [.notifyOthersOnDeactivation])
+            var categoryOK = false
+            for attempt in 1...3 {
+                do {
+                    try session.setCategory(.playAndRecord, mode: .default,
+                                            options: [.defaultToSpeaker, .mixWithOthers, .allowBluetooth])
+                    categoryOK = true
+                    break
+                } catch {
+                    onLog?(CWL("麦克风会话类别设置失败（第 {1} 次）：{2}", [String(attempt), String(describing: error.localizedDescription)]))
+                    if attempt < 3 { Thread.sleep(forTimeInterval: 0.15) }
+                    try? session.setActive(false, options: [.notifyOthersOnDeactivation])
+                }
             }
-            do { try session.setActive(true) } catch {
-                onLog?(CWL("麦克风会话激活失败：{1}", [String(describing: error.localizedDescription)]))
+            if !categoryOK {
+                // 兜底：不带 mixWithOthers，至少把麦克风拉起来，宁可短暂打断音乐也别让微信没声音。
+                do {
+                    try session.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker])
+                    categoryOK = true
+                    onLog?(CWL("麦克风会话改用独占 playAndRecord（不混音）兜底"))
+                } catch {
+                    onLog?(CWL("麦克风会话类别最终失败：{1}", [String(describing: error.localizedDescription)]))
+                }
+            }
+            if categoryOK {
+                var activeOK = false
+                for attempt in 1...3 {
+                    do { try session.setActive(true); activeOK = true; break }
+                    catch {
+                        onLog?(CWL("麦克风会话激活失败（第 {1} 次）：{2}", [String(attempt), String(describing: error.localizedDescription)]))
+                        if attempt < 3 { Thread.sleep(forTimeInterval: 0.15) }
+                    }
+                }
+                if activeOK {
+                    onLog?(CWL("麦克风会话已切到 playAndRecord 并激活"))
+                } else {
+                    onLog?(CWL("麦克风会话最终未激活，本次语音上行不可用"))
+                }
             }
             #endif
             if format.isOpus { opusEncoder = try NativeOpusEncoder(rate: rate) }

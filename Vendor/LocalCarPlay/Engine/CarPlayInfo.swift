@@ -74,13 +74,19 @@ enum CarPlayInfo {
                 (101, "compatibility", 0x8800, 0),
                 // 实测：这组声明下 iOS 会真的送 662~715 字节的 AAC 真实音频包，
                 // 改成 LPCM 反而让音频流起不来，所以保持原样。
-                (100, "default", 0x30000050, 0x30000050),
+                // 100 流原来是 0x30000050，iOS 实际挑的是 0x20000000（Opus 24000）。
+                // DiPlay 的车机端 100 流实测是 OPUS 48000 单声道，这里对齐成 48k，
+                // 免得苹果那边还得替我们下混，也是「麦克风格式错误」的常见来源。
+                (100, "default", 0x40000000, 0x40000000),
                 (100, "media", 0x8800, 0),
                 (100, "alert", 0x40008800, 0),
                 (100, "telephony", 0x70000150, 0x70000150),
-                (100, "speechRecognition", 0x20000040, 0x20000040),
+                (100, "speechRecognition", 0x40000000, 0x40000000),
                 (101, "default", 0x40008800, 0),
-                (102, "media", 0xc00000, 0)]
+                // 只给 48000 的 AAC-LC：CarLife 的 PCM 通道本来就是 48k，
+                // 原来 0xc00000 让 iOS 选了 44100，每包都要 44.1→48 手写插值，
+                // 输出严格 1115 帧而实际应为 1114.6 帧，每秒漂 17 帧。DiPlay 也是只给 0x800000。
+                (102, "media", 0x800000, 0)]
             info["audioFormats"] = profiles.map { type, audioType, output, input -> [String: Any] in
                 var entry: [String: Any] = ["type": type, "audioType": audioType, "audioOutputFormats": output]
                 if input != 0 { entry["audioInputFormats"] = input }

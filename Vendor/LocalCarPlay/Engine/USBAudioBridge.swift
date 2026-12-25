@@ -68,6 +68,8 @@ final class CarLifeUSBAudioBridge {
     private var alertBuf: [Int16] = []
     /// 导航播报在 48k 主时间轴上的写指针。语音包天然连续，靠它把 960 帧一包铺成无缝一条。
     private var alertFrame: Int64?
+    /// 桥侧真实欠载计数（按 48k 主机时钟落后两块以上算一次），只用于日志诊断。
+    private var underrunEvents = 0
     private static let alertCap = 48_000 * 2
     /// 语音先攒够 3 块（约 64ms）再开口，把解码和网络的抖动吸收掉；语音停了自动复位。
     private var alertPrimed = false
@@ -388,12 +390,28 @@ final class CarLifeUSBAudioBridge {
             sink?(.music, item.0, ms)
             emittedFrames += Int64(CarLifePCMAccumulator.packetFrames)
         }
+        // 真实欠载统计。原来「欠载」只在 App 本机播放那条路上加，我们走 CarLife 从不本机播，
+        // 所以日志里永远「欠载=0」，等于瞎的。这里按 48k 主机时钟算：应该发到 due，
+        // 实际落后两块（43ms）以上，就说明车机端已经断粮，记一次。
+        if primed48, outQueue.isEmpty {
+            let due = Int64(max(0, now - (clockStart ?? now)) * Double(CarLifePCMAccumulator.sampleRate))
+                + Int64(CarLifePCMAccumulator.packetFrames * blocks)
+            let behind = due - emittedFrames
+            if behind >= Int64(CarLifePCMAccumulator.packetFrames * 2) {
+                underrunEvents += 1
+                if underrunEvents == 1 || underrunEvents % 50 == 0 {
+                    let ms = behind * 1000 / Int64(CarLifePCMAccumulator.sampleRate)
+                    onLog?("audio_underrun 欠载 落后=\(ms)ms 累计=\(underrunEvents)")
+                }
+            }
+        }
     }
 
     private func stopTicker() {
         primed48 = false
         clockStart = nil
         emittedFrames = 0
+        underrunEvents = 0
         outQueue.removeAll(keepingCapacity: true)
         alertBuf.removeAll(keepingCapacity: true)
         alertFrame = nil
