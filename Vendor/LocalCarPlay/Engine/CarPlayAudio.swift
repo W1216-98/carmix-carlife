@@ -58,6 +58,8 @@ final class CarPlayAudio {
     private var player: AVAudioPlayerNode?
     private let output: AVAudioFormat
     private let decoder: NativeAudioDecoder
+    /// 最近一次真正解出帧的帧数（48k AAC 实测是 960 帧/包，不是 1024）。静音填充按它补，长度才对得上。
+    private var sampledFrames: AVAudioFrameCount = 0
     private var microphone: NativeMicrophone?
     private var queuedFrames = 0
     private var active = true
@@ -119,6 +121,26 @@ final class CarPlayAudio {
         monitor = timer
         timer.resume()
     }
+    /// 静音填充包补一块等长静音：不补输出时间轴就出现空洞，车机端直接断粮。
+    /// 只处理 ≤8 字节的填充包；真正的解码失败（大包）不在这里兜，免得把故障听成安静。
+    private func silentFill(packet: AudioStream.Packet, arrival: UInt64) {
+        guard let onBrowserAudio, packet.samples.count <= 8 else { return }
+        let frames = sampledFrames > 0 ? sampledFrames : AVAudioFrameCount(Self.framesPerPacket)
+        guard let silent = AVAudioPCMBuffer(pcmFormat: decoder.output, frameCapacity: frames) else { return }
+        silent.frameLength = frames
+        if let channels = silent.floatChannelData {
+            for channel in 0..<Int(silent.format.channelCount) {
+                memset(channels[channel], 0, Int(frames) * MemoryLayout<Float>.size)
+            }
+        }
+        consumedFrames = consumedFrames &+ UInt32(truncatingIfNeeded: frames)
+        feedbackLock.lock(); renderedSampleTime = consumedFrames; feedbackLock.unlock()
+        let lead = Double(max(0, Int(frames) - Self.framesPerPacket)) / Double(format.sampleRate)
+        let stamp = browserTimestamp(packet.timestamp, arrival: arrival)
+        let back = UInt64(max(0, lead * 1_000_000))
+        onBrowserAudio(silent, stamp > back ? stamp - back : stamp)
+    }
+
     private func receive(_ wire: Data) {
         guard active else { return }
         lastPacketAt = ProcessInfo.processInfo.systemUptime
@@ -149,9 +171,15 @@ final class CarPlayAudio {
                     onLog?(CWL("音频未出帧 #{1}：{2} 字节", [String(describing: packets),
                         String(describing: packet.samples.count)]))
                 }
+                // 1.8.1 主修：静音填充包（6 字节 AAC）解不出帧，时间轴就断一截，而且断了就没人补。
+                // 实测 04:13:58→04:15:04：数据包 3259、解码 1916，缺的 1343 包全是静音填充，
+                // 等于 26.9 秒一块都没交给车机；车机那边 PCM 时钟照跑 → 断粮 →「一个字卡成三半」。
+                // 静音包必须补一块等长静音，输出才会恒定 48000 帧/秒。
+                silentFill(packet: packet, arrival: arrival)
                 return
             }
             decoded += 1
+            sampledFrames = buffer.frameLength
             let peak = Self.peak(of: buffer)
             if peak < 0.0005 { silentDecoded += 1 }
             if decoded <= 3 || decoded % 100 == 0 {
@@ -501,6 +529,9 @@ private final class NativeMicrophone {
     private var installedTap = false
     private var pending = Data()
     private var failures = 0
+    /// 上行统计：日志里从来没有麦克风发出去的证据，微信没声音时无法判断是没采集还是没发出去。
+    private var micPackets = 0
+    private var micBytes = 0
     var onLog: ((String) -> Void)?
     init(secret: SymmetricKey, connectionID: UInt64, address: String, port: UInt16, format: ReceiverAudioFormat) {
         self.rate = format.sampleRate; self.format = format
@@ -670,6 +701,10 @@ private final class NativeMicrophone {
                     payload = encoded
                 } else { payload = pcm }
                 let wire = try packetizer.seal(payload, frames: UInt32(frames))
+                micPackets += 1; micBytes += wire.count
+                if micPackets == 50 || micPackets % 250 == 0 {
+                    onLog?(CWL("mic_udp 已上行 {1} 包 / {2} 字节", [String(micPackets), String(micBytes)]))
+                }
                 connection.send(content: wire, completion: .contentProcessed { [weak self] error in
                     if error != nil { self?.stop() }
                 })

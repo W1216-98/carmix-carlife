@@ -109,7 +109,7 @@ final class BackgroundKeepAlive {
         restarts += 1
         let ok = play(reason: reason)
         // Log the first few and then every 10th so a flapping session cannot flood the log.
-        if restarts <= 3 || restarts % 10 == 0 {
+        if restarts <= 5 || restarts % 20 == 0 {
             onLog?(ok ? CWL("后台保持已恢复（{1}，第 {2} 次）", [String(describing: reason), String(describing: restarts)]) : CWL("后台保持恢复失败（{1}）", [String(describing: reason)]))
         }
     }
@@ -136,14 +136,18 @@ final class BackgroundKeepAlive {
             player.numberOfLoops = -1
             player.volume = 0
             self.player = player
-            guard player.play() else {
-                self.player = nil
-                if reason == nil {
-                    onLog?(CWL("后台保持开启失败：系统拒绝播放（类别 {1}，模式 {2}，选项 {3}，路由 {4}）", [String(describing: session.category.rawValue), String(describing: session.mode.rawValue), String(describing: session.categoryOptions.rawValue), String(describing: session.currentRoute.outputs.map { $0.portType.rawValue }.joined(separator: ","))]))
-                }
-                return false
+            if player.play() { return true }
+            // 实测 04:13:40/42/44 连续三条「后台保持恢复失败（后台音频维护）」：麦克风把会话切到
+            // playAndRecord 再切回 playback 之后，AVAudioPlayer 第一下起不来，watchdog 每 2 秒重试也
+            // 一直失败，于是 App 退后台约 10 秒被挂起、连接断开。失败时把类别和激活重新钉死再试一次。
+            try? session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+            try? session.setActive(true, options: [])
+            player.prepareToPlay()
+            if player.play() { return true }
+            if reason == nil || restarts <= 5 || restarts % 20 == 0 {
+                onLog?(CWL("后台保持开启失败：系统拒绝播放（类别 {1}，模式 {2}，选项 {3}，路由 {4}）", [String(describing: session.category.rawValue), String(describing: session.mode.rawValue), String(describing: session.categoryOptions.rawValue), String(describing: session.currentRoute.outputs.map { $0.portType.rawValue }.joined(separator: ","))]))
             }
-            return true
+            return false
         } catch {
             if reason == nil { onLog?(CWL("后台保持开启失败：{1}", [String(describing: error.localizedDescription)])) }
             return false

@@ -396,7 +396,11 @@ final class CarLifeUSBAudioBridge {
         if primed48, outQueue.isEmpty {
             let due = Int64(max(0, now - (clockStart ?? now)) * Double(CarLifePCMAccumulator.sampleRate))
                 + Int64(CarLifePCMAccumulator.packetFrames * blocks)
-            let behind = due - emittedFrames
+            // 关键：due 里已经含了起播预垫的 blocks 块，不减掉它的话「落后」永远至少等于预垫量，
+            // 1.7.9/1.8.0 日志里那个 43ms（2 块）和 298ms（14 块）的常数底噪就是这么来的，
+            // 会把真实欠载埋掉。这里只算超出预垫的部分。
+            let reserve = Int64(CarLifePCMAccumulator.packetFrames * blocks)
+            let behind = due - emittedFrames - reserve
             if behind >= Int64(CarLifePCMAccumulator.packetFrames * 2) {
                 underrunEvents += 1
                 if underrunEvents == 1 || underrunEvents % 50 == 0 {
