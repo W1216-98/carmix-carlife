@@ -61,6 +61,9 @@ final class CarLifeUSBAudioBridge {
     private var debugDrop: Int64 = 0
     /// 导航/提示音（CarPlay type 101）最近一次到达的时刻；在此之前 music 走 duck 增益。
     private var alertUntil: Double = 0
+    /// 最近一次收到音乐（102）包的时刻。只有音乐确实停了才允许注入静音块，
+    /// 否则正常播放时偶然排空一次队列就插静音，会和后面音乐块的时间戳打架。
+    private var lastMediaAt: Double = 0
     /// iOS 通过 duckAudio/unduckAudio 下发的目标增益和到期时间（载波时间）。
     private var duckGain: Float = 1
     private var duckUntil: Double = 0
@@ -232,6 +235,7 @@ final class CarLifeUSBAudioBridge {
                     self.debugIn = 0; self.debugOut = 0
                 }
                 self.mixer.add(data, atFrame: self.nextFrame, boost: descriptor.type == 100)
+                self.lastMediaAt = ProcessInfo.processInfo.systemUptime
                 self.nextFrame += Int64(frames48)
                 stream.lastAt = ProcessInfo.processInfo.systemUptime
                 self.outQueue.append(contentsOf: self.mixer.drain())
@@ -430,7 +434,7 @@ final class CarLifeUSBAudioBridge {
         // 那等于把 298ms 的预垫砍成 21ms，导航头几个字必然被输出时钟追上、断断续续。
         // v1.9.1：改成发静音块把时钟往前推，语音游标一个字都不动，
         // 到点由 mixAlert 按绝对帧位置叠进来，预垫完整保留。
-        if outQueue.isEmpty, alertCursor >= 0 {
+        if outQueue.isEmpty, alertCursor >= 0, now - lastMediaAt > 0.25 {
             let blockFrames = Int64(CarLifePCMAccumulator.packetFrames)
             if !primed48 {
                 // 还没起播：一次把预垫块数铺够，别等定时器一块一块挤。
