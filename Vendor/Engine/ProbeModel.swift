@@ -230,6 +230,9 @@ final class ProbeModel: NSObject, ObservableObject {
     /// Last thing a Shortcut asked for, shown in the 自动连接 settings page so a test is visible
     /// without digging into the log.
     @Published var shortcutTestNote = ""
+    /// v1.8.8：当前已经启动的编码参数指纹。参数没变就不重启视频桥，只请求一个 IDR。
+    /// 车机从桌面点回来时不再「重新建立画面」，画面直接续上。
+    private var activeEncodeKey: String?
     /// 自动档上一次按车机上报屏幕选定的渲染尺寸，持久化下来，下次连接直接按它渲染，不用再黑一下。
     private var lastAutoRenderSize: (Int, Int)? {
         get {
@@ -474,6 +477,9 @@ final class ProbeModel: NSObject, ObservableObject {
         // 默认 0 = 什么都不发。65569 会让车机 video_stopped，然后 6 秒后 peer_closed 整条断掉，
         // 用户实测就是「点返回，音乐全断、手机显示画面已暂停」。默认值改成保持原样。
         homeProbeID = (defaults.object(forKey: "carmix.homeProbe.id") as? Int) ?? 0
+        // v1.8.8：65569 弃用。1.8.4 实测它让车机回 video_stopped 后直接 peer_closed，会话整条结束。
+        // 老用户设备上存的就是 65569，读进来强制归零，改走「只发 65562」的默认档。
+        if homeProbeID == 65569 { homeProbeID = 0 }
         if defaults.object(forKey: "carmix.returnCarUI.keepSession") != nil {
             returnCarUIKeepsSession = defaults.bool(forKey: "carmix.returnCarUI.keepSession")
         }
@@ -998,6 +1004,7 @@ final class ProbeModel: NSObject, ObservableObject {
         cancelAutoReconnect()
         cancelProjectionRetry()
         stopLyricMarquee()
+        activeEncodeKey = nil
         carPlay.audioBridge.setSink(nil)
         connectWhenReady = false
         keyRouter.reset()
@@ -1442,9 +1449,16 @@ final class ProbeModel: NSObject, ObservableObject {
         // 以前这里发 probe 65569，车机回 video_stopped，紧接着 6 秒 peer_closed 整条断掉，
         // 表现就是「点返回，音乐全断、手机显示画面已暂停」。
         if returnCarUIKeepsSession && homeProbeID == 0 {
-            phaseTitle = "画面和声音一直保持（车辆图标不改动任何东西）"
-            discovery = "会话保持 · 画面 / 声音 / 导航都在"
-            log("car_ui_return mode=hold 不发消息、不停视频，一切保持")
+            // v1.8.8：默认档不再「什么都不发」。只发协议标准 BACKGROUND(65562)，
+            // 车机端 CarLife 会自己退到它的桌面，而控制通道、心跳、音频、CarPlay 会话全保留。
+            // 绝不发 65569（1.8.5 的默认值）：1.8.4 日志 04:36:57 发出去，车机 04:37:09 就
+            // session_closed cause=peer_closed，之后 7 条通道全部重建 —— 用户看到的就是
+            // 「点图标把会话结束了」「再进来重新建立画面 + 3 秒黑屏」。
+            server?.notifyCarBackground(probeID: 0)
+            wired?.notifyCarBackground()
+            phaseTitle = "已返回车机桌面（连接与声音一直保持）"
+            discovery = "车机回自己的桌面 · 连接没断，点 CarLife 图标立刻接回"
+            log("car_ui_return mode=background_only 只发 65562 BACKGROUND，不发 probe，会话/音频/画面全保留")
             return
         }
         stopVideo()
@@ -1569,7 +1583,7 @@ final class ProbeModel: NSObject, ObservableObject {
         sendLyricWindow()
     }
 
-    private func stopVideo() { carPlay.bridge.stop() }
+    private func stopVideo() { activeEncodeKey = nil; carPlay.bridge.stop() }
 
     /// True while the wired accessory stream holds a live CarLife session.
     private var wiredIsStreaming: Bool { accessoryStreaming }
@@ -1791,6 +1805,16 @@ final class ProbeModel: NSObject, ObservableObject {
         if encBitrate > 0 {
             log("carmix_output_bitrate mbps=\(outputBitrateMbps)")
         }
+        // v1.8.8：参数没变就不重启桥。原来车机每次从桌面点回来都 bridge.start()，
+        // start() 内部会 reset()（丢参数集、丢解码器、丢编码器），等于整个画面管线重建，
+        // 这就是「退出去再进来还要重新建立画面」。现在只请求一个关键帧，画面直接续。
+        let key = "\(String(describing: videoTransport))|\(encWidth)x\(encHeight)@\(encFPS)|\(encBitrate)"
+        if activeEncodeKey == key {
+            carPlay.bridge.requestKeyFrame()
+            log("carplay_encode_reused \(key) 编码器没重建，只请求关键帧")
+            return
+        }
+        activeEncodeKey = key
         carPlay.bridge.start(width: encWidth, height: encHeight, fps: encFPS, bitrate: encBitrate) { frame in
             guard let bytes = frame.annexBAccessUnit() else { return }
             send(bytes, frame.keyFrame)

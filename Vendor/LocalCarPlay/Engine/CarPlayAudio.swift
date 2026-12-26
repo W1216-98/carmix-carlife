@@ -93,6 +93,9 @@ final class CarPlayAudio {
     static let framesPerPacket = 1024
     // Audio decoding never blocks the video/RTSP queue. All streams share this queue.
     private static var playingStreams = 0
+    /// v1.8.8：一旦用过麦克风，会话类别就锁在 playAndRecord，任何流都不许再切回 playback。
+    /// 类别来回切一次 = 音频路由变化 = 后台保活失效 + CarPlay 音频流重建，用户就是「断连接」。
+    private static var recordHeld = false
     #if os(iOS)
     private static var hasSpeakerOverride = false
     /// CarMix 加的：App 播 CarPlay 音频时往哪儿送。
@@ -291,8 +294,9 @@ final class CarPlayAudio {
                     try? session.overrideOutputAudioPort(.none)
                     Self.hasSpeakerOverride = false
                 }
-                if microphone != nil {
+                if microphone != nil || Self.recordHeld {
                     // 要同时录麦克风，类别必须是 playAndRecord，否则采集拿不到数据。
+                    // recordHeld：用过麦克风之后就永久留在 playAndRecord，别为了这条播放流切回 playback。
                     options.insert(.defaultToSpeaker)
                     try session.setCategory(.playAndRecord, mode: .default, options: options)
                 } else {
@@ -595,6 +599,7 @@ private final class NativeMicrophone {
                     }
                 }
                 if activeOK {
+                    Self.recordHeld = true
                     onLog?(CWL("麦克风会话已切到 playAndRecord 并激活"))
                 } else {
                     onLog?(CWL("麦克风会话最终未激活，本次语音上行不可用"))
@@ -722,14 +727,13 @@ private final class NativeMicrophone {
         if installedTap { engine.inputNode.removeTap(onBus: 0); installedTap = false }
         engine.stop(); connection.cancel(); converter = nil; pending.removeAll()
         #if os(iOS)
-        // 采集结束必须把会话类别退回纯播放：挂在 playAndRecord 上会让 iOS 认为这是通话类
-        // 会话，CarPlay 的音乐/微信语音混音会被打断 —— 表现就是「音乐突然没声、微信语音静音」。
-        let session = AVAudioSession.sharedInstance()
-        if session.category == .playAndRecord {
-            try? session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
-            try? session.setActive(true)
-            onLog?(CWL("麦克风已停止，音频会话恢复为播放"))
-        }
+        // v1.8.8：这里不再把类别从 playAndRecord 切回 playback。
+        // 实测（1.8.4 日志）四次微信语音，每一次「音频会话恢复为播放」后面 0~2 秒都紧跟
+        // 「后台保持恢复失败（音频路由变化 / 后台音频维护）」，CarPlay 102 音频流随即整条重建，
+        // 车机 7 条通道掉线重连 —— 用户看到的就是「微信发语音就断连接」。
+        // CarMode 同场景不断，因为它 100 流常驻、麦克风一直开着，类别从不来回切。
+        // 类别只允许单向走到 playAndRecord（带 mixWithOthers + mode default，不会被当成通话）。
+        onLog?(CWL("麦克风已停止（保留 playAndRecord 类别，不再切回播放）"))
         #endif
     }
 }

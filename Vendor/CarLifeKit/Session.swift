@@ -127,7 +127,10 @@ final class CarLifeSession {
 
     /// Newer receivers (CarLife 4.3) send no challenge and wait for the sender's 65611.
     private static let unsolicitedAuthAfterNs: Int64 = 3_000_000_000
-    private static let keyframeRefreshIntervalNs: Int64 = 5_000_000_000
+    /// v1.8.8：5 秒 → 2 秒。CarMode 明文日志里是每秒向 iPhone 要一次关键帧
+    /// （`Requested a new CarPlay video keyframe` 每秒一条），所以车机任何时候断流都能 1 秒内恢复。
+    /// 我们 5 秒一次，最坏情况车机要干等 5 秒才有 IDR，这就是「回桌面再进来黑屏 3 秒」的放大器。
+    private static let keyframeRefreshIntervalNs: Int64 = 2_000_000_000
     private static let quietRxIds: Set<Int> = [131074, 425985, 425998, 360449]
     private static let quietTxIds: Set<Int> = [
         131073, 131074, 0x30001, 0x30002, 0x30006,
