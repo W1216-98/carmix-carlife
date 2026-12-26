@@ -624,8 +624,9 @@ final class ProbeModel: NSObject, ObservableObject {
             self.sourceReady = ready
             self.log("source_readiness ready=\(ready) active=\(self.carPlay.isActive) recovering=\(self.carPlay.isRecovering) transport_running=\(self.isRunning)")
             if ready {
-                // v1.9.0：趁微信还没来抢会话，先把类别常驻成 playAndRecord。
-                CarPlayAudio.armRecordSession(reason: "CarPlay 源就绪", log: { [weak self] in self?.log($0) })
+                // v1.9.1：这里不要再预先切 playAndRecord。
+                // 1.9.0 实测：源就绪/静音自救时强切类别，把正在播的 102 播放会话打断，
+                // 主观就是「音频通道直接崩完」。类别只在真有语音流时切。
                 CarPlayAudio.naviOutputToPhone = self.naviOutputToPhone
             }
             // A phone-side source stop must not close the head unit's seven channels: the

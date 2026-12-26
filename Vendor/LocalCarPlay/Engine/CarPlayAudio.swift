@@ -271,20 +271,7 @@ final class CarPlayAudio {
             onLog?(CWL("音频未混入：连续 {1} 个静音填充包、没有真实音频包——多半是建流预热或当前没在放声音", [String(describing: tinyPackets)]))
         }
         if decoded > 0, silentDecoded == decoded {
-            silentStreak += 1
             onLog?("音频全是静音帧：CarPlay 音频流是通的，但 iPhone 没把音乐混进来，声音还留在手机上")
-            // v1.9.0：连续 15 秒全是静音，多半是会话被微信/通话抢走后又没还回来，
-            // iPhone 就把媒体音频留在本机了。这里把会话重新要回来，音乐自己会续上。
-            if silentStreak == 3 {
-                onLog?("连续 15 秒全是静音帧，重新把音频会话要回来（不重启解码器）")
-                Self.recordArmed = false
-                Self.armRecordSession(reason: "静音自救", log: onLog)
-                #if os(iOS)
-                try? AVAudioSession.sharedInstance().setActive(true)
-                #endif
-            }
-        } else {
-            silentStreak = 0
         }
     }
 
@@ -584,6 +571,9 @@ private final class NativeMicrophone {
     private var starting = false
     /// v1.9.0：引擎起不来时的异步重试轮数。
     private var captureRetry = 0
+    private var silenceWatch: DispatchSourceTimer?
+    private var lastWatchdogPackets = -1
+    private var idleTicks = 0
     private var installedTap = false
     private var pending = Data()
     private var failures = 0
@@ -715,11 +705,37 @@ private final class NativeMicrophone {
                 stop(); return
             }
             captureRetry = 0
+            startSilenceWatchdog()
             onLog?(CWL("{1} 麦克风已启动：{2} Hz 单声道", [String(describing: format.name), String(describing: rate)]))
         } catch { onLog?(CWL("无法启动麦克风：{1}", [String(describing: error.localizedDescription)])); stop() }
     }
     /// 装麦克风 tap。格式交给系统自己定（format: nil），转换器等第一次拿到真实 buffer 再建：
     /// 会话刚从 Playback 切到 playAndRecord 时 inputNode 格式还没就绪，提前建会抛「麦克风格式」。
+    /// v1.9.1：1.9.0 日志 02:55:00 起麦克风一直上行到 02:59:20（12500 包，四分多钟没停），
+    /// 一直占着 playAndRecord 录音会话，车机那条 PCM 被系统降级 —— 用户听到的就是「音频崩完」。
+    /// 这里加看门狗：只要 20 秒没有新的上行包，就自己关麦，把会话还给音乐。
+    private func startSilenceWatchdog() {
+        silenceWatch?.cancel()
+        let timer = DispatchSource.makeTimerSource(queue: .main)
+        timer.schedule(deadline: .now() + 5, repeating: 5)
+        timer.setEventHandler { [weak self] in
+            guard let self, self.active else { return }
+            let count = self.micPackets
+            if count == self.lastWatchdogPackets {
+                self.idleTicks += 1
+            } else {
+                self.idleTicks = 0
+                self.lastWatchdogPackets = count
+            }
+            if self.idleTicks >= 4 {
+                self.onLog?(CWL("麦克风 20 秒没有新语音，自动关闭，把音频会话还给音乐"))
+                self.stop()
+            }
+        }
+        timer.resume()
+        silenceWatch = timer
+    }
+
     private func installTap(slots: DispatchSemaphore) {
         guard !installedTap else { return }
         engine.inputNode.installTap(onBus: 0, bufferSize: 1024, format: nil) { [weak self] buffer, _ in
@@ -801,6 +817,7 @@ private final class NativeMicrophone {
         }
     }
     func stop() {
+        silenceWatch?.cancel(); silenceWatch = nil
         guard active else { return }; active = false
         if installedTap { engine.inputNode.removeTap(onBus: 0); installedTap = false }
         engine.stop(); connection.cancel(); converter = nil; pending.removeAll()
