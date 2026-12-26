@@ -441,6 +441,13 @@ final class CarLifeUSBAudioBridge {
             alertPrimed = false
             alertCursor = -1
             alertClockStart = nil
+            // v1.9.1：导航这一句播完了，把它那一路解码流连同插值/增益状态一起释放，
+            // 下一句重新建（CarMode 就是「一播一建」）。微信语音那条 100 是常驻流，不在这里动。
+            let stale = streams.filter { $0.value.descriptor.type == 101 }.map(\.key)
+            if !stale.isEmpty {
+                for id in stale { streams.removeValue(forKey: id) }
+                onLog?("usb_alert_stream_released count=\(stale.count) 导航播完释放解码流")
+            }
         }
         // 音乐没在播（或还没起播）时，语音不能干等着，但也绝不能再像以前那样
         // 把语音队首直接抠出来发、还把游标改成「当前位置 + 1 块」——
