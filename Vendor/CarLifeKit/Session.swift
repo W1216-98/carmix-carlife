@@ -207,10 +207,21 @@ final class CarLifeSession {
         // 之前猜的 SCREEN_OFF(65561) 只是让车机停解码，所以画面冻在最后一帧。
         let videoStop = false
         // 调试用：逐个试候选的「回桌面」消息号，找到车机认的那一个再固化。
+        // v1.8.9：两段式。先只发 BACKGROUND(65562)；1.5 秒内车机没回 video_stopped，
+        // 说明它不认 65562，这时才补发 probe（65569 是实测唯一能让它真回桌面的号）。
+        // 1.8.8 把 probe 直接去掉，结果点图标车机一动不动 —— 用户实测「不会返回桌面了」。
         var probe = false
         if probeID > 0 {
-            probe = send(1, probeID)
-            diagnostic("car_home_probe id=\(probeID) sent=\(probe)")
+            let captured = probeID
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+                guard let self, self.isActive else { return }
+                if self.streaming {
+                    let ok = self.send(1, captured)
+                    self.diagnostic("car_home_probe_deferred id=\(captured) sent=\(ok) cause=background_no_effect_in_1.5s")
+                } else {
+                    self.diagnostic("car_home_probe_skipped id=\(captured) cause=background_worked")
+                }
+            }
         }
         // 刻意不再主动发通道 2 的 STOP：那把「投屏结束」告诉 iOS 以后，iOS 会把 CarPlay 音频
         // 静音掉（音乐跟着没声），再点进来还会黑屏。车机认 probe 号后会自己回 video_stopped。

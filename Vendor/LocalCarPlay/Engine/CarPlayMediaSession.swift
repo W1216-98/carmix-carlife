@@ -49,8 +49,13 @@ final class CarPlayMediaSession {
     var onUSBAudio: ((CarPlayPCMDescriptor, AVAudioPCMBuffer, UInt64) -> Void)?
     var onUSBAudioEnd: ((UUID) -> Void)?
     private var audioDescriptors: [Int: CarPlayPCMDescriptor] = [:]
+    /// v1.8.9：记住每条音频流当前的 streamConnectionID，用来判断是「同一条流重新 SETUP」
+    /// 还是「真的换了一条流」。微信一次语音 iOS 会连发 7 条 type=100 SETUP，
+    /// 以前每来一条就把上一条 stop 掉重建，连带 102 音乐流一起重建、麦克风引擎三次起不来。
+    private var audioConnectionIDs: [Int: UInt64] = [:]
     private func stopAudio(_ type: Int) {
         audio.removeValue(forKey: type)?.stop()
+        audioConnectionIDs.removeValue(forKey: type)
         if let descriptor = audioDescriptors.removeValue(forKey: type) { onUSBAudioEnd?(descriptor.id) }
     }
     var onVideo: ((Data, VideoCodec) -> Void)?
@@ -93,9 +98,20 @@ final class CarPlayMediaSession {
                     let requestsMicrophone = type.intValue == 100 && wantsInput
                         && (["telephony", "speechrecognition", "default", "voice", "wechat"].contains(audioType) || audioType.isEmpty)
                     let microphonePort = requestsMicrophone ? (stream["dataPort"] as? NSNumber).flatMap { UInt16(exactly: $0.intValue) }.flatMap { $0 > 0 ? $0 : nil } : nil
+                    // v1.8.9：同一条流（streamConnectionID 相同）重新 SETUP 时只换上行端口，绝不重建。
+                    // 1.8.7 日志 01:55:39 一秒内 7 条 type=100 SETUP，每条都把上一条杀掉重建，
+                    // 连带 102 音乐流重建 6 次、麦克风引擎三次起不来、mic_udp 一个包都没发出去。
+                    if let existing = audio[type.intValue], audioConnectionIDs[type.intValue] == connectionID.uint64Value {
+                        if let microphonePort, requestsMicrophone { existing.updateMicrophonePort(microphonePort) }
+                        replies.append(["type": type, "dataPort": existing.dataPort, "controlPort": existing.controlPort,
+                                        "streamConnectionID": connectionID])
+                        onLog?(CWL("音频流 {1} 复用（streamConnectionID 未变），不重建、不重启麦克风", [String(describing: type)]))
+                        continue
+                    }
                     stopAudio(type.intValue)
                     let output = try CarPlayAudio(secret: secret, peerAddress: peerAddress,
                         connectionID: connectionID.uint64Value, format: format, microphonePort: microphonePort)
+                    audioConnectionIDs[type.intValue] = connectionID.uint64Value
                     output.onLog = { [weak self] in self?.onLog?($0) }
                     // Keep calls and Siri on the iPhone; only intended playback goes to LAN viewers.
                     if let onUSBAudio {

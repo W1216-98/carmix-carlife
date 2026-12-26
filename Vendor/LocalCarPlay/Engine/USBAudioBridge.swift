@@ -98,7 +98,9 @@ final class CarLifeUSBAudioBridge {
     /// 一块 = 1024 帧 @48k ≈ 21.33ms。默认 48ms 两档，正好等于 1.5.x 后期验证过的手感。
     static func blocks(forMS ms: Int) -> Int {
         // 下限抬到 96ms：48ms 只有 2 块，实测每个输出块都在欠载（q=0、每秒 50 次 audio_underrun）。
-        let clamped = max(96, min(400, ms))
+        // v1.8.9：下限从 96ms 抬到 144ms。1.8.7 实测无线设 96ms（5 块）时
+        // audio_underrun 出现 85 次、落后最深 348ms —— 那个档位在无线下根本不能用。
+        let clamped = max(144, min(400, ms))
         let blockMS = Double(CarLifePCMAccumulator.packetFrames) * 1000 / Double(CarLifePCMAccumulator.sampleRate)
         return max(2, Int((Double(clamped) / blockMS).rounded()))
     }
@@ -208,7 +210,10 @@ final class CarLifeUSBAudioBridge {
                     // 起点不需要对齐 1024 的块边界，铺出来是一条无缝的线。
                     if self.alertCursor < 0 {
                         // 开口前预垫（默认 14 块 ≈ 298ms），先把解码和网络抖动吃掉，不让第一块就欠着放。
-                        self.alertCursor = self.emittedFrames + Int64(CarLifePCMAccumulator.packetFrames) * Self.alertLeadBlocks
+                        // v1.8.9：预垫要和音乐缓冲联动。1.8.7 固定 14 块（298ms）而缓冲只有 5 块（106ms），
+                        // 语音比音乐晚近 0.2 秒，听感就是导航慢半拍。取两者较大值。
+                        let lead = max(Self.alertLeadBlocks, Int64(self.targetBlocks))
+                        self.alertCursor = self.emittedFrames + Int64(CarLifePCMAccumulator.packetFrames) * lead
                     }
                     data.withUnsafeBytes { raw in
                         let p = raw.bindMemory(to: Int16.self)

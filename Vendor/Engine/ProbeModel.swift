@@ -1454,11 +1454,13 @@ final class ProbeModel: NSObject, ObservableObject {
             // 绝不发 65569（1.8.5 的默认值）：1.8.4 日志 04:36:57 发出去，车机 04:37:09 就
             // session_closed cause=peer_closed，之后 7 条通道全部重建 —— 用户看到的就是
             // 「点图标把会话结束了」「再进来重新建立画面 + 3 秒黑屏」。
-            server?.notifyCarBackground(probeID: 0)
+            // v1.8.9：两段式。先发 65562；车机 1.5 秒内没反应才补 65569（真正能让它回桌面的号）。
+            // 1.8.8 只发 65562，用户实测「点图标不会返回桌面」——65562 这台车机不认。
+            server?.notifyCarBackground(probeID: 65569)
             wired?.notifyCarBackground()
             phaseTitle = "已返回车机桌面（连接与声音一直保持）"
             discovery = "车机回自己的桌面 · 连接没断，点 CarLife 图标立刻接回"
-            log("car_ui_return mode=background_only 只发 65562 BACKGROUND，不发 probe，会话/音频/画面全保留")
+            log("car_ui_return mode=two_stage 先发 65562，1.5 秒无反应再补 65569；音频/编码器不重建")
             return
         }
         stopVideo()

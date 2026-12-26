@@ -278,6 +278,11 @@ final class CarPlayAudio {
         DispatchQueue.main.async { microphone.start() }
     }
 
+    /// v1.8.9：同一条 100 流重新 SETUP 只换上行端口，麦克风与引擎保持不动。
+    func updateMicrophonePort(_ port: UInt16) {
+        microphone?.updatePort(port)
+    }
+
     /// 启动本机播放。每一步单独兜错并记日志，失败返回 false，下一包再试。
     private func startPlayback(packetTimestamp: UInt32) -> Bool {
         var step = "准备"
@@ -526,13 +531,16 @@ final class NativeAudioDecoder {
 private final class NativeMicrophone {
     private let engine = AVAudioEngine()
     private let packetizer: MicrophonePacketizer
-    private let connection: NWConnection
+    private var connection: NWConnection
+    private let peerHost: String
+    private var port: UInt16
     private let rate: Int
     private let format: ReceiverAudioFormat
     private var opusEncoder: NativeOpusEncoder?
     private let slots = DispatchSemaphore(value: 4)
     private var converter: AVAudioConverter?
     private var active = true
+    private var starting = false
     private var installedTap = false
     private var pending = Data()
     private var failures = 0
@@ -543,16 +551,28 @@ private final class NativeMicrophone {
     init(secret: SymmetricKey, connectionID: UInt64, address: String, port: UInt16, format: ReceiverAudioFormat) {
         self.rate = format.sampleRate; self.format = format
         packetizer = MicrophonePacketizer(secret: secret, connectionID: connectionID)
+        self.peerHost = address; self.port = port
         connection = NWConnection(host: NWEndpoint.Host(address), port: NWEndpoint.Port(rawValue: port)!, using: .udp)
     }
+    /// v1.8.9：同一条 100 流重新 SETUP 只换了上行端口，只换 UDP 连接，引擎和 tap 一律不动。
+    func updatePort(_ newPort: UInt16) {
+        guard newPort != port else { return }
+        port = newPort
+        connection.cancel()
+        connection = NWConnection(host: NWEndpoint.Host(peerHost), port: NWEndpoint.Port(rawValue: newPort)!, using: .udp)
+        connection.start(queue: .main)
+        onLog?(CWL("麦克风上行端口已切换到 {1}（麦克风不重启）", [String(newPort)]))
+    }
     func start() {
-        guard active else { return }
+        // v1.8.9：防重入。iOS 一条语音会连发多条 100 SETUP，重复 start 会反复切类别、重装 tap。
+        guard active, !starting else { return }
+        starting = true
         #if os(iOS)
         AVAudioSession.sharedInstance().requestRecordPermission { [weak self] granted in
             DispatchQueue.main.async {
                 guard let self, self.active else { return }
                 if granted { self.beginCapture() }
-                else { self.onLog?(CWL("麦克风权限被拒绝，语音输入不可用")) }
+                else { self.starting = false; self.onLog?(CWL("麦克风权限被拒绝，语音输入不可用")) }
             }
         }
         #else
@@ -560,6 +580,7 @@ private final class NativeMicrophone {
         #endif
     }
     private func beginCapture() {
+        defer { starting = false }
         do {
             #if os(iOS)
             let session = AVAudioSession.sharedInstance()
