@@ -40,9 +40,9 @@ final class AudioTuning: ObservableObject {
         d.set(music, forKey: Keys.music)
         d.set(navi, forKey: Keys.navi)
         d.set(master, forKey: Keys.master)
-        USBAudioBridge.musicGain = Float(max(0, min(200, music)) / 100)
-        USBAudioBridge.naviGain = Float(max(0, min(200, navi)) / 100)
-        USBAudioBridge.masterGain = Float(max(1, min(2, master)))
+        CarLifeUSBAudioBridge.musicGain = Float(max(0, min(200, music)) / 100)
+        CarLifeUSBAudioBridge.naviGain = Float(max(0, min(200, navi)) / 100)
+        CarLifeUSBAudioBridge.masterGain = Float(max(1, min(2, master)))
     }
 
     func reset() {
