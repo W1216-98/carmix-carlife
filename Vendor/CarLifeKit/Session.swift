@@ -207,35 +207,11 @@ final class CarLifeSession {
         // 之前猜的 SCREEN_OFF(65561) 只是让车机停解码，所以画面冻在最后一帧。
         let videoStop = false
         // 调试用：逐个试候选的「回桌面」消息号，找到车机认的那一个再固化。
-        // v1.8.9：两段式。先只发 BACKGROUND(65562)；1.5 秒内车机没回 video_stopped，
-        // 说明它不认 65562，这时才补发 probe（65569 是实测唯一能让它真回桌面的号）。
-        // 1.8.8 把 probe 直接去掉，结果点图标车机一动不动 —— 用户实测「不会返回桌面了」。
+        // v1.9.0：点了就有反应。BACKGROUND(65562) 和 probe(65569) 一起发，不再等 1.5 秒。
+        // 1.8.9 的延迟保底让用户体感「点一下要愣一秒多」，实测这台车机只认 65569，等它没有意义。
         var probe = false
         if probeID > 0 {
-            let captured = probeID
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
-                guard let self, self.isActive else { return }
-                if self.streaming {
-                    let ok = self.send(1, captured)
-                    self.diagnostic("car_home_probe_deferred id=\(captured) sent=\(ok) cause=background_no_effect_in_1.5s")
-                } else {
-                    self.diagnostic("car_home_probe_skipped id=\(captured) cause=background_worked")
-                }
-            }
-        }
-        // 刻意不再主动发通道 2 的 STOP：那把「投屏结束」告诉 iOS 以后，iOS 会把 CarPlay 音频
-        // 静音掉（音乐跟着没声），再点进来还会黑屏。车机认 probe 号后会自己回 video_stopped。
-        // 万一 1.5 秒没退，再补一次标准 STOP 兜底，保证一定回得去桌面。
-        // 1.7.9 日志：probe 65569 发出去 1 秒内车机就回 video_stopped（03:50:05），根本用不到兜底；
-        // 反而是车机在 03:50:11 把整条 TCP 关掉（peer_closed），会话、音频一起没了 ——
-        // 这就是「点图标退出去声音立马就关」。所以兜底绝不能再发通道 2 的 STOP，
-        // 那条等于告诉车机「这次投屏彻底结束」，它会把连接一起收掉。退回再发一次 probe。
-        if probeID > 0 {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
-                guard let self, self.isActive, self.streaming else { return }
-                let ok = self.send(1, probeID)
-                self.diagnostic("car_home_retry id=\(probeID) sent=\(ok) cause=no_video_stopped_in_2s")
-            }
+            probe = send(1, probeID)
         }
         diagnostic("car_background_notice sent=\(background) id=65562 video_stop=\(videoStop) probe=\(probeID) sent=\(probe) session_kept=true")
         return background || probe

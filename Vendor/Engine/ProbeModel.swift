@@ -1106,7 +1106,15 @@ final class ProbeModel: NSObject, ObservableObject {
             if idle, videoTransport == origin {
                 videoTransport = nil
                 accessoryStreaming = false
-                stopVideo(); negotiated = "未协商"; actualFPS = 0
+                if returnedToCarUI {
+                    // v1.9.0：这次断开是我们自己让车机回桌面造成的。CarPlay 桥、编码参数、
+                    // 音频管线全部留着不拆，车机点 CarLife 回来直接请求一个 IDR 续推，
+                    // 不再「重新建立画面 + 3 秒黑屏」。
+                    actualFPS = 0
+                    log("car_ui_hold 保持 CarPlay 桥与编码参数（不 stopVideo），车机点回直接续画面")
+                } else {
+                    stopVideo(); negotiated = "未协商"; actualFPS = 0
+                }
                 // 是我们自己让车机回桌面导致的断开：别报成故障，等它点 CarLife 回来即可。
                 discovery = returnedToCarUI
                     ? "已返回 Android 桌面（不是断线）· 点「开始」接回画面"
@@ -1479,7 +1487,7 @@ final class ProbeModel: NSObject, ObservableObject {
             wired?.notifyCarBackground()
             phaseTitle = "已返回车机桌面（连接与声音一直保持）"
             discovery = "车机回自己的桌面 · 连接没断，点 CarLife 图标立刻接回"
-            log("car_ui_return mode=two_stage 先发 65562，1.5 秒无反应再补 65569；音频/编码器不重建")
+            log("car_ui_return mode=instant 立刻同发 65562+65569；CarPlay 桥/编码器/音频全保留")
             return
         }
         stopVideo()
