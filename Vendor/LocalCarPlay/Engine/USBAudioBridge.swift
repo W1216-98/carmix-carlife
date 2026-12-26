@@ -74,6 +74,11 @@ final class CarLifeUSBAudioBridge {
     /// 语音连续队列第一帧对应的主机帧号，-1 表示队列为空、下次开口要重新预垫。
     /// 语音靠它按「绝对位置」叠进输出块，不再被音乐的 1024 帧网格拖着走。
     private var alertCursor: Int64 = -1
+    /// v1.8.7：语音开口预垫块数。原来 2 块（约 43ms），Wi-Fi 一抖就饿死语音队列，
+    /// 听感就是「一句话里几个字跟不上」。OpenXPlay 实测它 101/default(Opus 48k)
+    /// queued 稳定在 300ms、100/speechrecognition 长期 360~400ms、underruns=0，
+    /// 所以这里抬到 14 块（1024×14 ≈ 298ms），代价是导航播报比画面晚约 0.3 秒。
+    private static let alertLeadBlocks: Int64 = 14
     /// 桥侧真实欠载计数（按 48k 主机时钟落后两块以上算一次），只用于日志诊断。
     private var underrunEvents = 0
     private static let alertCap = 48_000 * 2
@@ -202,8 +207,8 @@ final class CarLifeUSBAudioBridge {
                     // 现在语音进自己的连续队列，出块时按「绝对帧位置」逐采样叠加，
                     // 起点不需要对齐 1024 的块边界，铺出来是一条无缝的线。
                     if self.alertCursor < 0 {
-                        // 开口前预垫两整块（约 43ms），先把解码和网络抖动吃掉，不让第一块就欠着放。
-                        self.alertCursor = self.emittedFrames + Int64(CarLifePCMAccumulator.packetFrames * 2)
+                        // 开口前预垫（默认 14 块 ≈ 298ms），先把解码和网络抖动吃掉，不让第一块就欠着放。
+                        self.alertCursor = self.emittedFrames + Int64(CarLifePCMAccumulator.packetFrames) * Self.alertLeadBlocks
                     }
                     data.withUnsafeBytes { raw in
                         let p = raw.bindMemory(to: Int16.self)
