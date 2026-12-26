@@ -69,26 +69,25 @@ enum CarPlayInfo {
             // voice/alternate category, even when only music is currently playing.
             let types: [(Int, String)] = [(100,"compatibility"),(101,"compatibility"),(100,"default"),
                 (100,"media"),(100,"alert"),(100,"telephony"),(100,"speechRecognition"),(101,"default")]
+            // v1.8.6：100 流改成只给 48k 的 LPCM，对齐 OpenXPlay 的实测做法。
+            // 依据：同一台 OPPO 冒充车机、同一条 CarLife 通道，OpenXPlay 的「上次连接的声音」
+            // 记录是 PCM 16-bit 48kHz 立体声 1536kbps——未压缩。它把 100/media 声明成纯 LPCM
+            // （pcm = 0x3fc|0xc000），iOS 就选了 LPCM，而不是 102 的 AAC。
+            // 我们原来 100 的六条都带 AAC 档，iOS 自然挑 AAC，于是每包都要解、还有静音空包。
+            // 语音/通话这类交互类别仍保留 Opus：无线 CarPlay 要求它们必须有压缩编码。
+            // 102 保持 AAC-LC 44.1k 不动——那条已验证 0 丢包，是兜底，本版不拿它做实验。
+            let pcm48 = 0xC000            // LPCM：48k 单声道 + 48k 立体声
+            let pcm48Mono = 0x4000        // LPCM：48k 单声道
+            let opus = 0x70000000         // Opus：16k / 24k / 48k
             let profiles: [(Int, String, Int, Int)] = [
-                (100, "compatibility", 0x8854, 0x54),
-                (101, "compatibility", 0x8800, 0),
-                // 实测：这组声明下 iOS 会真的送 662~715 字节的 AAC 真实音频包，
-                // 改成 LPCM 反而让音频流起不来，所以保持原样。
-                // 100 流原来是 0x30000050，iOS 实际挑的是 0x20000000（Opus 24000）。
-                // DiPlay 的车机端 100 流实测是 OPUS 48000 单声道，这里对齐成 48k，
-                // 免得苹果那边还得替我们下混，也是「麦克风格式错误」的常见来源。
-                (100, "default", 0x40000000, 0x40000000),
-                (100, "media", 0x8800, 0),
-                (100, "alert", 0x40008800, 0),
-                (100, "telephony", 0x70000150, 0x70000150),
-                (100, "speechRecognition", 0x40000000, 0x40000000),
-                (101, "default", 0x40008800, 0),
-                // 只给 48000 的 AAC-LC：CarLife 的 PCM 通道本来就是 48k，
-                // 原来 0xc00000 让 iOS 选了 44100，每包都要 44.1→48 手写插值，
-                // 输出严格 1115 帧而实际应为 1114.6 帧，每秒漂 17 帧。DiPlay 也是只给 0x800000。
-                // 照搬 CarMode 实测值：它声明 4194304(0x400000) = AAC-LC 44100，日志里
-                // udp=205 / decoded=205，一个包都没丢、没出空洞，音乐通道「补静音 0 包，丢弃 0 采样帧」。
-                // 我上一版改成 0x800000 拿 48k 反而让 iOS 送 960 帧/包、静音包解不出帧。
+                (100, "compatibility", pcm48, pcm48Mono),
+                (101, "compatibility", pcm48, 0),
+                (100, "default", pcm48 | opus, pcm48Mono),
+                (100, "media", pcm48, 0),
+                (100, "alert", pcm48 | opus, 0),
+                (100, "telephony", pcm48Mono | opus, pcm48Mono | opus),
+                (100, "speechRecognition", pcm48Mono | opus, pcm48Mono | opus),
+                (101, "default", pcm48 | opus, 0),
                 (102, "media", 0x400000, 0)]
             info["audioFormats"] = profiles.map { type, audioType, output, input -> [String: Any] in
                 var entry: [String: Any] = ["type": type, "audioType": audioType, "audioOutputFormats": output]
