@@ -667,6 +667,7 @@ struct AppearanceView: View {
 
 struct SoundView: View {
     @EnvironmentObject private var engine: ProbeModel
+    @ObservedObject private var tuning = AudioTuning.shared
 
     private func row(_ route: CarLifeAudioRoute) -> some View {
         Button {
@@ -738,16 +739,58 @@ struct SoundView: View {
             }
 
             Section {
+                Toggle(isOn: $engine.naviOutputToPhone) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("导航播报从 iPhone 出声")
+                        Text(engine.naviOutputToPhone
+                             ? "现在：导航/语音走 iPhone 本机，不和音乐抢通道"
+                             : "现在：导航/语音混进车机 PCM，从车机出声")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            } header: {
+                Text("导航播报出口")
+            } footer: {
+                Text("打开后导航播报和语音识别改由 iPhone 自己播放，绝不会被音乐挤掉、也不会卡；代价是声音从 iPhone 出来，不从车机出。默认关，保持从车机出声。")
+            }
+
+            Section {
+                HStack {
+                    Text("音乐")
+                    Spacer()
+                    Text("\(Int(tuning.music))%").foregroundStyle(.secondary)
+                }
+                Slider(value: $tuning.music, in: 0...200, step: 5)
+                HStack {
+                    Text("导航播报")
+                    Spacer()
+                    Text("\(Int(tuning.navi))%").foregroundStyle(.secondary)
+                }
+                Slider(value: $tuning.navi, in: 0...200, step: 5)
+                Picker("音量倍数", selection: $tuning.master) {
+                    Text("1×").tag(1.0)
+                    Text("1.5×").tag(1.5)
+                    Text("2×").tag(2.0)
+                }
+                Button("恢复推荐音量") { tuning.reset() }
+            } header: {
+                Text("分类音量")
+            } footer: {
+                Text("直接乘在送到车机的那条 PCM 上，放大时自动限幅防破音。导航音量只影响语音那一层，音乐音量不会把导航压掉。")
+            }
+
+            Section {
                 Picker(selection: $engine.audioBufferWirelessMS) {
                     ForEach(ProbeModel.audioBufferChoices, id: \.self) { ms in
-                        Text(ms == 48 ? "\(ms) ms（默认）" : "\(ms) ms").tag(ms)
+                        Text(ms == 288 ? "\(ms) ms（推荐）" : "\(ms) ms").tag(ms)
                     }
                 } label: {
                     Text("无线（Wi-Fi）")
                 }
                 Picker(selection: $engine.audioBufferWiredMS) {
                     ForEach(ProbeModel.audioBufferChoices, id: \.self) { ms in
-                        Text(ms == 48 ? "\(ms) ms（默认）" : "\(ms) ms").tag(ms)
+                        Text(ms == 288 ? "\(ms) ms（推荐）" : "\(ms) ms").tag(ms)
                     }
                 } label: {
                     Text("USB 有线")

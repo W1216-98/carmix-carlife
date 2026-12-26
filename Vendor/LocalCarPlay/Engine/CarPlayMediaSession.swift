@@ -113,12 +113,19 @@ final class CarPlayMediaSession {
                         connectionID: connectionID.uint64Value, format: format, microphonePort: microphonePort)
                     audioConnectionIDs[type.intValue] = connectionID.uint64Value
                     output.onLog = { [weak self] in self?.onLog?($0) }
+                    // v1.9.0：导航播报/语音识别改成从 iPhone 本机出声时，不再混进车机那条 PCM，
+                    // 交给这条流自己的播放引擎（CarMode 就是这么做的，导航永远不会被音乐挤掉）。
+                    let toPhone = CarPlayAudio.naviOutputToPhone && (type.intValue == 101 || type.intValue == 100)
+                    if toPhone {
+                        output.forcePhoneOutput = true
+                        onLog?(CWL("音频流 {1} 改由 iPhone 本机出声（不进车机 PCM）", [String(describing: type)]))
+                    }
                     // Keep calls and Siri on the iPhone; only intended playback goes to LAN viewers.
-                    if let onUSBAudio {
+                    if let onUSBAudio, !toPhone {
                         let descriptor = CarPlayPCMDescriptor(id: UUID(), type: type.intValue, audioType: audioType)
                         audioDescriptors[type.intValue] = descriptor
                         output.onBrowserAudio = { buffer, stamp in onUSBAudio(descriptor, buffer, stamp) }
-                    } else if let onBrowserAudio, !requestsMicrophone, !["telephony", "speechrecognition"].contains(audioType) {
+                    } else if let onBrowserAudio, !toPhone, !requestsMicrophone, !["telephony", "speechrecognition"].contains(audioType) {
                         let streamType = type.intValue
                         output.onBrowserAudio = { buffer, stamp in onBrowserAudio(streamType, buffer, stamp) }
                     }

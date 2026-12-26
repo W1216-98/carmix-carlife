@@ -62,6 +62,11 @@ final class CarLifeUSBAudioBridge {
     /// 导航/提示音（CarPlay type 101）最近一次到达的时刻；在此之前 music 走 duck 增益。
     private var alertUntil: Double = 0
     /// iOS 通过 duckAudio/unduckAudio 下发的目标增益和到期时间（载波时间）。
+    /// v1.9.0：OpenXPlay 那套分类音量。音乐/导航/语音助手各一条，外加一个总倍数。
+    /// 直接乘在混音输出上，车机那端不用改任何东西。
+    static var musicGain: Float = 1
+    static var naviGain: Float = 1
+    static var masterGain: Float = 1
     private var duckGain: Float = 1
     private var duckUntil: Double = 0
     private var ducking = false
@@ -276,30 +281,40 @@ final class CarLifeUSBAudioBridge {
     /// 把语音队列里落在这一块（frame ..< frame+1024）的采样按绝对位置叠上去。
     /// 语音起点可以是任意帧号，跨块自动拆分，所以 960 帧一包也能铺成连续的线。
     private func mixAlert(into block: Data, atFrame frame: Int64) -> Data {
-        guard alertCursor >= 0, !alertBuf.isEmpty else { return block }
+        // v1.9.0：音乐先按「音乐音量 × 总倍数」缩放，语音再按「导航/语音助手音量 × 总倍数」叠上去。
+        let music = Self.musicGain * Self.masterGain
+        let navi = Self.naviGain * Self.masterGain
+        var out = block.withUnsafeBytes { Array($0.bindMemory(to: Int16.self)) }
+        if abs(music - 1) > 0.001 {
+            for i in 0..<out.count {
+                out[i] = Int16(max(-32768, min(32767, Float(out[i]) * music)))
+            }
+        }
+        guard alertCursor >= 0, !alertBuf.isEmpty else {
+            return out.withUnsafeBufferPointer { Data(buffer: $0) }
+        }
         let ch = CarLifePCMAccumulator.channels
         let blockFrames = Int64(CarLifePCMAccumulator.packetFrames)
         let blockEnd = frame + blockFrames
         let queued = Int64(alertBuf.count / ch)
         // 语音还整段排在这块后面：这一块不动它。
-        if alertCursor >= blockEnd { return block }
+        if alertCursor >= blockEnd { return out.withUnsafeBufferPointer { Data(buffer: $0) } }
         if alertCursor + queued <= frame {
             // 语音整段都落在已经播过的位置（队列被饿死了），丢掉重新预垫，
             // 否则游标永远卡在过去，后面每一包都对不上。
             alertBuf.removeAll(keepingCapacity: true)
             alertCursor = -1
-            return block
+            return out.withUnsafeBufferPointer { Data(buffer: $0) }
         }
-        var out = block.withUnsafeBytes { Array($0.bindMemory(to: Int16.self)) }
         guard out.count >= Int(blockFrames) * ch else { return block }
         let from = max(frame, alertCursor)
         let to = min(blockEnd, alertCursor + queued)
-        guard to > from else { return block }
+        guard to > from else { return out.withUnsafeBufferPointer { Data(buffer: $0) } }
         let srcStart = Int((from - alertCursor) * Int64(ch))
         let dstStart = Int((from - frame) * Int64(ch))
         let count = Int((to - from) * Int64(ch))
         for i in 0..<count {
-            let v = Int(out[dstStart + i]) + Int(alertBuf[srcStart + i])
+            let v = Float(out[dstStart + i]) + Float(alertBuf[srcStart + i]) * navi
             out[dstStart + i] = Int16(max(-32768, min(32767, v)))
         }
         // 已经播出（或已经过期）的部分丢掉。

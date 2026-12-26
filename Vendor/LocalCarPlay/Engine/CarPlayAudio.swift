@@ -71,6 +71,8 @@ final class CarPlayAudio {
     private var packets = 0
     private var decoded = 0
     private var silentDecoded = 0
+    /// v1.9.0：连续多少个 5 秒周期全是静音帧。
+    private var silentStreak = 0
     private var tinyPackets = 0
     private var realPackets = 0
     private var startupFailures = 0
@@ -96,12 +98,18 @@ final class CarPlayAudio {
     /// v1.8.8：一旦用过麦克风，会话类别就锁在 playAndRecord，任何流都不许再切回 playback。
     /// 类别来回切一次 = 音频路由变化 = 后台保活失效 + CarPlay 音频流重建，用户就是「断连接」。
     static var recordHeld = false
+    /// v1.9.0：类别已经预先常驻成 playAndRecord 了，语音来时只需要激活，不再 setCategory。
+    static var recordArmed = false
     #if os(iOS)
     private static var hasSpeakerOverride = false
     /// CarMix 加的：App 播 CarPlay 音频时往哪儿送。
     enum OutputPreference { case followSystem, phoneSpeaker }
     static var outputPreference: OutputPreference = .followSystem
     #endif
+    /// v1.9.0：这条流改成由 iPhone 自己出声（导航播报改走本机时用）。
+    var forcePhoneOutput = false
+    /// v1.9.0：101/100 是否改由 iPhone 本机出声（像 CarMode 那样，不进车机 PCM）。
+    static var naviOutputToPhone = false
     var onLog: ((String) -> Void)?
     var onBrowserAudio: ((AVAudioPCMBuffer, UInt64) -> Void)?
     init(secret: SymmetricKey, peerAddress: String, connectionID: UInt64, format: ReceiverAudioFormat, microphonePort: UInt16? = nil) throws {
@@ -263,7 +271,20 @@ final class CarPlayAudio {
             onLog?(CWL("音频未混入：连续 {1} 个静音填充包、没有真实音频包——多半是建流预热或当前没在放声音", [String(describing: tinyPackets)]))
         }
         if decoded > 0, silentDecoded == decoded {
+            silentStreak += 1
             onLog?("音频全是静音帧：CarPlay 音频流是通的，但 iPhone 没把音乐混进来，声音还留在手机上")
+            // v1.9.0：连续 15 秒全是静音，多半是会话被微信/通话抢走后又没还回来，
+            // iPhone 就把媒体音频留在本机了。这里把会话重新要回来，音乐自己会续上。
+            if silentStreak == 3 {
+                onLog?("连续 15 秒全是静音帧，重新把音频会话要回来（不重启解码器）")
+                Self.recordArmed = false
+                Self.armRecordSession(reason: "静音自救", log: onLog)
+                #if os(iOS)
+                try? AVAudioSession.sharedInstance().setActive(true)
+                #endif
+            }
+        } else {
+            silentStreak = 0
         }
     }
 
@@ -283,13 +304,33 @@ final class CarPlayAudio {
         microphone?.updatePort(port)
     }
 
+    /// v1.9.0：在语音到来之前就把类别常驻成 playAndRecord。
+    /// 1.8.9 日志 02:27:38 第 1 次 setCategory 就返回 '!int'（560557684，
+    /// AVAudioSessionErrorCodeCannotInterruptOthers）：微信自己正占着非混音录音会话，
+    /// 我们在它后面才切类别必然被拒；等它结束再切已经晚了，语音那几秒已经录不到。
+    static func armRecordSession(reason: String, log: ((String) -> Void)?) {
+        #if os(iOS)
+        if recordArmed { return }
+        let session = AVAudioSession.sharedInstance()
+        let options: AVAudioSession.CategoryOptions = [.defaultToSpeaker, .mixWithOthers, .allowBluetooth]
+        if (try? session.setCategory(.playAndRecord, mode: .default, options: options)) != nil,
+           (try? session.setActive(true)) != nil {
+            recordArmed = true
+            recordHeld = true
+            log?(CWL("音频会话已常驻 playAndRecord（{1}）：语音/微信来时不再切类别", [reason]))
+        } else {
+            log?(CWL("预先常驻 playAndRecord 失败（{1}），等语音来时再切", [reason]))
+        }
+        #endif
+    }
+
     /// 启动本机播放。每一步单独兜错并记日志，失败返回 false，下一包再试。
     private func startPlayback(packetTimestamp: UInt32) -> Bool {
         var step = "准备"
         do {
             #if os(iOS)
             let session = AVAudioSession.sharedInstance()
-            switch Self.outputPreference {
+            switch forcePhoneOutput ? OutputPreference.phoneSpeaker : Self.outputPreference {
             case .followSystem:
                 // 由 iPhone 输出：跟随系统当前路由 —— 接了车机蓝牙就走 A2DP，没接就走扬声器。
                 step = "设置播放类别"
@@ -541,6 +582,8 @@ private final class NativeMicrophone {
     private var converter: AVAudioConverter?
     private var active = true
     private var starting = false
+    /// v1.9.0：引擎起不来时的异步重试轮数。
+    private var captureRetry = 0
     private var installedTap = false
     private var pending = Data()
     private var failures = 0
@@ -638,15 +681,18 @@ private final class NativeMicrophone {
             // 1.7.9 日志：setCategory 已经成功（「麦克风会话已切到 playAndRecord 并激活」），
             // 但紧接着 engine.start() 抛 2003329396（'what'）—— 会话刚切完，inputNode 的硬件
             // 格式还没生效，tap 装在旧格式上，引擎起不来。这里退避重装再起，三次都不行才放弃。
+            // v1.9.0：原来的三次重试是同步 Thread.sleep(0.2) 连打，会话刚切完 inputNode 的
+            // 硬件格式根本没就绪，三次都会拿到同一个 2003329396（'what'）。
+            // 改成每轮隔 0.7 秒的异步重试，让 CoreAudio 有时间把输入设备挂上。
             var started = false
-            for attempt in 1...3 {
+            for attempt in 1...2 {
                 do {
                     try engine.start()
                     started = true
                     break
                 } catch {
                     onLog?(CWL("麦克风引擎启动失败（第 {1} 次）：{2}", [String(attempt), String(describing: error.localizedDescription)]))
-                    if attempt < 3 {
+                    if attempt < 2 {
                         if installedTap { engine.inputNode.removeTap(onBus: 0); installedTap = false }
                         engine.stop()
                         Thread.sleep(forTimeInterval: 0.2)
@@ -654,10 +700,21 @@ private final class NativeMicrophone {
                     }
                 }
             }
-            guard started else {
-                onLog?(CWL("麦克风引擎三次都没起来，本次语音上行不可用"))
+            if !started {
+                // 不让整条语音上行就此废掉：0.7 秒后再来一轮，最多三轮。
+                if captureRetry < 3 {
+                    captureRetry += 1
+                    onLog?(CWL("麦克风引擎没起来，0.7 秒后第 {1} 轮重试（会话与端口保持）", [String(captureRetry)]))
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) { [weak self] in
+                        guard let self, self.active else { return }
+                        self.beginCapture()
+                    }
+                    return
+                }
+                onLog?(CWL("麦克风三轮异步重试都没起来，本次语音上行不可用"))
                 stop(); return
             }
+            captureRetry = 0
             onLog?(CWL("{1} 麦克风已启动：{2} Hz 单声道", [String(describing: format.name), String(describing: rate)]))
         } catch { onLog?(CWL("无法启动麦克风：{1}", [String(describing: error.localizedDescription)])); stop() }
     }

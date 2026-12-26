@@ -66,6 +66,17 @@ final class ProbeModel: NSObject, ObservableObject {
             restartLyricMarquee()
         }
     }
+    /// v1.9.0：导航播报 / 语音识别从哪里出声。
+    /// 关（默认）= 混进车机那条 PCM，声音从车机出；
+    /// 开 = 像 CarMode 一样由 iPhone 本机出声，导航永远不会被音乐挤掉，但声音不从车机出。
+    @Published var naviOutputToPhone: Bool = false {
+        didSet {
+            defaults.set(naviOutputToPhone, forKey: "carmix.navi.toPhone")
+            CarPlayAudio.naviOutputToPhone = naviOutputToPhone
+            log("navi_output target=\(naviOutputToPhone ? "iphone" : "car_head_unit")")
+        }
+    }
+
     /// 接收 CarPlay 音频：关掉之后不向 CarPlay 要音轨，声音不经过 CarMix。
     @Published var receiveCarPlayAudio: Bool = true {
         didSet {
@@ -498,11 +509,14 @@ final class ProbeModel: NSObject, ObservableObject {
         audioRoute = CarLifeAudioRoute.decode(defaults.string(forKey: "audio.output.route"))
         receiveCarPlayAudio = defaults.object(forKey: "carmix.receiveAudio") as? Bool ?? true
         carPlay.receiveAudio = receiveCarPlayAudio
-        // 旧版本存过 24/48 的，读出来也按 96 兜底，不然升级完还是卡的。
+        naviOutputToPhone = defaults.bool(forKey: "carmix.navi.toPhone")
+        CarPlayAudio.naviOutputToPhone = naviOutputToPhone
+        // v1.9.0：缓冲下限统一抬到 144ms。1.8.7 实测 96ms（5 块）无线下 85 次欠载、最深落后 348ms，
+        // 那个档位就是不能用；老版本存下来的 96 也一并按 144 兜底。
         let savedWireless = defaults.object(forKey: "carmix.audioBuffer.wireless") as? Int
         let savedWired = defaults.object(forKey: "carmix.audioBuffer.wired") as? Int
-        audioBufferWirelessMS = max(96, savedWireless ?? 288)
-        audioBufferWiredMS = max(96, savedWired ?? 288)
+        audioBufferWirelessMS = max(144, savedWireless ?? 288)
+        audioBufferWiredMS = max(144, savedWired ?? 288)
         applyAudioBufferTarget()
         outputFrameCap = defaults.integer(forKey: "carmix.output.frameCap")
         outputBitrateMbps = defaults.integer(forKey: "carmix.output.bitrateMbps")
@@ -609,6 +623,11 @@ final class ProbeModel: NSObject, ObservableObject {
             guard let self else { return }
             self.sourceReady = ready
             self.log("source_readiness ready=\(ready) active=\(self.carPlay.isActive) recovering=\(self.carPlay.isRecovering) transport_running=\(self.isRunning)")
+            if ready {
+                // v1.9.0：趁微信还没来抢会话，先把类别常驻成 playAndRecord。
+                CarPlayAudio.armRecordSession(reason: "CarPlay 源就绪", log: { [weak self] in self?.log($0) })
+                CarPlayAudio.naviOutputToPhone = self.naviOutputToPhone
+            }
             // A phone-side source stop must not close the head unit's seven channels: the
             // source restarts on its own and the car link keeps its negotiated picture.
             if CarLifeSourceLinkPolicy.shouldStopTransport(sourceReady: ready, recovering: self.carPlay.isRecovering),
