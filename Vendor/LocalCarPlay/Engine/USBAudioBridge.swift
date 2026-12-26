@@ -77,6 +77,12 @@ final class CarLifeUSBAudioBridge {
     /// 语音连续队列第一帧对应的主机帧号，-1 表示队列为空、下次开口要重新预垫。
     /// 语音靠它按「绝对位置」叠进输出块，不再被音乐的 1024 帧网格拖着走。
     private var alertCursor: Int64 = -1
+    /// v1.9.1：语音自己的时钟锚点，和音乐的输出时钟完全分开。
+    /// 以前语音的预垫和追平都挂在音乐的 emittedFrames/clockStart 上，
+    /// 音乐一停、一重起、一被丢块，语音的节奏就跟着被动过。
+    /// 现在语音开口时记下「本句起始输出帧 + 起始时刻」，之后按自己的时钟算它该到哪儿。
+    private var alertClockStart: Double?
+    private var alertBaseFrame: Int64 = 0
     /// v1.8.7：语音开口预垫块数。原来 2 块（约 43ms），Wi-Fi 一抖就饿死语音队列，
     /// 听感就是「一句话里几个字跟不上」。OpenXPlay 实测它 101/default(Opus 48k)
     /// queued 稳定在 300ms、100/speechrecognition 长期 360~400ms、underruns=0，
@@ -202,7 +208,9 @@ final class CarLifeUSBAudioBridge {
                     // 一句导航里有换气停顿，停顿处解出来的是 DTX 空帧，会被下面这行过滤掉；
                     // 以前过滤在前，停顿超过 0.8 秒音乐就自己抬起来、下一句再压下去，
                     // 听感就是「音乐在导航里忽大忽小」。现在先续期，再决定要不要入队。
-                    self.alertUntil = nowUp + 1.5
+                    // 句内换气停顿也要继续压着，所以留一个短续期；
+                    // 真正「说完就恢复」交给语音流关闭那一刻（见 endOnQueue），不再靠长计时兜。
+                    self.alertUntil = nowUp + 0.35
                     // 静音包不占时间轴：101 建流时 iOS 会连发一串 3 字节 Opus DTX 空帧
                     // （日志里 110 个），102 那边还有 6 字节 AAC 占位包，解出来峰值都是 0。
                     guard Self.peak(data) > 260 else { return }
@@ -216,6 +224,9 @@ final class CarLifeUSBAudioBridge {
                     // 起点不需要对齐 1024 的块边界，铺出来是一条无缝的线。
                     if self.alertCursor < 0 {
                         // 开口前预垫（默认 14 块 ≈ 298ms），先把解码和网络抖动吃掉，不让第一块就欠着放。
+                        // v1.9.1：同时起一条语音自己的时钟，之后它按自己走，不再看音乐的脸色。
+                        self.alertBaseFrame = self.emittedFrames
+                        self.alertClockStart = nowUp
                         self.alertCursor = self.emittedFrames + Int64(CarLifePCMAccumulator.packetFrames) * Self.alertLeadBlocks
                     }
                     data.withUnsafeBytes { raw in
@@ -291,6 +302,7 @@ final class CarLifeUSBAudioBridge {
             // 否则游标永远卡在过去，后面每一包都对不上。
             alertBuf.removeAll(keepingCapacity: true)
             alertCursor = -1
+            alertClockStart = nil
             return block
         }
         var out = block.withUnsafeBytes { Array($0.bindMemory(to: Int16.self)) }
@@ -428,6 +440,7 @@ final class CarLifeUSBAudioBridge {
         if alertCursor >= 0, alertBuf.isEmpty, now - lastAlertAt > 0.6 {
             alertPrimed = false
             alertCursor = -1
+            alertClockStart = nil
         }
         // 音乐没在播（或还没起播）时，语音不能干等着，但也绝不能再像以前那样
         // 把语音队首直接抠出来发、还把游标改成「当前位置 + 1 块」——
@@ -443,14 +456,17 @@ final class CarLifeUSBAudioBridge {
                     outQueue.append((Self.silenceBlock(), Int64(i) * blockFrames))
                 }
             } else {
-                // 已经起播：按主机时钟补到该有的位置，音频不会因为音乐停了就断粮。
-                let due = Int64(max(0, now - (clockStart ?? now)) * Double(CarLifePCMAccumulator.sampleRate))
+                // 已经起播：按**语音自己的时钟**补到该有的位置，不看音乐的时间轴。
+                // 音乐停了、重起了、被丢过块，都不会再影响语音的出块节奏。
+                let voiceDue = alertBaseFrame
+                    + Int64(max(0, now - (alertClockStart ?? now)) * Double(CarLifePCMAccumulator.sampleRate))
                     + blockFrames * Int64(max(2, targetBlocks))
-                var fill = Int((due - emittedFrames) / blockFrames)
+                let voiceBase = max(alertBaseFrame, emittedFrames)
+                var fill = Int((voiceDue - voiceBase) / blockFrames)
                 if fill < 1 { fill = 1 }
                 if fill > targetBlocks + 4 { fill = targetBlocks + 4 }
                 for i in 0..<fill {
-                    outQueue.append((Self.silenceBlock(), emittedFrames + Int64(i) * blockFrames))
+                    outQueue.append((Self.silenceBlock(), voiceBase + Int64(i) * blockFrames))
                 }
             }
         }
@@ -505,6 +521,8 @@ final class CarLifeUSBAudioBridge {
         alertBuf.removeAll(keepingCapacity: true)
         alertFrame = nil
         alertCursor = -1
+        alertClockStart = nil
+        alertBaseFrame = 0
     }
 
     private func emit(_ packets: [(Data, Int64)]) {
@@ -524,6 +542,23 @@ final class CarLifeUSBAudioBridge {
         ended.insert(id)
         guard let removed = streams.removeValue(forKey: id) else { return }
         removed.ended = true
+        // v1.9.1：导航/微信语音这条流真的收了 → 立刻把音乐放回来（说完就恢复）。
+        // 以前全靠「最后一个包 + 1.5 秒」兜，句与句之间音乐被抬高又压下，听着忽大忽小。
+        let endedType = removed.descriptor.type
+        let endedAudioType = removed.descriptor.audioType
+        let endedAlert = endedType == 101 || endedType == 100
+            || endedAudioType.contains("alert") || endedAudioType.contains("speech")
+        if endedAlert,
+           !streams.values.contains(where: {
+               $0.descriptor.type == 101 || $0.descriptor.type == 100
+                   || $0.descriptor.audioType.contains("alert") || $0.descriptor.audioType.contains("speech")
+           }) {
+            alertUntil = 0
+            if ducking {
+                ducking = false
+                onLog?("audio_duck off gain=1.00（语音流已收，音乐立刻恢复）")
+            }
+        }
         // A prompt stream ending must not cut the music stream mid-packet.
         guard streams.isEmpty else { return }
         if let packet = mixer.finish() { emit([packet]) }
