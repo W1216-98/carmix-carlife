@@ -95,7 +95,7 @@ final class CarPlayAudio {
     private static var playingStreams = 0
     /// v1.8.8：一旦用过麦克风，会话类别就锁在 playAndRecord，任何流都不许再切回 playback。
     /// 类别来回切一次 = 音频路由变化 = 后台保活失效 + CarPlay 音频流重建，用户就是「断连接」。
-    private static var recordHeld = false
+    static var recordHeld = false
     #if os(iOS)
     private static var hasSpeakerOverride = false
     /// CarMix 加的：App 播 CarPlay 音频时往哪儿送。
@@ -599,7 +599,7 @@ private final class NativeMicrophone {
                     }
                 }
                 if activeOK {
-                    Self.recordHeld = true
+                    CarPlayAudio.recordHeld = true
                     onLog?(CWL("麦克风会话已切到 playAndRecord 并激活"))
                 } else {
                     onLog?(CWL("麦克风会话最终未激活，本次语音上行不可用"))
