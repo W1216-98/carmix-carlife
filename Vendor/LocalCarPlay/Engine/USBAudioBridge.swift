@@ -195,6 +195,11 @@ final class CarLifeUSBAudioBridge {
                 }
                 guard let data = self.resample48Stereo16(buffer, through: stream) else { return }
                 if isAlert {
+                    // v1.9.1：压低音乐的续期必须放在「静音包过滤」之前。
+                    // 一句导航里有换气停顿，停顿处解出来的是 DTX 空帧，会被下面这行过滤掉；
+                    // 以前过滤在前，停顿超过 0.8 秒音乐就自己抬起来、下一句再压下去，
+                    // 听感就是「音乐在导航里忽大忽小」。现在先续期，再决定要不要入队。
+                    self.alertUntil = nowUp + 1.5
                     // 静音包不占时间轴：101 建流时 iOS 会连发一串 3 字节 Opus DTX 空帧
                     // （日志里 110 个），102 那边还有 6 字节 AAC 占位包，解出来峰值都是 0。
                     guard Self.peak(data) > 260 else { return }
@@ -214,7 +219,6 @@ final class CarLifeUSBAudioBridge {
                         let p = raw.bindMemory(to: Int16.self)
                         self.alertBuf.append(contentsOf: p)
                     }
-                    self.alertUntil = nowUp + 0.8
                     self.pump()
                     self.debugNs += Int64((ProcessInfo.processInfo.systemUptime - tBeg) * 1_000_000)
                     return
@@ -312,6 +316,12 @@ final class CarLifeUSBAudioBridge {
         }
     }
 
+    /// 一块全零 PCM。音乐停着、语音还在预垫期时用它把输出时钟推过去，
+    /// 这样语音的绝对帧游标不用动，预垫也不会被吃掉。
+    private static func silenceBlock() -> Data {
+        Data(count: CarLifePCMAccumulator.packetFrames * CarLifePCMAccumulator.channels * 2)
+    }
+
     private func resample48Stereo16(_ buffer: AVAudioPCMBuffer, through stream: Stream) -> Data? {
         let inFrames = Int(buffer.frameLength)
         guard inFrames > 0 else { return nil }
@@ -374,7 +384,13 @@ final class CarLifeUSBAudioBridge {
         var pcm = [Int16](repeating: 0, count: outFrames * 2)
         let gFrom = stream.lastGain
         let gTo = stream.targetGain
-        let gStep = (gTo - gFrom) / Float(max(1, outFrames))
+        // v1.9.1：音乐压低/恢复改成约 300ms 的平滑斜坡。
+        // 以前是把整包（约 23ms）从 1.0 直接滑到 0.3，一压一抬都能听出"抽一下"。
+        // 现在每包只走完差值的一小步，十几包到位，听感是连绵下去的。
+        let slewFrames = Float(0.30 * Double(CarLifePCMAccumulator.sampleRate))
+        let stepFrac = min(1, Float(outFrames) / max(1, slewFrames))
+        let gReach = gFrom + (gTo - gFrom) * stepFrac
+        let gStep = (gReach - gFrom) / Float(max(1, outFrames))
         work.withUnsafeBufferPointer { w in
             pcm.withUnsafeMutableBufferPointer { dst in
                 var g = gFrom
@@ -395,7 +411,7 @@ final class CarLifeUSBAudioBridge {
                 }
             }
         }
-        stream.lastGain = gTo
+        stream.lastGain = gReach
         return pcm.withUnsafeBufferPointer { Data(buffer: $0) }
     }
 
@@ -404,20 +420,35 @@ final class CarLifeUSBAudioBridge {
     private func pump() {
         let now = ProcessInfo.processInfo.systemUptime
         if clockStart == nil { clockStart = now; emittedFrames = 0 }
-        let blockSamples = CarLifePCMAccumulator.packetFrames * CarLifePCMAccumulator.channels
         // 语音播完、缓冲也空了，过 0.6 秒复位，下次开口重新预垫。
         if alertCursor >= 0, alertBuf.isEmpty, now - lastAlertAt > 0.6 {
             alertPrimed = false
             alertCursor = -1
         }
-        // 音乐没在播（或还没起播）时，语音自己凑块，不然会一直憋在缓冲里不出声。
-        if outQueue.isEmpty, alertCursor >= 0, alertBuf.count >= blockSamples {
-            // 音乐没在播（或还没起播）：语音自己成块发出去，不然会一直憋在队列里不出声。
-            let block = Array(alertBuf.prefix(blockSamples))
-            alertBuf.removeFirst(blockSamples)
-            outQueue.append((block.withUnsafeBufferPointer { Data(buffer: $0) }, emittedFrames))
-            alertCursor = emittedFrames + Int64(CarLifePCMAccumulator.packetFrames)
-            if !primed48 { primed48 = true; clockStart = now }
+        // 音乐没在播（或还没起播）时，语音不能干等着，但也绝不能再像以前那样
+        // 把语音队首直接抠出来发、还把游标改成「当前位置 + 1 块」——
+        // 那等于把 298ms 的预垫砍成 21ms，导航头几个字必然被输出时钟追上、断断续续。
+        // v1.9.1：改成发静音块把时钟往前推，语音游标一个字都不动，
+        // 到点由 mixAlert 按绝对帧位置叠进来，预垫完整保留。
+        if outQueue.isEmpty, alertCursor >= 0 {
+            let blockFrames = Int64(CarLifePCMAccumulator.packetFrames)
+            if !primed48 {
+                // 还没起播：一次把预垫块数铺够，别等定时器一块一块挤。
+                let fill = max(2, targetBlocks)
+                for i in 0..<fill {
+                    outQueue.append((Self.silenceBlock(), Int64(i) * blockFrames))
+                }
+            } else {
+                // 已经起播：按主机时钟补到该有的位置，音频不会因为音乐停了就断粮。
+                let due = Int64(max(0, now - (clockStart ?? now)) * Double(CarLifePCMAccumulator.sampleRate))
+                    + blockFrames * Int64(max(2, targetBlocks))
+                var fill = Int((due - emittedFrames) / blockFrames)
+                if fill < 1 { fill = 1 }
+                if fill > targetBlocks + 4 { fill = targetBlocks + 4 }
+                for i in 0..<fill {
+                    outQueue.append((Self.silenceBlock(), emittedFrames + Int64(i) * blockFrames))
+                }
+            }
         }
         // 起播先垫 targetBlocks 块（默认 2 块 = 43ms），之后按真实时间放行。
         let blocks = max(2, targetBlocks)
