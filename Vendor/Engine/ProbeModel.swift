@@ -282,10 +282,12 @@ final class ProbeModel: NSObject, ObservableObject {
     /// 音频通道就两条：由 iPhone 输出、随画面传输（CarLife 音频道，有线无线都能送）。
     /// 点了车辆按钮回到车机桌面后，CarPlay 仍连着，只等用户恢复推画面。
     @Published private(set) var returnedToCarUI = false
-    /// v1.9.1：点过车辆图标后的保护窗口（主机时间）。
+    /// v1.9.1：点过车辆图标后进入「保持推送」状态，**没有时限**。
     /// 车机为了回自己的桌面会把旧 TCP 关掉，那是我们自己造成的，不能当成掉线：
-    /// 窗口内不拆视频桥、不发起自动回连，等它点 CarLife 回来继续用同一座桥。
-    private var carUIHoldUntil: Double = 0
+    /// 不拆视频桥、不发起自动回连，等它点 CarLife 回来继续用同一座桥。
+    /// 只要 iPhone 这边 CarPlay 会话不断、用户没主动停，就一直保持。
+    /// 只在用户主动「开始 / 停止」时清掉。
+    private var carUIHold = false
     var resolvedAudioRoute: CarLifeAudioRoute { audioRoute }
 
     /// 当前 iPhone 的系统声音出口，声音页「当前音源」里显示。
@@ -479,7 +481,7 @@ final class ProbeModel: NSObject, ObservableObject {
         carPlayIconMM = defaults.integer(forKey: "carmix.carplay.iconMM")
         // v1.9.1：回到默认「点图标车机真的回自己的桌面」。
         // 65569（0x10021）实测能让车机退回 Android 桌面；它会带来一次 peer_closed，
-        // 由下面的 carUIHoldUntil 时间窗兜住，不当成掉线、也不重建画面桥。
+        // 由下面的 carUIHold 状态位兜住，不当成掉线、也不重建画面桥，且不设时限。
         homeProbeID = (defaults.object(forKey: "carmix.homeProbe.id") as? Int) ?? 65569
         if defaults.object(forKey: "carmix.returnCarUI.keepSession") != nil {
             returnCarUIKeepsSession = defaults.bool(forKey: "carmix.returnCarUI.keepSession")
@@ -778,6 +780,8 @@ final class ProbeModel: NSObject, ObservableObject {
         applyAudioBufferTarget()
         guard !isRunning else { return }
         returnedToCarUI = false
+        // 用户主动「开始」= 退出保持推送状态，之后真掉线就照常自救。
+        carUIHold = false
         guard carPlay.isReady else {
             phaseTitle = "请先启动本机 CarPlay 并确认预览画面"
             log("carlife_start_waiting_real_carplay_source")
@@ -1004,6 +1008,8 @@ final class ProbeModel: NSObject, ObservableObject {
         stopAudioRouteGuard()
         cancelAutoReconnect()
         cancelProjectionRetry()
+        // 用户主动「停止」= 退出保持推送状态。
+        carUIHold = false
         stopLyricMarquee()
         activeEncodeKey = nil
         carPlay.audioBridge.setSink(nil)
@@ -1086,17 +1092,16 @@ final class ProbeModel: NSObject, ObservableObject {
             // Only the transport that owned the picture may clear it. The other transport's
             // listening state arrives constantly in wired mode and used to blank a live session.
             if idle, videoTransport == origin {
-                // v1.9.1：点过车辆图标、还在保护窗口内 —— 这次断开是我们让车机回桌面换来的，
+                // v1.9.1：点过车辆图标、处在「保持推送」状态 —— 这次断开是我们让车机回桌面换来的，
                 // 不是掉线。桥、编码参数、音频汇点全部原地保留，不 stopVideo、不重建、不自动回连。
-                if returnCarUIKeepsSession,
-                   ProcessInfo.processInfo.systemUptime < carUIHoldUntil {
+                // 没有时限：只要 iPhone 这边 CarPlay 不断、用户没主动停，就一直保持。
+                if returnCarUIKeepsSession, carUIHold {
                     videoTransport = nil
                     accessoryStreaming = false
                     lastForwardedTurn = nil
                     if origin == .wired { server?.setExternalAccessoryActive(false) }
                     discovery = "已返回车机桌面 · 连接与声音保持，点 CarLife 立刻接回"
-                    let left = Int((carUIHoldUntil - ProcessInfo.processInfo.systemUptime).rounded())
-                    log("car_ui_hold 车机回桌面导致的断开：桥与音频原地保留，不重建、不自动回连（窗口剩 \(left) 秒）")
+                    log("car_ui_hold 车机回桌面导致的断开：桥与音频原地保留，不重建、不自动回连（保持推送中）")
                 } else {
                     videoTransport = nil
                     accessoryStreaming = false
@@ -1459,12 +1464,12 @@ final class ProbeModel: NSObject, ObservableObject {
     /// CarPlay 会话照常连着，所以这不是断开连接，随时可以恢复推画面。
     func returnToCarUI() {
         returnedToCarUI = true
-        // v1.9.1：点图标后 2 分钟内，车机为了回桌面把旧 TCP 关掉，我们不当成掉线。
+        // v1.9.1：点一次图标就进入「永久保持推送」，直到用户主动开始/停止，不设时限。
         // 1.9.0 日志 02:57:35 点回时 peer_closed、02:57:42 七条通道全量重建，
         // 根因是「点回」先把 returnedToCarUI 清成 false，紧接着 peer_closed 就被当成真掉线，
         // 于是 stopVideo + 自动回连，桥跟着重建 —— 用户看到的就是 3 秒黑屏过渡。
-        // 这里改用独立的时间窗，不再依赖那个会被提前清掉的标志。
-        carUIHoldUntil = ProcessInfo.processInfo.systemUptime + 120
+        // 这里改用独立的状态位，不再依赖那个会被提前清掉的标志，也不再按时限失效。
+        carUIHold = true
         // 用户要「一点都别变」：不发任何消息、不停视频，会话/画面/声音/导航全部原样。
         // 以前这里发 probe 65569，车机回 video_stopped，紧接着 6 秒 peer_closed 整条断掉，
         // 表现就是「点返回，音乐全断、手机显示画面已暂停」。
