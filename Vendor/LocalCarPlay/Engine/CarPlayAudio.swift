@@ -543,6 +543,9 @@ private final class NativeMicrophone {
     private var converter: AVAudioConverter?
     private var active = true
     private var starting = false
+    /// v1.9.2：麦克风启动走一条自己的串行队列，避免主线程被 Thread.sleep 堵住，
+    /// 也保证不会两条 100 流同时进来抢着起引擎。
+    private let captureQueue = DispatchQueue(label: "carmix.mic.capture")
     private var installedTap = false
     private var pending = Data()
     private var failures = 0
@@ -586,9 +589,10 @@ private final class NativeMicrophone {
         // Thread.sleep(0.1/0.15/0.2)，微信一发语音主线程就被堵住，界面无响应、
         // 连 iOS 送进来的 requestUI（点车辆图标）都排不上队 —— 1.9.1 日志里那条
         // 「car_ui_tapped 零命中」就是死在这里的。
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            guard let self, self.active else {
-                DispatchQueue.main.async { self?.starting = false }
+        captureQueue.async { [weak self] in
+            guard let self else { return }
+            guard self.active else {
+                DispatchQueue.main.async { self.starting = false }
                 return
             }
             self.beginCaptureOnWorker()
