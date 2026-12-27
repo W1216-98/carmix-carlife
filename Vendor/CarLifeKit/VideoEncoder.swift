@@ -127,8 +127,14 @@ final class CarLifeVideoEncoder {
         try set(created, kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_H264_High_AutoLevel)
         try set(created, kVTCompressionPropertyKey_AverageBitRate, bitrate as NSNumber)
         try set(created, kVTCompressionPropertyKey_ExpectedFrameRate, fps as NSNumber)
-        try set(created, kVTCompressionPropertyKey_MaxKeyFrameInterval, fps as NSNumber)
-        try set(created, kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, 1 as NSNumber)
+        // v1.9.2 试装：关键帧间隔改成 1 帧 = 每一帧都是 I 帧（全帧内编码）。
+        // 好处：任何一帧丢了/花了，下一帧自己就是完整的，画面不会糊一片、拖影不会累积，
+        //       车机端解码也不依赖前帧，Wi-Fi 抖动时恢复最快。
+        // 代价：同画质下码率大约翻 3~5 倍，会被 AverageBitRate 上限卡住 → 画面细节变软；
+        //       车机解码压力上升。掉帧/发热明显就回退这一行（改回 fps）。
+        try set(created, kVTCompressionPropertyKey_MaxKeyFrameInterval, 1 as NSNumber)
+        try? set(created, kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration,
+                 NSNumber(value: 1.0 / Double(max(1, fps))))
         ready = true
     }
 

@@ -83,13 +83,14 @@ final class CarLifeUSBAudioBridge {
     /// 现在语音开口时记下「本句起始输出帧 + 起始时刻」，之后按自己的时钟算它该到哪儿。
     private var alertClockStart: Double?
     private var alertBaseFrame: Int64 = 0
-    /// v1.8.7：语音开口预垫块数。原来 2 块（约 43ms），Wi-Fi 一抖就饿死语音队列，
-    /// 听感就是「一句话里几个字跟不上」。OpenXPlay 实测它 101/default(Opus 48k)
-    /// queued 稳定在 300ms、100/speechrecognition 长期 360~400ms、underruns=0，
-    /// 所以这里抬到 14 块（1024×14 ≈ 298ms），代价是导航播报比画面晚约 0.3 秒。
-    private static let alertLeadBlocks: Int64 = 14
+    /// v1.9.2：语音开口预垫块数。1.8.7 为了抗抖把它抬到 14 块（≈298ms），
+    /// 代价是导航播报比画面晚 0.3 秒、句首听着拖。现在语音有自己的时钟锚点、
+    /// 也有静音补块顶着，不再需要这么厚的垫子，回落 2 块（≈43ms），句首跟上画面。
+    private static let alertLeadBlocks: Int64 = 2
     /// 桥侧真实欠载计数（按 48k 主机时钟落后两块以上算一次），只用于日志诊断。
     private var underrunEvents = 0
+    /// 上一次真正往 CarLife 发出音频块的时刻（v1.9.2 真欠载判定用）。
+    private var lastSinkAt: Double = 0
     private static let alertCap = 48_000 * 2
     /// 语音先攒够 3 块（约 64ms）再开口，把解码和网络的抖动吸收掉；语音停了自动复位。
     private var alertPrimed = false
@@ -491,29 +492,34 @@ final class CarLifeUSBAudioBridge {
         if outQueue.count > blocks + 4 {
             allowed = max(allowed, emittedFrames + Int64((outQueue.count - (blocks + 1)) * CarLifePCMAccumulator.packetFrames))
         }
-        while !outQueue.isEmpty, emittedFrames + Int64(CarLifePCMAccumulator.packetFrames) <= allowed {
+        // v1.9.2：队列里始终留一点垫子（最多 4 块 ≈ 85ms），不再一见包就立刻发空。
+        // 1.8.8/1.9.1 日志里 q 长期是 0，意思是每来一包立刻原样发出去，车机端一个垫子都没有，
+        // Wi-Fi 一抖就断粮 → 落后 110~370ms、导航「拖拖拉拉」。留 4 块以后，
+        // 抖动由垫子吃掉，输出时刻稳定，落后不再累积。
+        let keep = min(blocks, 4)
+        while !outQueue.isEmpty, emittedFrames + Int64(CarLifePCMAccumulator.packetFrames) <= allowed,
+              outQueue.count > keep {
             var item = outQueue.removeFirst()
             if alertCursor >= 0 { item.0 = mixAlert(into: item.0, atFrame: item.1) }
             let ms = UInt32(max(0, item.1) * 1000 / Int64(CarLifePCMAccumulator.sampleRate))
             sink?(.music, item.0, ms)
+            lastSinkAt = now
             emittedFrames += Int64(CarLifePCMAccumulator.packetFrames)
         }
         // 真实欠载统计。原来「欠载」只在 App 本机播放那条路上加，我们走 CarLife 从不本机播，
         // 所以日志里永远「欠载=0」，等于瞎的。这里按 48k 主机时钟算：应该发到 due，
         // 实际落后两块（43ms）以上，就说明车机端已经断粮，记一次。
-        if primed48, outQueue.isEmpty {
-            let due = Int64(max(0, now - (clockStart ?? now)) * Double(CarLifePCMAccumulator.sampleRate))
-                + Int64(CarLifePCMAccumulator.packetFrames * blocks)
-            // 关键：due 里已经含了起播预垫的 blocks 块，不减掉它的话「落后」永远至少等于预垫量，
-            // 1.7.9/1.8.0 日志里那个 43ms（2 块）和 298ms（14 块）的常数底噪就是这么来的，
-            // 会把真实欠载埋掉。这里只算超出预垫的部分。
-            let reserve = Int64(CarLifePCMAccumulator.packetFrames * blocks)
-            let behind = due - emittedFrames - reserve
-            if behind >= Int64(CarLifePCMAccumulator.packetFrames * 2) {
+        // v1.9.2：欠载统计改成「真的断粮」——不看落后时间，只看距离上一次真正发出去的间隔。
+        // 旧算法在 21.33ms 的出块粒度下，只要队列薄一点就必然报 43ms「落后」，
+        // 1.8.8 和 1.9.1 都是每秒 50 次，全是噪声，把真问题埋掉了。
+        // 现在：已经起播、队列空了、且离上次出块超过 45ms（两块多），才算一次真欠载。
+        if primed48, outQueue.isEmpty, lastSinkAt > 0 {
+            let gap = now - lastSinkAt
+            if gap > 0.045 {
                 underrunEvents += 1
                 if underrunEvents == 1 || underrunEvents % 50 == 0 {
-                    let ms = behind * 1000 / Int64(CarLifePCMAccumulator.sampleRate)
-                    onLog?("audio_underrun 欠载 落后=\(ms)ms 累计=\(underrunEvents)")
+                    let ms = Int(gap * 1000)
+                    onLog?("audio_underrun 真断粮 空档=\(ms)ms 累计=\(underrunEvents)")
                 }
             }
         }

@@ -529,7 +529,9 @@ final class NativeAudioDecoder {
 /// On-demand mono PCM/Opus capture for a negotiated voice uplink. All state is main-thread.
 /// Music streams never request microphone permission or activate recording.
 private final class NativeMicrophone {
-    private let engine = AVAudioEngine()
+    /// v1.9.2：引擎改成可替换。原来是一个 let 常量，起不来时只在同一台「半死」的引擎上
+    /// 反复 stop/start，五次都是同一个错误码（2003329396 'what'）；现在失败就换一台新引擎。
+    private var engine = AVAudioEngine()
     private let packetizer: MicrophonePacketizer
     private var connection: NWConnection
     private let peerHost: String
@@ -580,7 +582,20 @@ private final class NativeMicrophone {
         #endif
     }
     private func beginCapture() {
-        defer { starting = false }
+        // v1.9.2：切换会话 + 起引擎整段挪到后台队列。原来这段在主线程跑，里面还有
+        // Thread.sleep(0.1/0.15/0.2)，微信一发语音主线程就被堵住，界面无响应、
+        // 连 iOS 送进来的 requestUI（点车辆图标）都排不上队 —— 1.9.1 日志里那条
+        // 「car_ui_tapped 零命中」就是死在这里的。
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self, self.active else {
+                DispatchQueue.main.async { self?.starting = false }
+                return
+            }
+            self.beginCaptureOnWorker()
+            DispatchQueue.main.async { self.starting = false }
+        }
+    }
+    private func beginCaptureOnWorker() {
         do {
             #if os(iOS)
             let session = AVAudioSession.sharedInstance()
@@ -638,24 +653,29 @@ private final class NativeMicrophone {
             // 1.7.9 日志：setCategory 已经成功（「麦克风会话已切到 playAndRecord 并激活」），
             // 但紧接着 engine.start() 抛 2003329396（'what'）—— 会话刚切完，inputNode 的硬件
             // 格式还没生效，tap 装在旧格式上，引擎起不来。这里退避重装再起，三次都不行才放弃。
+            // v1.9.2：退避从 3 次 / 0.15~0.2 秒 拉到 5 次 / 0.3 秒起，并且每次失败换一台新引擎。
+            // iOS 刚把音频路由交给 playAndRecord 时，inputNode 的硬件格式要 200~400ms 才生效，
+            // 原来三次都挤在同一秒里撞完，必然全失败。
             var started = false
-            for attempt in 1...3 {
+            for attempt in 1...5 {
                 do {
                     try engine.start()
                     started = true
                     break
                 } catch {
                     onLog?(CWL("麦克风引擎启动失败（第 {1} 次）：{2}", [String(attempt), String(describing: error.localizedDescription)]))
-                    if attempt < 3 {
+                    if attempt < 5 {
                         if installedTap { engine.inputNode.removeTap(onBus: 0); installedTap = false }
                         engine.stop()
-                        Thread.sleep(forTimeInterval: 0.2)
+                        Thread.sleep(forTimeInterval: 0.3 * Double(attempt))
+                        engine = AVAudioEngine()
+                        converter = nil
                         installTap(slots: slots)
                     }
                 }
             }
             guard started else {
-                onLog?(CWL("麦克风引擎三次都没起来，本次语音上行不可用"))
+                onLog?(CWL("麦克风引擎五次都没起来，本次语音上行不可用"))
                 stop(); return
             }
             onLog?(CWL("{1} 麦克风已启动：{2} Hz 单声道", [String(describing: format.name), String(describing: rate)]))
