@@ -113,8 +113,16 @@ final class CarPlayAudio {
         data = try AudioDatagramPort(queue: Self.renderQueue, peerAddress: peerAddress)
         control = try AudioDatagramPort(queue: Self.renderQueue, peerAddress: peerAddress)
         dataPort = data.port; controlPort = control.port
+        // v2.0.0：跟随 OpenXPlay —— 我们不再接管麦克风。
+        // 依据：OpenXPlay 的 iPhone 系统日志 2026-12-28 03:08:43~03:13:06 里，
+        // 它的会话全程 category = MediaPlayback（5 条，从没变），全篇 "IsRecording":false（32 条，
+        // 一次 true 都没有），语音那 10 秒只是 IsPlayingOutput=NO(03:09:28)→YES(03:09:38)；
+        // 录音控制权在微信 sid:0x9f48004 WeChat(16547) 手里（86 次）。
+        // 也就是说：微信发语音是微信自己用手机麦克风录，车机端只负责把它播出来。
+        // 我们以前抢着开麦 → 切 playAndRecord → iOS 重新仲裁 → RTSP TEARDOWN →
+        // 102 音乐流丢、进程被结束（1.9.1 日志 04:05:12/04:05:14）。
         if let microphonePort, !format.isAAC, format.channels == 1 {
-            microphone = NativeMicrophone(secret: secret, connectionID: connectionID, address: peerAddress, port: microphonePort, format: format)
+            onLog?("语音上行 dataPort=\(microphonePort) 已按协议回给 iOS；本版不接管麦克风，也不采集")
         }
         data.onPacket = { [weak self] in self?.receive($0) }
         // 没有包也要定期看一眼：iPhone 停发音频时靠这个告警，不然日志里一片空白。
@@ -272,10 +280,8 @@ final class CarPlayAudio {
     /// 之前挂在 startPlayback 里，导航/微信只来几个包，播放没起来麦克风就一直没启动，
     /// 表现就是微信发语音对方听不到。
     func beginVoiceCapture() {
-        guard let microphone else { return }
-        microphone.onLog = onLog
-        onLog?("语音上行：开始采集 iPhone 麦克风并回送车机侧")
-        DispatchQueue.main.async { microphone.start() }
+        // v2.0.0：不采集、不切类别、不动会话。只记一行，方便日志对照。
+        onLog?("语音上行：按 OpenXPlay 策略不接管麦克风（微信自己用手机麦克风录音），会话类别保持播放")
     }
 
     /// v1.9.1：同一条 100 流重新 SETUP 只换上行端口，麦克风与引擎保持不动。
@@ -299,14 +305,9 @@ final class CarPlayAudio {
                     try? session.overrideOutputAudioPort(.none)
                     Self.hasSpeakerOverride = false
                 }
-                if microphone != nil || Self.recordHeld {
-                    // 要同时录麦克风，类别必须是 playAndRecord，否则采集拿不到数据。
-                    // recordHeld：用过麦克风之后就永久留在 playAndRecord，别为了这条播放流切回 playback。
-                    options.insert(.defaultToSpeaker)
-                    try session.setCategory(.playAndRecord, mode: .default, options: options)
-                } else {
-                    try session.setCategory(.playback, mode: .default, options: options)
-                }
+                // v2.0.0：永不切 playAndRecord。OpenXPlay 全篇只有 MediaPlayback，
+                // 这就是它发微信语音不断连的根本原因 —— 类别一动，iOS 就要重新仲裁整条会话。
+                try session.setCategory(.playback, mode: .default, options: options)
                 step = "激活音频会话"
                 try session.setActive(true)
                 var ports = session.currentRoute.outputs

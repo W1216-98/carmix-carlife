@@ -60,8 +60,16 @@ struct HomeView: View {
             .onChange(of: scenePhase) { _, phase in
                 switch phase {
                 case .background:
+                    // v2.0.0：切后台先给自己要一张后台任务票（学 OpenXPlay 的 background assertion），
+                    // 再进原来的保活逻辑。
+                    #if os(iOS)
+                    BackgroundAssertion.shared.start(reason: "切后台")
+                    #endif
                     if pipOnLeave { engine.backgroundedKeepingStream() } else { engine.backgrounded() }
                 case .active:
+                    #if os(iOS)
+                    BackgroundAssertion.shared.stop()
+                    #endif
                     engine.prepare()
                 default:
                     break

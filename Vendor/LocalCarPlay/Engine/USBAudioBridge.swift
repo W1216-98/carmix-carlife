@@ -91,6 +91,11 @@ final class CarLifeUSBAudioBridge {
     private var underrunEvents = 0
     /// 上一次真正往 CarLife 发出音频块的时刻（v1.9.2 真欠载判定用）。
     private var lastSinkAt: Double = 0
+    /// v2.0.0：语音占用期间「原地保留」——音乐不再是压低，而是整段让位：
+    /// 只往车机送静音块把 PCM 时钟顶住，一个音乐采样都不发。
+    /// 这是照 OpenXPlay 的做法（它语音时 IsPlayingOutput=NO、说完立刻 YES）。
+    private var voiceHold = false
+    private var lastVoiceAt: Double = 0
     private static let alertCap = 48_000 * 2
     /// 语音先攒够 3 块（约 64ms）再开口，把解码和网络的抖动吸收掉；语音停了自动复位。
     private var alertPrimed = false
@@ -189,6 +194,11 @@ final class CarLifeUSBAudioBridge {
                 let isMedia = descriptor.type == 102 || descriptor.audioType.contains("media")
                 // 只有 music 包才评估 ducking。之前拿 101 的包也走这段，
                 // 于是 on/off 每秒抖几十次，音乐音量跟着抽——这才是上一版音乐"忽大忽小"的原因。
+                if isMedia, self.voiceHold {
+                    // v2.0.0：语音占用中，音乐整段让位（不发采样，只靠静音块顶时钟）。
+                    // 以前这里是压到 0.30 继续发，语音和音乐糊在一起，用户听感是「乱七八糟」。
+                    return
+                }
                 if isMedia {
                     // 优先听 iOS 的 duckAudio / unduckAudio（照 CarMode 的做法），
                     // 没收到命令时才退回自己按 101 包推断的 alertUntil。
@@ -212,6 +222,14 @@ final class CarLifeUSBAudioBridge {
                     // 句内换气停顿也要继续压着，所以留一个短续期；
                     // 真正「说完就恢复」交给语音流关闭那一刻（见 endOnQueue），不再靠长计时兜。
                     self.alertUntil = nowUp + 0.35
+                    if descriptor.type == 100 {
+                        // 微信语音这条流来了：进入原地保留，音乐让位。
+                        if !self.voiceHold {
+                            self.voiceHold = true
+                            self.onLog?("voice_hold on 语音占用，音乐原地保留（只送静音，PCM 时钟不断）")
+                        }
+                        self.lastVoiceAt = nowUp
+                    }
                     // 静音包不占时间轴：101 建流时 iOS 会连发一串 3 字节 Opus DTX 空帧
                     // （日志里 110 个），102 那边还有 6 字节 AAC 占位包，解出来峰值都是 0。
                     guard Self.peak(data) > 260 else { return }
@@ -455,7 +473,11 @@ final class CarLifeUSBAudioBridge {
         // 那等于把 298ms 的预垫砍成 21ms，导航头几个字必然被输出时钟追上、断断续续。
         // v1.9.1：改成发静音块把时钟往前推，语音游标一个字都不动，
         // 到点由 mixAlert 按绝对帧位置叠进来，预垫完整保留。
-        if outQueue.isEmpty, alertCursor >= 0, now - lastMediaAt > 0.25 {
+        if voiceHold, now - lastVoiceAt > 1.5 {
+            voiceHold = false
+            onLog?("voice_hold off 语音流停了 1.5 秒，音乐立刻恢复")
+        }
+        if outQueue.isEmpty, alertCursor >= 0 || voiceHold, now - lastMediaAt > 0.25 {
             let blockFrames = Int64(CarLifePCMAccumulator.packetFrames)
             if !primed48 {
                 // 还没起播：一次把预垫块数铺够，别等定时器一块一块挤。
@@ -571,6 +593,10 @@ final class CarLifeUSBAudioBridge {
                 ducking = false
                 onLog?("audio_duck off gain=1.00（语音流已收，音乐立刻恢复）")
             }
+        }
+        if voiceHold, !streams.values.contains(where: { $0.descriptor.type == 100 }) {
+            voiceHold = false
+            onLog?("voice_hold off 语音流已收，音乐立刻恢复")
         }
         // A prompt stream ending must not cut the music stream mid-packet.
         guard streams.isEmpty else { return }
