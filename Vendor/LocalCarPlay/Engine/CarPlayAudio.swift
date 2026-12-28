@@ -61,6 +61,9 @@ final class CarPlayAudio {
     /// 最近一次真正解出帧的帧数（48k AAC 实测是 960 帧/包，不是 1024）。静音填充按它补，长度才对得上。
     private var sampledFrames: AVAudioFrameCount = 0
     private var microphone: NativeMicrophone?
+    /// v2.0.3r3：采集麦克风要用到这两样（回送 dataPort 的 UDP 对端 + 封包密钥）。
+    private let voiceSecret: SymmetricKey
+    private let voicePeer: String
     private var queuedFrames = 0
     private var active = true
     private var playing = false
@@ -106,6 +109,7 @@ final class CarPlayAudio {
     var onBrowserAudio: ((AVAudioPCMBuffer, UInt64) -> Void)?
     init(secret: SymmetricKey, peerAddress: String, connectionID: UInt64, format: ReceiverAudioFormat, microphonePort: UInt16? = nil) throws {
         self.queue = Self.renderQueue; self.connectionID = connectionID; self.format = format
+        self.voiceSecret = secret; self.voicePeer = peerAddress
         decoder = try NativeAudioDecoder(format: format)
         decoder.onLog = onLog
         output = decoder.output
@@ -122,7 +126,7 @@ final class CarPlayAudio {
         // 我们以前抢着开麦 → 切 playAndRecord → iOS 重新仲裁 → RTSP TEARDOWN →
         // 102 音乐流丢、进程被结束（1.9.1 日志 04:05:12/04:05:14）。
         if let microphonePort, !format.isAAC, format.channels == 1 {
-            onLog?("语音上行 dataPort=\(microphonePort) 已按协议回给 iOS；本版不接管麦克风，也不采集")
+            onLog?("语音上行 dataPort=\(microphonePort) 已按协议回给 iOS，准备采集麦克风回送")
         }
         data.onPacket = { [weak self] in self?.receive($0) }
         // 没有包也要定期看一眼：iPhone 停发音频时靠这个告警，不然日志里一片空白。
@@ -279,9 +283,34 @@ final class CarPlayAudio {
     /// CarMix 加的：语音上行（type 100 带 input/dataPort）不等播放启动就开采集。
     /// 之前挂在 startPlayback 里，导航/微信只来几个包，播放没起来麦克风就一直没启动，
     /// 表现就是微信发语音对方听不到。
-    func beginVoiceCapture() {
-        // v2.0.0：不采集、不切类别、不动会话。只记一行，方便日志对照。
-        onLog?("语音上行：按 OpenXPlay 策略不接管麦克风（微信自己用手机麦克风录音），会话类别保持播放")
+    func beginVoiceCapture(microphonePort: UInt16? = nil) {
+        // v2.0.3r3：用户要求「我录的时候对方要听到」。2.0.0 把这里掏空成只打一行日志，
+        // 所以 2.0.3 虽然恢复了 requestsMicrophone，麦克风却一次都没建起来（日志 mic_udp=0）。
+        #if os(iOS)
+        guard format.channels == 1 else {
+            onLog?("语音上行：这条流是 \(format.channels) 声道，不走麦克风上行")
+            return
+        }
+        guard let port = microphonePort, port > 0 else {
+            onLog?("语音上行：iOS 没给 dataPort，本次不采集")
+            return
+        }
+        if let existing = microphone {
+            existing.onLog = onLog
+            existing.updatePort(port)
+            existing.start()
+            onLog?("语音上行：麦克风已在跑，端口切到 \(port)")
+            return
+        }
+        let made = NativeMicrophone(secret: voiceSecret, connectionID: connectionID,
+                                    address: voicePeer, port: port, format: format)
+        made.onLog = onLog
+        microphone = made
+        made.start()
+        onLog?("语音上行：开始采集 iPhone 麦克风 → Opus → 回送 \(port)（录完自动停）")
+        #else
+        onLog?("语音上行：非 iOS 目标，不采集")
+        #endif
     }
 
     /// v1.9.1：同一条 100 流重新 SETUP 只换上行端口，麦克风与引擎保持不动。
