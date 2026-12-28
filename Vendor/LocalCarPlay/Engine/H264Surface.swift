@@ -53,8 +53,33 @@ final class H264Surface: UIView {
     /// Called whenever the renderer discarded frames and can only resume at a new keyframe.
     var onKeyframeNeeded: ((String) -> Void)?
 
+    /// v2.0.5r6：设置 → 网页输出 → 显示触摸点。开着时，车机/网页点下来的位置在画面上打一个点。
+    private let touchDots = CAShapeLayer()
+    private var touchDotClear: DispatchWorkItem?
+    func flashTouches(_ points: [TouchPoint]) {
+        guard UserDefaults.standard.object(forKey: "carmix.showTouches") as? Bool ?? false,
+              !points.isEmpty else { return }
+        let path = UIBezierPath()
+        for point in points {
+            let r: CGFloat = 18
+            let center = CGPoint(x: bounds.width * point.x, y: bounds.height * point.y)
+            path.append(UIBezierPath(ovalIn: CGRect(x: center.x - r, y: center.y - r, width: r * 2, height: r * 2)))
+        }
+        touchDots.path = path.cgPath
+        touchDots.isHidden = false
+        touchDotClear?.cancel()
+        let work = DispatchWorkItem { [weak self] in self?.touchDots.isHidden = true }
+        touchDotClear = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6, execute: work)
+    }
+
     override init(frame: CGRect) {
         super.init(frame: frame)
+        touchDots.fillColor = UIColor.systemOrange.withAlphaComponent(0.45).cgColor
+        touchDots.strokeColor = UIColor.systemOrange.withAlphaComponent(0.9).cgColor
+        touchDots.lineWidth = 3
+        touchDots.isHidden = true
+        layer.addSublayer(touchDots)
         backgroundColor = .black
         display.videoGravity = .resizeAspect
         isUserInteractionEnabled = true

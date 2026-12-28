@@ -76,6 +76,23 @@ struct SettingsView: View {
                     }
                 }
 
+                Section("网页输出") {
+                    Toggle(isOn: Binding(
+                        get: { UserDefaults.standard.object(forKey: "carmix.browser.showSettings") as? Bool ?? false },
+                        set: { new in
+                            UserDefaults.standard.set(new, forKey: "carmix.browser.showSettings")
+                        })) {
+                        row("gearshape.fill", .gray, "在网页上显示设置按钮", detail: nil)
+                    }
+                    Toggle(isOn: Binding(
+                        get: { UserDefaults.standard.object(forKey: "carmix.showTouches") as? Bool ?? false },
+                        set: { new in
+                            UserDefaults.standard.set(new, forKey: "carmix.showTouches")
+                        })) {
+                        row("hand.point.up.left.fill", .orange, "显示触摸点", detail: nil)
+                    }
+                }
+
                 Section("电池") {
                     NavigationLink { BatteryView() } label: {
                         row("battery.100", .green, "电池状态", detail: nil)

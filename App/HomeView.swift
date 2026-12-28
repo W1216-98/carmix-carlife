@@ -490,7 +490,12 @@ struct HomeView: View {
                 return [
                     "ready": engine.carPlay.isReady,
                     "frames": engine.carPlay.frames,
-                    "status": engine.carPlay.status.isEmpty ? engine.statusTitle : engine.carPlay.status
+                    "status": engine.carPlay.status.isEmpty ? engine.statusTitle : engine.carPlay.status,
+                    // v2.0.5r6：网页那个齿轮面板读的就是这几个真数。
+                    "width": engine.stats.width,
+                    "height": engine.stats.height,
+                    "bitrate": engine.stats.bitrateKbps,
+                    "fps": engine.stats.fps
                 ]
             }
             BrowserCast.shared.start(surface: engine.carPlay.surface, port: UInt16(max(1024, min(65535, browserPort))))

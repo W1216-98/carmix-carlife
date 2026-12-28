@@ -203,7 +203,14 @@ final class BrowserCast: ObservableObject {
 
     // MARK: - 页面
 
-    static let page = """
+    /// v2.0.5r6：设置 → 网页输出 → 在网页上显示设置按钮。开着时页面上多一个齿轮，
+    /// 点开能看到真实的码率/分辨率/帧数（读 /state），不是摆设。
+    static var page: String {
+        let showSettings = UserDefaults.standard.object(forKey: "carmix.browser.showSettings") as? Bool ?? false
+        return pageBody(showSettings: showSettings)
+    }
+
+    static func pageBody(showSettings: Bool) -> String { """
     <!doctype html><html lang="zh"><head><meta charset="utf-8">
     <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
     <title>CarMix-互联 · 浏览器输出</title>
@@ -214,11 +221,19 @@ final class BrowserCast: ObservableObject {
       #wrap{position:relative;margin:0 auto;max-width:100vw}
       img{display:block;width:100%;height:auto;background:#000;touch-action:manipulation}
       #hint{padding:10px 16px;font-size:12px;color:#6f8098;text-align:center}
+      #gear{position:fixed;right:14px;bottom:70px;width:46px;height:46px;border-radius:23px;
+        background:#1c2531;color:#dfe8f5;border:1px solid #2d3b4d;font-size:19px;
+        display:__GEAR_DISPLAY__;align-items:center;justify-content:center;box-shadow:0 4px 14px #0008}
+      #panel{position:fixed;right:14px;bottom:126px;min-width:190px;padding:12px 14px;border-radius:14px;
+        background:#141b24ee;border:1px solid #263343;font-size:13px;line-height:1.9;display:none}
+      #panel b{color:#8fd0ff;font-weight:600}
     </style></head>
     <body>
       <header><span>CarMix-互联 · 浏览器输出</span><span id="stat">连接中…</span></header>
       <div id="wrap"><img id="v" src="/stream" alt="CarPlay"></div>
       <div id="hint">点画面就是在操作 CarPlay；画面约 5 帧/秒，能看能点，不适合看视频</div>
+      <button id="gear">⚙</button>
+      <div id="panel"><div>分辨率 <b id="p-res">—</b></div><div>码率 <b id="p-bit">—</b></div><div>帧数 <b id="p-fr">—</b></div><div>状态 <b id="p-st">—</b></div></div>
       <script>
       const img=document.getElementById('v'),stat=document.getElementById('stat');
       let taps=0;
@@ -241,10 +256,21 @@ final class BrowserCast: ObservableObject {
           if(!s.ready){ stat.textContent='手机端未就绪：'+(s.status||'本机 CarPlay 没出画面'); }
           else if(!s.frames){ stat.textContent='等画面…'; }
           else { stat.textContent='画面已连上（'+s.frames+' 帧）'; }
+          paint(s);
         }catch(e){ stat.textContent='网页服务没响应'; }
+      }
+      const gear=document.getElementById('gear'),panel=document.getElementById('panel');
+      gear.addEventListener('click',()=>{panel.style.display=panel.style.display==='block'?'none':'block'});
+      function paint(s){
+        const res=document.getElementById('p-res'),bit=document.getElementById('p-bit'),
+              fr=document.getElementById('p-fr'),st=document.getElementById('p-st');
+        if(s.width&&s.height){res.textContent=s.width+' × '+s.height}
+        if(s.bitrate){bit.textContent=(s.bitrate/1000).toFixed(1)+' Mbps'}
+        fr.textContent=(s.frames||0)+' 帧'; st.textContent=s.ready?'已就绪':'未就绪';
       }
       poll(); setInterval(poll,1500);
       </script>
     </body></html>
-    """
+    """.replacingOccurrences(of: "__GEAR_DISPLAY__", with: showSettings ? "flex" : "none")
+    }
 }
