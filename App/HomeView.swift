@@ -27,6 +27,7 @@ struct HomeView: View {
         NavigationStack {
             VStack(spacing: 14) {
                 statusCard
+                linkCard
                 outputRow
                 previewCard
                 touchHint
@@ -128,6 +129,22 @@ struct HomeView: View {
                 .font(.footnote)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
+            // 点「打开开关」后这条进度条实时走：监听 → 车机连上 → 认证 → 协商 → 首帧。
+            // 数值直接来自连接状态和后端真实帧数，不是假动画。
+            if linkProgress > 0 || connecting || (running && linkProgress < 1) {
+                VStack(alignment: .leading, spacing: 4) {
+                    ProgressView(value: linkProgress)
+                        .tint(linkProgress >= 1 ? .green : .accentColor)
+                    HStack {
+                        Text(linkStageText)
+                        Spacer()
+                        Text("\(Int((linkProgress * 100).rounded()))%")
+                            .monospacedDigit()
+                    }
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                }
+            }
             HStack(spacing: 18) {
                 infoPair("本机地址", engine.localAddress.isEmpty
                          ? (engine.phoneActsAsHotspot ? "热点未接入" : "未连接 Wi-Fi")
@@ -172,6 +189,69 @@ struct HomeView: View {
             }
         }
         .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+    }
+
+    // MARK: - 链路信息（对齐 OpenXPlay 首页那张卡）
+
+    private var peerText: String {
+        if let peer = engine.status.peer, !peer.isEmpty { return peer }
+        if !engine.gatewayAddress.isEmpty { return engine.gatewayAddress }
+        return engine.localAddress.isEmpty ? CWL("未连接") : engine.localAddress
+    }
+
+    private var codecText: String { "H.264 High 4.2" }
+
+    /// 后端真实状态换成的进度，0 表示没在连、1 表示首帧已经到了。
+    private var linkProgress: Double {
+        switch engine.status.state {
+        case .closed, .failed: return 0
+        case .listening: return 0.25
+        case .connected: return 0.45
+        case .authenticated: return 0.6
+        case .streaming: return engine.stats.frames > 0 ? 1.0 : 0.8
+        }
+    }
+
+    private var linkStageText: String {
+        switch engine.status.state {
+        case .closed, .failed: return CWL("未连接")
+        case .listening: return CWL("等待车机连回来")
+        case .connected: return CWL("车机已连接，正在认证")
+        case .authenticated: return CWL("认证通过，正在协商画面")
+        case .streaming: return engine.stats.frames > 0 ? CWL("画面已在车机播放") : CWL("等待第一帧画面")
+        }
+    }
+
+    private var linkCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Text("IP 地址").font(.subheadline.weight(.semibold))
+                Image(systemName: "chevron.down").font(.caption2.weight(.bold)).foregroundStyle(.secondary)
+                Spacer()
+            }
+            HStack(spacing: 8) {
+                Image(systemName: running ? "checkmark.circle" : "circle.dashed")
+                    .foregroundStyle(running ? .green : .secondary)
+                Text("\(peerText) · \(engine.negotiated)")
+                    .font(.subheadline.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.75)
+            }
+            HStack(spacing: 6) {
+                Text("画面编码").font(.subheadline).foregroundStyle(.secondary)
+                Text(codecText).font(.subheadline)
+                Spacer()
+            }
+            Text("\(engine.negotiated) · H.264 · \(String(format: "%.0f", engine.stats.fps)) fps · \(String(format: "%.1f", engine.stats.bitrateKbps / 1000)) Mbps")
+                .font(.footnote.monospacedDigit())
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.7)
+        }
+        .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
     }
