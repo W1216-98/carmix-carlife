@@ -1907,9 +1907,15 @@ final class ProbeModel: NSObject, ObservableObject {
         if encWidth != width || encHeight != height || encFPS != fps {
             log("carmix_output_override negotiated=\(width)x\(height)@\(fps) encode=\(encWidth)x\(encHeight)@\(encFPS)")
         }
-        let encBitrate = outputBitrateMbps > 0 ? outputBitrateMbps * 1_000_000 : 0
+        var encBitrate = outputBitrateMbps > 0 ? outputBitrateMbps * 1_000_000 : 0
+        // v2.0.5r5：设置 → 性能 → 浏览器性能（自动/流畅/画质）真的改码率上限。
+        switch UserDefaults.standard.string(forKey: "carmix.perf.browser") ?? "auto" {
+        case "smooth": encBitrate = min(encBitrate > 0 ? encBitrate : .max, 2_500_000)
+        case "quality": encBitrate = max(encBitrate, 6_000_000)
+        default: break
+        }
         if encBitrate > 0 {
-            log("carmix_output_bitrate mbps=\(outputBitrateMbps)")
+            log("carmix_output_bitrate mbps=\(Double(encBitrate) / 1_000_000)")
         }
         // v1.8.8：参数没变就不重启桥。原来车机每次从桌面点回来都 bridge.start()，
         // start() 内部会 reset()（丢参数集、丢解码器、丢编码器），等于整个画面管线重建，

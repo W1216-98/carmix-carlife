@@ -62,6 +62,18 @@ struct SettingsView: View {
                     NavigationLink { HandlebarKeysView() } label: {
                         row("gamecontroller.fill", .blue, "车把按键（实验）", detail: nil)
                     }
+                    NavigationLink { CarControlsView() } label: {
+                        row("hand.tap.fill", .orange, "车机操控", detail: "车机可点手机画面")
+                    }
+                    NavigationLink { PortsView() } label: {
+                        row("network", .gray, "端口", detail: nil)
+                    }
+                }
+
+                Section("性能") {
+                    NavigationLink { BrowserPerfView() } label: {
+                        row("gauge.with.dots.needle.67percent", .blue, "浏览器性能", detail: BrowserPerfView.title)
+                    }
                 }
 
                 Section("电池") {
@@ -1079,5 +1091,74 @@ struct ReferenceAudioView: View {
         }
         .navigationTitle("更多声音与车机")
         .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+// MARK: - 2.0.5r5：按 OpenXPlay 截图补的三个真实入口
+
+struct CarControlsView: View {
+    @AppStorage("carmix.carTouch.enabled") private var carTouch = true
+    var body: some View {
+        Form {
+            Section {
+                Toggle("允许车机点手机画面", isOn: $carTouch)
+            } footer: {
+                Text("关掉之后，车机上的手指动作不再传到手机，只保留画面。改完下次连接生效。")
+            }
+        }
+        .navigationTitle("车机操控")
+    }
+}
+
+struct PortsView: View {
+    @EnvironmentObject private var engine: ProbeModel
+    @AppStorage("carmix.browser.port") private var port = 8080
+    var body: some View {
+        Form {
+            Section("当前协商") {
+                LabeledContent("画面", value: "\(engine.stats.width)×\(engine.stats.height)@\(engine.stats.fps)")
+                LabeledContent("编码", value: "H.264")
+                LabeledContent("码率", value: engine.stats.bitrateKbps > 0 ? String(format: "%.1f Mbps", Double(engine.stats.bitrateKbps) / 1000) : "—")
+            }
+            Section {
+                HStack {
+                    Text("浏览器端口")
+                    Spacer()
+                    TextField("端口", value: $port, format: .number)
+                        .keyboardType(.numberPad)
+                        .multilineTextAlignment(.trailing)
+                        .frame(width: 90)
+                }
+            } footer: {
+                Text("浏览器投屏用的端口，CarPlay 接收端由 iOS 自己协商。改成没人占用的端口，改完重连生效。")
+            }
+        }
+        .navigationTitle("端口")
+    }
+}
+
+struct BrowserPerfView: View {
+    @AppStorage("carmix.perf.browser") private var mode = "auto"
+    static var title: String {
+        switch UserDefaults.standard.string(forKey: "carmix.perf.browser") ?? "auto" {
+        case "smooth": return "流畅"
+        case "quality": return "画质"
+        default: return "自动"
+        }
+    }
+    var body: some View {
+        Form {
+            Section {
+                Picker("模式", selection: $mode) {
+                    Text("自动").tag("auto")
+                    Text("流畅").tag("smooth")
+                    Text("画质").tag("quality")
+                }
+                .pickerStyle(.inline)
+            } footer: {
+                Text("自动平衡画质、流畅和延迟。流畅把码率压到 2.5 Mbps 以内，画质提到 6 Mbps。改完下次连接生效。")
+            }
+        }
+        .navigationTitle("浏览器性能")
     }
 }

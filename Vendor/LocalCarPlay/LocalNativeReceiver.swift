@@ -301,6 +301,10 @@ final class LocalNativeReceiver {
     func touches(source: String, _ points: [TouchPoint]) {
         queue.async { [weak self] in
             guard let self else { return }
+            // v2.0.5r5：设置 → 车机操控 关掉后，车机点屏幕不再传到手机。
+            if source == "car", !(UserDefaults.standard.object(forKey: "carmix.carTouch.enabled") as? Bool ?? true) {
+                return
+            }
             let contacts = self.touchSlots.update(source: source, points: points).map {
                 CarPlayInfo.TouchContact(slot: $0.slot,
                     x: UInt16(clamping: Int((min(max($0.x, 0), 1) * Double(self.dimensions.0 - 1)).rounded())),
