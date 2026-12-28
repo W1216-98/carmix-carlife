@@ -194,23 +194,21 @@ final class CarLifeUSBAudioBridge {
                 let isMedia = descriptor.type == 102 || descriptor.audioType.contains("media")
                 // 只有 music 包才评估 ducking。之前拿 101 的包也走这段，
                 // 于是 on/off 每秒抖几十次，音乐音量跟着抽——这才是上一版音乐"忽大忽小"的原因。
-                if isMedia, self.voiceHold {
-                    // v2.0.0：语音占用中，音乐整段让位（不发采样，只靠静音块顶时钟）。
-                    // 以前这里是压到 0.30 继续发，语音和音乐糊在一起，用户听感是「乱七八糟」。
-                    return
-                }
                 if isMedia {
-                    // 优先听 iOS 的 duckAudio / unduckAudio（照 CarMode 的做法），
-                    // 没收到命令时才退回自己按 101 包推断的 alertUntil。
+                    // v2.0.2：语音占用期间不再让音乐整段消失。
+                    // OpenXPlay 的做法只是停它自己的输出 10 秒（IsPlayingOutput NO→YES），
+                    // 音乐 App 一直在播，说完马上接上；我们 v2.0.0 直接丢掉音乐包，
+                    // 结果 102 一旦被拆就再也回不来（2.0.1 日志 14:25:10 起连续 6 字节静音包）。
+                    // 现在改成压到 30%，音乐采样一直往前推，说完自动抬回 1.0。
                     let ducking = nowUp < self.duckUntil
-                    let shouldDuck = ducking || nowUp < self.alertUntil
+                    let shouldDuck = ducking || nowUp < self.alertUntil || self.voiceHold
                     let gain: Float = ducking ? self.duckGain : 0.30
                     stream.targetGain = shouldDuck ? gain : 1.0
                     if shouldDuck != self.ducking {
                         self.ducking = shouldDuck
                         self.onLog?(shouldDuck
-                            ? String(format: "audio_duck on gain=%.2f（导航播报，音乐压低）", gain)
-                            : "audio_duck off gain=1.00")
+                            ? String(format: "audio_duck on gain=%.2f（语音/导航占用，音乐压低不断流）", gain)
+                            : "audio_duck off gain=1.00（音乐抬回原音量）")
                     }
                 }
                 guard let data = self.resample48Stereo16(buffer, through: stream) else { return }
@@ -226,7 +224,7 @@ final class CarLifeUSBAudioBridge {
                         // 微信语音这条流来了：进入原地保留，音乐让位。
                         if !self.voiceHold {
                             self.voiceHold = true
-                            self.onLog?("voice_hold on 语音占用，音乐原地保留（只送静音，PCM 时钟不断）")
+                            self.onLog?("voice_hold on 语音占用，音乐压低不断流（说完自动抬回原音量）")
                         }
                         self.lastVoiceAt = nowUp
                     }

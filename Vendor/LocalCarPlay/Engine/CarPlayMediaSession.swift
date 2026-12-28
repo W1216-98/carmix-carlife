@@ -94,8 +94,11 @@ final class CarPlayMediaSession {
                     // 只要对端明确要 input 或给了 dataPort，就按「需要麦克风上行」处理，否则对方听不到。
                     let wantsInput = (stream["input"] as? Bool) == true
                         || (stream["dataPort"] as? NSNumber)?.intValue ?? 0 > 0
-                    let requestsMicrophone = type.intValue == 100 && wantsInput
-                        && (["telephony", "speechrecognition", "default", "voice", "wechat"].contains(audioType) || audioType.isEmpty)
+                    // v2.0.2：即使 iOS 硬塞 input=true，我们也不再认“车机供麦”。
+                    // audioFormats 里 100 的输入格式已经清零，这里再兜一层：
+                    // 永远不走麦克风路径，微信自己用手机麦录，对方才听得到。
+                    let requestsMicrophone = false
+                    _ = wantsInput
                     let microphonePort = requestsMicrophone ? (stream["dataPort"] as? NSNumber).flatMap { UInt16(exactly: $0.intValue) }.flatMap { $0 > 0 ? $0 : nil } : nil
                     // v1.9.1：同一条流（streamConnectionID 未变）重新 SETUP，只换上行端口，绝不重建。
                     // 1.8.7 日志 01:55:39 一秒内 7 条 type=100 SETUP，每条都把上一条杀掉重建，
