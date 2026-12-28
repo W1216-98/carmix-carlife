@@ -210,7 +210,10 @@ final class LocalCarPlaySource: ObservableObject {
                 audioBridge.stop(); receiver.onUSBAudio = nil; receiver.onUSBAudioEnd = nil
             }
             self.address = address
-            if backgroundEnabled { backgroundIsRunning = keepAlive.start() }
+            // v2.0.5r8（用户 2026-12-29 要求）：后台投屏音轨不在「CarPlay 画面开始」时起，
+            // 只有「返回车机桌面」或 App 真正切后台才起，免得它在正常投屏时一直占着音频 I/O，
+            // 把微信第二条语音的麦克风引擎顶掉（日志 02:37:17 起引擎一直 2003329396）。
+            backgroundIsRunning = false
             isActive = true; isReady = false; frames = 0; failure = nil
             status = "正在建立本机 CarPlay；系统弹出“连接 CarPlay 车载”时请点连接。"
             previewGate.reset()
@@ -483,12 +486,27 @@ final class LocalCarPlaySource: ObservableObject {
         surface.resumeAfterBackground(skippedFrames: skipped)
         if skipped { receiver.requestKeyFrame() }
     }
+    /// 返回车机桌面时把「后台投屏音轨」拉起来：车机那边已经回桌面了，我们靠这条静音音轨把
+    /// CarPlay 会话和 CarLife 推送续住，点回来立刻有画面。
+    @discardableResult
+    func startCarUITrack() -> Bool {
+        let ok = keepAlive.start()
+        backgroundIsRunning = ok
+        onLog?(ok ? "后台投屏音轨已启动（返回车机桌面）" : "后台投屏音轨未启动：Session activation failed（返回车机桌面）")
+        return ok
+    }
+
     func setBackgroundEnabled(_ enabled: Bool) {
         if var last = lastStart { last.background = enabled; lastStart = last }
+        // v2.0.5r2（用户 2026-12-29 点名）：这条音轨只允许「返回车机桌面」那一刻开，
+        // 在 CarPlay 画面里、App 一启动都不许开 —— 否则它会和麦克风抢同一台 AVAudioEngine。
         guard isActive || isRecovering else { return }
-        if enabled {
-            backgroundIsRunning = keepAlive.start()
-        } else { keepAlive.stop(); backgroundIsRunning = false }
+        if !enabled { keepAlive.stop(); backgroundIsRunning = false }
+    }
+    func stopCarUITrack() {
+        guard backgroundIsRunning else { return }
+        keepAlive.stop(); backgroundIsRunning = false
+        onLog?("后台投屏音轨已停止（车机已回到 CarPlay 画面）")
     }
 
     func carTouches(_ contacts: [CarLifeTouchContact], width: Int, height: Int) {

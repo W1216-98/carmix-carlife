@@ -1160,6 +1160,7 @@ final class ProbeModel: NSObject, ObservableObject {
             if returnedToCarUI {
                 // 车机点回 CarLife 重连上了：状态复位，画面继续。
                 returnedToCarUI = false
+                carPlay.stopCarUITrack()
                 phaseTitle = "已回到 CarPlay 画面"
                 log("car_ui_resume_auto 车机重连后自动恢复")
             } else if lastSessionWasLive {
@@ -1226,9 +1227,25 @@ final class ProbeModel: NSObject, ObservableObject {
             steeringStatus = "\(key.rawValue) → \(action.rawValue)；收到 \(receivedKeys)，提交 \(routedKeys)"
             log("steering_key received=\(key.rawValue) routed=\(action.rawValue) submitted=\(routedKeys)")
         case .keyframe:
+            // 这条会话一帧都还没发出去、车机又在要关键帧：把缓存的关键帧直接补上，
+            // 车机不用等编码器再产一个 IDR（以前这里是 1~2 秒黑屏）。
+            if framesThisSession == 0, let idr = cachedIDR, let send = videoSend {
+                let now = ProcessInfo.processInfo.systemUptime
+                if now - lastIDRRetryAt > 1.0 {
+                    lastIDRRetryAt = now
+                    send(idr, true)
+                    log("car_ui_instant_idr_retry 车机请求画面：立刻补发缓存关键帧 bytes=\(idr.count)")
+                }
+            }
             carPlay.requestKeyFrame(); telemetry.recordKeyframeRequest()
-        case .videoWritten(let count): telemetry.recordFrame(size: count)
+        case .videoWritten(let count):
+            moreVideo(count)
         }
+    }
+
+    private func moreVideo(_ bytes: Int) {
+        framesThisSession += 1
+        telemetry.recordFrame(size: bytes)
     }
 
     /// One entry point for the button, URL Scheme, App Intent and automatic triggers.
@@ -1491,8 +1508,10 @@ final class ProbeModel: NSObject, ObservableObject {
         // 下次对比两边日志时一眼能看出我们后台到底有没有把投屏续住。
         if carPlay.backgroundIsRunning {
             log("后台投屏音轨已启动：画中画+静音音轨接手，CarPlay 会话与 CarLife 推送后台继续")
+        } else if carUIHold {
+            log("后台投屏音轨未启动：Session activation failed（车机已回桌面，音轨没拿到音频会话）")
         } else {
-            log("后台投屏音轨未启动：Session activation failed（后台保活没拿到音频会话）")
+            log("后台投屏音轨按规则不开：还在 CarPlay 画面里，只靠画中画保活")
         }
         log("local_preview_kept_alive background_keepalive=\(carPlay.backgroundIsRunning)")
     }
@@ -1500,6 +1519,8 @@ final class ProbeModel: NSObject, ObservableObject {
     /// CarPlay 会话照常连着，所以这不是断开连接，随时可以恢复推画面。
     func returnToCarUI() {
         returnedToCarUI = true
+        // v2.0.5r8：按用户要求，后台投屏音轨在「返回车机桌面」这一刻才启动。
+        _ = carPlay.startCarUITrack()
         // v1.9.1：点一次图标就进入「永久保持推送」，直到用户主动开始/停止，不设时限。
         // 1.9.0 日志 02:57:35 点回时 peer_closed、02:57:42 七条通道全量重建，
         // 根因是「点回」先把 returnedToCarUI 清成 false，紧接着 peer_closed 就被当成真掉线，
@@ -1851,6 +1872,12 @@ final class ProbeModel: NSObject, ObservableObject {
 
     /// v2.0.5：最近一个关键帧（含参数集），车机重连时先补这一帧。
     private var cachedIDR: Data?
+    /// v2.0.5r2：当前这条视频会话的发送闭包 + 已写帧数。
+    /// 车机重新接入后要先等它发出 video_requested，再补缓存关键帧 ——
+    /// 02:33:32 那次是在会话关闭前 0 秒发的，等于发进了一个已经死掉的管道，还是黑屏。
+    private var videoSend: ((Data, Bool) -> Void)?
+    private var framesThisSession = 0
+    private var lastIDRRetryAt: Double = 0
     private func startEncoding() {
         guard width > 0, height > 0, carPlay.isReady else { return }
         // Bind the negotiated link once. Per-frame main-actor tasks used to form an unbounded
@@ -1889,6 +1916,7 @@ final class ProbeModel: NSObject, ObservableObject {
         // 这就是「退出去再进来还要重新建立画面」。现在只请求一个关键帧，画面直接续。
         let key = "\(String(describing: videoTransport))|\(encWidth)x\(encHeight)@\(encFPS)|\(encBitrate)"
         if activeEncodeKey == key {
+            videoSend = send
             if let idr = cachedIDR {
                 send(idr, true)
                 log("car_ui_instant_idr 回连立刻补发缓存关键帧 bytes=\(idr.count)（不用等编码器）")
@@ -1898,6 +1926,8 @@ final class ProbeModel: NSObject, ObservableObject {
             return
         }
         activeEncodeKey = key
+        framesThisSession = 0
+        videoSend = send
         carPlay.bridge.start(width: encWidth, height: encHeight, fps: encFPS, bitrate: encBitrate) { frame in
             guard let bytes = frame.annexBAccessUnit() else { return }
             send(bytes, frame.keyFrame)

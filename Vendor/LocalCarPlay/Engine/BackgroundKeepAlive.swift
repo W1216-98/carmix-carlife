@@ -31,6 +31,8 @@ final class BackgroundKeepAlive {
     private let queueKey = DispatchSpecificKey<UInt8>()
     private var restarts = 0
     private var active = false
+    /// v2.0.5r8：麦克风要拿音频 I/O 时临时让出，让出来以后再接回。
+    private var paused = false
     var isRunning: Bool { onQueue { self.active && self.silentIsPlaying } }
     /// AVAudioPlayer 或引擎任一路在响就算活着。锁屏后系统会悄悄停掉 AVAudioPlayer，
     /// 但它的 isPlaying 有时仍报 true，所以引擎那一路也要看。
@@ -54,9 +56,44 @@ final class BackgroundKeepAlive {
     }
     private static func setHolding(_ value: Bool) { lock.lock(); holding = value; lock.unlock() }
 
+    // v2.0.5r2：录音时把这条静音音轨让出去。
+    // 2026-12-29 02:37:17 日志：车机回桌面后后台音轨一直在跑，紧接着微信发语音，
+    // playAndRecord 切成功了，但麦克风引擎五次全报 2003329396 —— 同一条会话里已有
+    // 一台 AVAudioEngine 在跑，再起一台采集图就起不来。参考 CarMode 只有一台引擎。
+    private static let regLock = NSLock()
+    private final class WeakKA { weak var value: BackgroundKeepAlive?; init(_ v: BackgroundKeepAlive) { value = v } }
+    private static var instances: [WeakKA] = []
+    private var suspended = false
+    static func standDownAllForCapture() {
+        regLock.lock(); let list = instances.compactMap { $0.value }; regLock.unlock()
+        for ka in list { ka.suspendForCapture() }
+    }
+    static func restoreAllAfterCapture() {
+        regLock.lock(); let list = instances.compactMap { $0.value }; regLock.unlock()
+        for ka in list { ka.resumeAfterCapture() }
+    }
+    private func suspendForCapture() {
+        onQueue {
+            guard self.active, !self.suspended else { return }
+            self.suspended = true
+            self.player?.stop()
+            self.node?.stop()
+            self.engine?.stop()
+            self.onLog?(CWL("后台投屏音轨让出（录音开始，先把音频会话腾出来）"))
+        }
+    }
+    private func resumeAfterCapture() {
+        onQueue {
+            guard self.active, self.suspended else { return }
+            self.suspended = false
+            self.revive(reason: CWL("录音结束"))
+        }
+    }
+
     @discardableResult
     func start() -> Bool { onQueue { self.startOnQueue() } }
     private func startOnQueue() -> Bool {
+        Self.regLock.lock(); Self.instances.removeAll { $0.value == nil || $0.value === self }; Self.instances.append(WeakKA(self)); Self.regLock.unlock()
         if active { return player?.isPlaying == true || play(reason: "后台维护重检") }
         Self.setHolding(true)
         guard play(reason: nil) else { Self.setHolding(false); return false }
@@ -89,8 +126,9 @@ final class BackgroundKeepAlive {
         // 而 iOS 给的后台宽限只有几秒。压到 0.5 秒，掐掉就当场接回来。
         timer.schedule(deadline: .now() + 0.5, repeating: 0.5, leeway: .milliseconds(80))
         timer.setEventHandler { [weak self] in
-            guard let self, self.active else { return }
+            guard let self, self.active, !self.paused else { return }
             let session = AVAudioSession.sharedInstance()
+            if self.suspended { return }
             if !self.silentIsPlaying || (session.category != .playback && session.category != .playAndRecord) {
                 self.revive(reason: CWL("后台音频维护"))
             }
@@ -108,6 +146,25 @@ final class BackgroundKeepAlive {
         return true
     }
 
+    /// 麦克风采集前临时让出音频 I/O：不 deactivate 会话，只停播放器，
+    /// 否则第二个 AVAudioEngine 一定起不来（日志 02:37:17 起连续 2003329396）。
+    func pauseForCapture() {
+        onQueue {
+            guard self.active, !self.paused else { return }
+            self.paused = true
+            self.player?.stop(); self.player = nil
+            self.node?.stop(); self.engine?.stop(); self.node = nil; self.engine = nil
+            self.onLog?(CWL("后台投屏音轨临时让出：麦克风要拿音频 I/O"))
+        }
+    }
+    func resumeAfterCapture() {
+        onQueue {
+            guard self.active, self.paused else { return }
+            self.paused = false
+            let ok = self.play(reason: CWL("麦克风结束"))
+            self.onLog?(ok ? CWL("后台投屏音轨已接回") : CWL("后台投屏音轨接回失败：Session activation failed"))
+        }
+    }
     func stop() { onQueue { self.stopOnQueue() } }
     private func stopOnQueue() {
         guard active else { return }

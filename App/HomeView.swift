@@ -132,9 +132,30 @@ struct HomeView: View {
             // 点「打开开关」后这条进度条实时走：监听 → 车机连上 → 认证 → 协商 → 首帧。
             // 数值直接来自连接状态和后端真实帧数，不是假动画。
             if linkProgress > 0 || connecting || (running && linkProgress < 1) {
-                VStack(alignment: .leading, spacing: 4) {
-                    ProgressView(value: linkProgress)
-                        .tint(linkProgress >= 1 ? .green : .accentColor)
+                VStack(alignment: .leading, spacing: 6) {
+                    // 滑块式进度条：一条轨道加一个圆头滑块，跟着真实进度走，
+                    // 100% 时滑块变绿停在右端。
+                    GeometryReader { geo in
+                        let w = max(geo.size.width, 1)
+                        let knob: CGFloat = 18
+                        let x = min(max(CGFloat(linkProgress) * (w - knob) + knob / 2, knob / 2), w - knob / 2)
+                        ZStack(alignment: .leading) {
+                            Capsule()
+                                .fill(Color.secondary.opacity(0.18))
+                                .frame(height: 8)
+                            Capsule()
+                                .fill(linkProgress >= 1 ? Color.green : Color.accentColor)
+                                .frame(width: max(x, 4), height: 8)
+                            Circle()
+                                .fill(Color.white)
+                                .overlay(Circle().stroke(linkProgress >= 1 ? Color.green : Color.accentColor, lineWidth: 2))
+                                .frame(width: knob, height: knob)
+                                .shadow(color: .black.opacity(0.12), radius: 2, y: 1)
+                                .offset(x: x - knob / 2)
+                        }
+                        .frame(height: knob)
+                    }
+                    .frame(height: 18)
                     HStack {
                         Text(linkStageText)
                         Spacer()

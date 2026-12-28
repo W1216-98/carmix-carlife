@@ -86,7 +86,7 @@ final class CarLifeUSBAudioBridge {
     /// v1.9.2：语音开口预垫块数。1.8.7 为了抗抖把它抬到 14 块（≈298ms），
     /// 代价是导航播报比画面晚 0.3 秒、句首听着拖。现在语音有自己的时钟锚点、
     /// 也有静音补块顶着，不再需要这么厚的垫子，回落 2 块（≈43ms），句首跟上画面。
-    private static let alertLeadBlocks: Int64 = 2
+    private static let alertLeadBlocks: Int64 = 10
     /// 桥侧真实欠载计数（按 48k 主机时钟落后两块以上算一次），只用于日志诊断。
     private var underrunEvents = 0
     /// 上一次真正往 CarLife 发出音频块的时刻（v1.9.2 真欠载判定用）。
@@ -238,8 +238,12 @@ final class CarLifeUSBAudioBridge {
                     // v2.0.3r4：句间换气不抬起音乐（原来 0.35 秒），整段播报期间保持压低。
                     self.alertUntil = nowUp + 1.2
                     if descriptor.type == 100 {
-                        // 微信语音这条流来了：进入原地保留，音乐让位。
-                        if !self.voiceHold {
+                        // v2.0.5r2（2026-12-29 02:37 日志）：微信一次语音 iOS 会连发十几条
+                        // 100 SETUP，每条都只有 DTX 空帧。以前每条都进让位，于是 1 秒里
+                        // voice_hold on/off 抖 15 轮，音乐整段被掐、发完也接不回来。
+                        // 现在只有「真的解出声音」才进让位；空帧只续期，不动音乐。
+                        let voiced = Self.peak(data) > 260
+                        if voiced, !self.voiceHold {
                             self.voiceHold = true
                             self.voiceHeard = false
                             self.onLog?("voice_hold on 录音开始：音乐先停，录完自动继续播（102 流保留不重建）")
@@ -248,7 +252,7 @@ final class CarLifeUSBAudioBridge {
                         // 上一版在这里无条件 lastVoiceAt = now，而微信录完之后 100 流会一直开着、
                         // 每秒送 50 个 3 字节 DTX 空帧，于是 voice_hold 永远不超时、音乐永远回不来
                         // （01:06:23 之后 102 一条解码都没有）。
-                        if Self.peak(data) > 260 { self.lastVoiceAt = nowUp; self.voiceHeard = true }
+                        if voiced { self.lastVoiceAt = nowUp; self.voiceHeard = true }
                     }
                     // 静音包不占时间轴：101 建流时 iOS 会连发一串 3 字节 Opus DTX 空帧
                     // （日志里 110 个），102 那边还有 6 字节 AAC 占位包，解出来峰值都是 0。

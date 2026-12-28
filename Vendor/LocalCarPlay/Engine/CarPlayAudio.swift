@@ -689,6 +689,10 @@ private final class NativeMicrophone {
             // 静默失败，重试三次撞同一个错，兜底把类别改成独占再激活也失败，
             // 麦克风引擎最后报 -10868 / 2003329396 起不来（01:29:49、01:30:14、01:30:30 三段）。
             // 正确顺序：先停自家播放引擎让出 I/O → setActive(false) 真停用 → setCategory → setActive(true)。
+            // v2.0.5r2：先把后台投屏音轨让出去（02:37:17 就是它占着 AVAudioEngine，
+            // 导致采集图五次 2003329396 起不来），再让出我们自己的播放引擎。
+            BackgroundKeepAlive.standDownAllForCapture()
+            Thread.sleep(forTimeInterval: 0.12)
             CarPlayAudio.standDownPlaybackForCapture(reason: "录音开始，音乐让出")
             Thread.sleep(forTimeInterval: 0.08)
             do {
@@ -935,6 +939,7 @@ private final class NativeMicrophone {
         // CarMode 同场景不断，因为它 100 流常驻、麦克风一直开着，类别从不来回切。
         // 类别只允许单向走到 playAndRecord（带 mixWithOthers + mode default，不会被当成通话）。
         onLog?(CWL("麦克风已停止（保留 playAndRecord 类别，不再切回播放）"))
+        BackgroundKeepAlive.restoreAllAfterCapture()
         #endif
     }
 }

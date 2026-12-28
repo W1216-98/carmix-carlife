@@ -1018,6 +1018,10 @@ struct ReferenceAudioView: View {
     @AppStorage("carmix.showSongInfo") private var showSongInfo = true
     @AppStorage("carmix.carplay.language") private var language = "自动"
     @AppStorage("carmix.reconnect.delay") private var reconnectDelay = 0.8
+    @AppStorage("carmix.mylife.focus") private var mylifeFocus = true
+    @AppStorage("carmix.mylife.fastConnect") private var mylifeFastConnect = false
+    @AppStorage("carmix.mylife.keepPicture") private var mylifeKeepPicture = true
+    @AppStorage("carmix.mylife.fullRestore") private var mylifeFullRestore = true
 
     private func slider(_ title: String, _ value: Binding<Double>) -> some View {
         HStack {
@@ -1052,6 +1056,17 @@ struct ReferenceAudioView: View {
                 .pickerStyle(.menu)
             } footer: {
                 Text("歌曲信息下发到 CarLife 的 now_playing 卡片；语言改完重新开始一次投屏生效。")
+            }
+
+            Section {
+                Toggle("车机音乐焦点（自动）", isOn: $mylifeFocus)
+                Toggle("快速连接（448 版）", isOn: $mylifeFastConnect)
+                Toggle("断线自动恢复（Keep the picture）", isOn: $mylifeKeepPicture)
+                Toggle("断线自动恢复（全部恢复自动）", isOn: $mylifeFullRestore)
+            } header: {
+                Text("MyLife 功能")
+            } footer: {
+                Text("对应 OpenXPlay「更多 MyLife / MyLife 功能」。前两项下发到 CarLife 会话参数，后两项决定断线后是只保画面还是整会话一起恢复；现在按本机默认值保存，重启投屏生效。")
             }
 
             Section {
