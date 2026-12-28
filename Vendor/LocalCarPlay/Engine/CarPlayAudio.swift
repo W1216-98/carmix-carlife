@@ -725,10 +725,47 @@ private final class NativeMicrophone {
                     }
                 }
             }
+            if !started {
+                // v2.0.3r5：五次都起不来时，再按 iOS 的语音采集模式重来一遍。
+                // 'what'(2003329396) 多半是 inputNode 的硬件格式和当前会话模式对不上：
+                // 默认模式的采集图和 .measurement（关掉系统音效处理）用的格式不一样，
+                // 换模式重开一次是唯一还能自救的办法。
+                onLog?(CWL("麦克风引擎五次都没起来，改用 measurement 模式重试"))
+                #if os(iOS)
+                try? session.setActive(false, options: [])
+                Thread.sleep(forTimeInterval: 0.2)
+                try? session.setCategory(.playAndRecord, mode: .measurement,
+                                         options: [.defaultToSpeaker, .allowBluetooth])
+                Thread.sleep(forTimeInterval: 0.1)
+                try? session.setActive(true)
+                #endif
+                if installedTap { engine.inputNode.removeTap(onBus: 0); installedTap = false }
+                engine.stop()
+                engine = AVAudioEngine()
+                converter = nil
+                installTap(slots: slots)
+                for attempt in 1...3 {
+                    do {
+                        try engine.start()
+                        started = true
+                        onLog?(CWL("麦克风改用 measurement 模式后启动成功（第 {1} 次）", [String(attempt)]))
+                        break
+                    } catch {
+                        onLog?(CWL("measurement 模式启动仍失败（第 {1} 次）：{2}", [String(attempt), String(describing: error.localizedDescription)]))
+                        Thread.sleep(forTimeInterval: 0.3 * Double(attempt))
+                    }
+                }
+            }
             guard started else {
-                onLog?(CWL("麦克风引擎五次都没起来，本次语音上行不可用"))
+                onLog?(CWL("麦克风这次确实起不来，本次语音上行不可用（下次发语音会再试）"))
                 stop(); return
             }
+            #if os(iOS)
+            let live = engine.inputNode.inputFormat(forBus: 0)
+            onLog?(CWL("麦克风环境：category={1} mode={2} 输入={3} Hz/{4} 声道", [
+                String(describing: session.category.rawValue), String(describing: session.mode.rawValue),
+                String(describing: Int(live.sampleRate)), String(describing: live.channelCount)]))
+            #endif
             onLog?(CWL("{1} 麦克风已启动：{2} Hz 单声道", [String(describing: format.name), String(describing: rate)]))
         } catch { onLog?(CWL("无法启动麦克风：{1}", [String(describing: error.localizedDescription)])); stop() }
     }
