@@ -45,6 +45,8 @@ final class CarPlayMediaSession {
     private(set) var videoSourceID: UUID?
     private(set) var videoSourceActive = false
     var onLog: ((String) -> Void)?
+    /// v2.0.3r7：先放音、后开麦的间隔（对齐 CarMode 的 1.7 秒）。
+    static var voiceUplinkDelay: TimeInterval = 1.5
     /// 麦克风静音判定「这句录完了」：往上告诉接收器，把音乐让位结束、补播放键。
     var onVoiceFinished: (() -> Void)?
     var onBrowserAudio: ((Int, AVAudioPCMBuffer, UInt64) -> Void)?
@@ -132,7 +134,19 @@ final class CarPlayMediaSession {
                     }
                     audio[type.intValue] = output
                     hadAudio = true
-                    if requestsMicrophone { output.beginVoiceCapture(microphonePort: microphonePort) }
+                    if requestsMicrophone {
+                        // v2.0.3r7（对齐 CarMode）：对方的声音先放出来，1.5 秒后再开麦。
+                        // 参考日志：17:16:08.068「Started playing decoded audio」→ 17:16:09.807
+                        // 「Opus microphone started」，隔了 1.7 秒；我们是同一秒里抢着切类别。
+                        if Self.voiceUplinkDelay > 0 {
+                            self.onLog?(CWL("voice_uplink_delayed 100 流先放音，{1} 秒后再开麦", [String(format: "%.1f", Self.voiceUplinkDelay)]))
+                            DispatchQueue.main.asyncAfter(deadline: .now() + Self.voiceUplinkDelay) { [weak output] in
+                                output?.beginVoiceCapture(microphonePort: microphonePort)
+                            }
+                        } else {
+                            output.beginVoiceCapture(microphonePort: microphonePort)
+                        }
+                    }
                     replies.append(["type": type, "dataPort": output.dataPort, "controlPort": output.controlPort,
                                     "streamConnectionID": connectionID])
                     onLog?(CWL("音频流 {1} 已就绪：{2} {3} Hz / {4} 声道", [String(describing: type), String(describing: format.name), String(describing: format.sampleRate), String(describing: format.channels)]))
