@@ -107,6 +107,8 @@ final class CarPlayAudio {
     #endif
     var onLog: ((String) -> Void)?
     var onBrowserAudio: ((AVAudioPCMBuffer, UInt64) -> Void)?
+    /// 麦克风静音判定录完时回调（给上层把 voice_hold 关掉、补播放键）。
+    var onVoiceSilent: (() -> Void)?
     init(secret: SymmetricKey, peerAddress: String, connectionID: UInt64, format: ReceiverAudioFormat, microphonePort: UInt16? = nil) throws {
         self.queue = Self.renderQueue; self.connectionID = connectionID; self.format = format
         self.voiceSecret = secret; self.voicePeer = peerAddress
@@ -305,6 +307,7 @@ final class CarPlayAudio {
         let made = NativeMicrophone(secret: voiceSecret, connectionID: connectionID,
                                     address: voicePeer, port: port, format: format)
         made.onLog = onLog
+        made.onSilence = { [weak self] in self?.onVoiceSilent?() }
         microphone = made
         made.start()
         onLog?("语音上行：开始采集 iPhone 麦克风 → Opus → 回送 \(port)（录完自动停）")
@@ -581,6 +584,10 @@ private final class NativeMicrophone {
     private var failures = 0
     /// 上行统计：日志里从来没有麦克风发出去的证据，微信没声音时无法判断是没采集还是没发出去。
     private var micPackets = 0
+    /// v2.0.3r6：录音结束没有明确信号（100 流会一直开着）。用麦克风输入电平判断：
+    /// 连续 1.2 秒没声音 = 这句录完了 → 停采集、把音乐接回。
+    private var lastLoudAt = ProcessInfo.processInfo.systemUptime
+    var onSilence: (() -> Void)?
     private var micBytes = 0
     var onLog: ((String) -> Void)?
     init(secret: SymmetricKey, connectionID: UInt64, address: String, port: UInt16, format: ReceiverAudioFormat) {
@@ -805,6 +812,7 @@ private final class NativeMicrophone {
     }
 
     private func send(_ input: AVAudioPCMBuffer) {
+        trackSilence(input)
         let converter: AVAudioConverter
         if let existing = self.converter { converter = existing }
         else if let made = makeConverter(for: input.format) { converter = made }
@@ -850,6 +858,22 @@ private final class NativeMicrophone {
             failures += 1
             if failures <= 3 { onLog?(CWL("麦克风转换失败：{1}", [String(describing: error.localizedDescription)])) }
         }
+    }
+    private func trackSilence(_ buffer: AVAudioPCMBuffer) {
+        guard let channel = buffer.floatChannelData?[0] else { return }
+        let frames = Int(buffer.frameLength)
+        guard frames > 0 else { return }
+        var peak: Float = 0
+        for index in 0..<frames {
+            let value = abs(channel[index])
+            if value > peak { peak = value }
+        }
+        let now = ProcessInfo.processInfo.systemUptime
+        if peak > 0.004 { lastLoudAt = now; return }
+        guard now - lastLoudAt > 1.2, active else { return }
+        onLog?(CWL("mic_silence_stop 麦克风连续 1.2 秒没声音：判定这句录完，停止采集并把音乐接回"))
+        onSilence?()
+        stop()
     }
     func stop() {
         guard active else { return }; active = false

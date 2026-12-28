@@ -102,6 +102,8 @@ final class CarLifeUSBAudioBridge {
     private var lastAlertAt: Double = 0
     private var sink: ((CarLifeAudioLane, Data?, UInt32) -> Void)?
     var onLog: ((String) -> Void)?
+    /// 录音结束（voice_hold 由开变关）时回调，用来给 iPhone 补一个「播放」键把音乐拉回来。
+    var onVoiceEnded: (() -> Void)?
     /// 音乐缓冲目标（毫秒），设置页分无线 / USB 有线两套，切模式时由 ProbeModel 下发。
     /// 换算成“块数”后同时决定起播预垫、时钟余量和积压快发/丢弃阈值：
     /// 调大 = 更抗抖动也更钝，调小 = 更跟手但更容易欠载。
@@ -230,7 +232,11 @@ final class CarLifeUSBAudioBridge {
                             self.voiceHold = true
                             self.onLog?("voice_hold on 录音开始：音乐先停，录完自动继续播（102 流保留不重建）")
                         }
-                        self.lastVoiceAt = nowUp
+                        // v2.0.3r6（2026-12-29 日志定位）：只有「真的有声音的 100 包」才算还在说话。
+                        // 上一版在这里无条件 lastVoiceAt = now，而微信录完之后 100 流会一直开着、
+                        // 每秒送 50 个 3 字节 DTX 空帧，于是 voice_hold 永远不超时、音乐永远回不来
+                        // （01:06:23 之后 102 一条解码都没有）。
+                        if Self.peak(data) > 260 { self.lastVoiceAt = nowUp }
                     }
                     // 静音包不占时间轴：101 建流时 iOS 会连发一串 3 字节 Opus DTX 空帧
                     // （日志里 110 个），102 那边还有 6 字节 AAC 占位包，解出来峰值都是 0。
@@ -482,7 +488,8 @@ final class CarLifeUSBAudioBridge {
             // v2.0.3r2：录音结束后 0.5 秒（原来是 1.5 秒）就把音乐接回。
             // iOS 有时不发 100 的 TEARDOWN，只停包，这一段就是录音期间那段无声的尾巴。
             voiceHold = false
-            onLog?("voice_hold off 语音流 0.5 秒无包，音乐立刻接回")
+            onLog?("voice_hold off 语音流 0.5 秒无真实声音，音乐立刻接回")
+            onVoiceEnded?()
         }
         if outQueue.isEmpty, alertCursor >= 0 || voiceHold, now - lastMediaAt > 0.25 {
             let blockFrames = Int64(CarLifePCMAccumulator.packetFrames)
@@ -608,6 +615,7 @@ final class CarLifeUSBAudioBridge {
         if voiceHold, !streams.values.contains(where: { $0.descriptor.type == 100 }) {
             voiceHold = false
             onLog?("voice_hold off 录音结束，音乐继续播（102 流未重建）")
+            onVoiceEnded?()
         }
         // A prompt stream ending must not cut the music stream mid-packet.
         guard streams.isEmpty else { return }
@@ -615,6 +623,16 @@ final class CarLifeUSBAudioBridge {
         mixer.reset()
         startMicros = nil; nextFrame = 0; stopTicker()
         sink?(.music, nil, 0)
+    }
+
+    /// 麦克风静音判定「这句录完了」时由上层调用：马上结束让位、音乐接回。
+    func endVoiceHoldNow(reason: String) {
+        queue.async { [weak self] in
+            guard let self, self.voiceHold else { return }
+            self.voiceHold = false
+            self.onLog?("voice_hold off \(reason)，音乐立刻接回")
+            self.onVoiceEnded?()
+        }
     }
 
     private func expireIdle() {

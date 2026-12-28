@@ -45,6 +45,8 @@ final class CarPlayMediaSession {
     private(set) var videoSourceID: UUID?
     private(set) var videoSourceActive = false
     var onLog: ((String) -> Void)?
+    /// 麦克风静音判定「这句录完了」：往上告诉接收器，把音乐让位结束、补播放键。
+    var onVoiceFinished: (() -> Void)?
     var onBrowserAudio: ((Int, AVAudioPCMBuffer, UInt64) -> Void)?
     var onUSBAudio: ((CarPlayPCMDescriptor, AVAudioPCMBuffer, UInt64) -> Void)?
     var onUSBAudioEnd: ((UUID) -> Void)?
@@ -118,6 +120,7 @@ final class CarPlayMediaSession {
                         connectionID: connectionID.uint64Value, format: format, microphonePort: microphonePort)
                     audioConnectionIDs[type.intValue] = connectionID.uint64Value
                     output.onLog = { [weak self] in self?.onLog?($0) }
+                    output.onVoiceSilent = { [weak self] in self?.onVoiceFinished?() }
                     // Keep calls and Siri on the iPhone; only intended playback goes to LAN viewers.
                     if let onUSBAudio {
                         let descriptor = CarPlayPCMDescriptor(id: UUID(), type: type.intValue, audioType: audioType)

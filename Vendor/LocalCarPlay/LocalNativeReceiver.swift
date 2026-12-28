@@ -227,6 +227,7 @@ final class LocalNativeReceiver {
                 session.media = media
                 media.onUSBAudio = config.audioEnabled ? onUSBAudio : nil
                 media.onUSBAudioEnd = config.audioEnabled ? onUSBAudioEnd : nil
+                media.onVoiceFinished = { [weak self] in self?.onVoiceFinished?() }
                 media.onLog = { [weak self] in self?.log($0) }
                 media.onVideo = { [weak self, weak session, weak media] data, codec in
                     guard let self, let session, let media, self.generation == run, session.media === media else { return }
@@ -329,6 +330,21 @@ final class LocalNativeReceiver {
             }
         }
     }
+    /// 录音结束后补发一个「播放」键：iOS 在配件接管麦克风时会把手机里的音乐停掉，
+    /// 单靠我们自己继续往 102 送是没用的 —— 手机端的音乐根本没在播。
+    /// 这个键是标准 HID 媒体键（Play，不是 Play/Pause 切换），不会误暂停。
+    func resumeMediaPlayback() {
+        queue.async { [weak self] in
+            guard let self else { return }
+            for session in self.sessions.values {
+                guard let media = session.media else { continue }
+                media.pressHID(CarPlayInfo.HID.media, Data([CarPlayInfo.MediaKey.play.rawValue]), release: Data([0]))
+            }
+        }
+        log("media_play_sent 录音结束，给 iPhone 补播放键把音乐拉回来")
+    }
+    /// 麦克风静音判定录完：交给上层结束让位、补播放键。
+    var onVoiceFinished: (() -> Void)?
     func requestKeyFrame() {
         queue.async { [weak self] in
             guard let self else { return }
