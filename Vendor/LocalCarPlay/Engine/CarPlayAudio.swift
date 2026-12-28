@@ -620,7 +620,7 @@ private final class NativeMicrophone {
                 categoryOK = true
             } catch {
                 onLog?(CWL("麦克风会话类别被拒：{1}", [String(describing: error.localizedDescription)]))
-                session.setActive(false, options: [])
+                try? session.setActive(false, options: [])
                 Thread.sleep(forTimeInterval: 0.12)
                 for attempt in 1...3 {
                     do {
@@ -637,7 +637,7 @@ private final class NativeMicrophone {
             }
             if !categoryOK {
                 // 兜底：不带 mixWithOthers，至少把麦克风拉起来，宁可短暂打断音乐也别让微信没声音。
-                session.setActive(false, options: [])
+                try? session.setActive(false, options: [])
                 Thread.sleep(forTimeInterval: 0.1)
                 do {
                     try session.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker])
