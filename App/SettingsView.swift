@@ -93,6 +93,18 @@ struct SettingsView: View {
                     }
                 }
 
+                Section("统计与重置") {
+                    NavigationLink { TrafficView() } label: {
+                        row("chart.bar.fill", .blue, "上网流量统计", detail: nil)
+                    }
+                    NavigationLink { PCMInfoView() } label: {
+                        row("waveform", .teal, "声音格式与音量", detail: nil)
+                    }
+                    NavigationLink { CarPlayResetView() } label: {
+                        row("arrow.counterclockwise.circle.fill", .red, "重置与恢复", detail: nil)
+                    }
+                }
+
                 Section("电池") {
                     NavigationLink { BatteryView() } label: {
                         row("battery.100", .green, "电池状态", detail: nil)
@@ -1177,5 +1189,99 @@ struct BrowserPerfView: View {
             }
         }
         .navigationTitle("浏览器性能")
+    }
+}
+
+// MARK: - 2.0.5r7：统计与重置（都是真操作，不是摆设）
+
+struct TrafficView: View {
+    @EnvironmentObject private var engine: ProbeModel
+    var body: some View {
+        Form {
+            Section("本次连接") {
+                LabeledContent("已发送画面", value: "\(engine.stats.frames) 帧")
+                LabeledContent("已发送数据", value: String(format: "%.1f MB", Double(engine.stats.bytes) / 1_048_576))
+                LabeledContent("平均码率", value: engine.stats.bitrateKbps > 0 ? String(format: "%.1f Mbps", engine.stats.bitrateKbps / 1000) : "—")
+                LabeledContent("时长", value: String(format: "%.0f 秒", engine.stats.elapsedSeconds))
+                LabeledContent("实际帧率", value: String(format: "%.0f fps", engine.stats.fps))
+            }
+        }
+        .navigationTitle("上网流量统计")
+    }
+}
+
+struct PCMInfoView: View {
+    @AppStorage("carmix.volume.music") private var musicVolume = 100.0
+    @AppStorage("carmix.volume.nav") private var navVolume = 100.0
+    var body: some View {
+        Form {
+            Section("CarLife 声音格式（协议写死的）") {
+                LabeledContent("采样", value: "PCM 16-bit 48 kHz 立体声")
+                LabeledContent("固定码率", value: "1536 kbps")
+                LabeledContent("每包", value: "1024 帧 · 4096 字节")
+            } footer: {
+                Text("整条 CarLife 只有一条音轨道，音乐、导航、微信语音都混在这一路上送。所以分类音量里只有音乐和导航两根能单独调，其余四类没法分开。")
+            }
+            Section("音量倍数") {
+                VStack(alignment: .leading) {
+                    Text("音乐 \(Int(musicVolume))%")
+                    Slider(value: $musicVolume, in: 0...100, step: 5)
+                }
+                VStack(alignment: .leading) {
+                    Text("导航 \(Int(navVolume))%")
+                    Slider(value: $navVolume, in: 0...100, step: 5)
+                }
+            }
+        }
+        .navigationTitle("声音格式与音量")
+    }
+}
+
+struct CarPlayResetView: View {
+    @EnvironmentObject private var engine: ProbeModel
+    @State private var done = ""
+    var body: some View {
+        Form {
+            Section {
+                Button("重置 CarPlay 连接") {
+                    engine.carPlay.stop()
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
+                        engine.carPlay.audioRoute = engine.effectiveAudioRoute
+                        engine.carPlay.start(ssid: engine.hotspotSSID, password: engine.hotspotPassword,
+                                             channel: UInt8(engine.sourceChannel) ?? 36, backgroundEnabled: true)
+                    }
+                    done = "已断开并重新建立本机 CarPlay 接收端，车机上稍等几秒。"
+                }
+            } footer: {
+                Text(done.isEmpty ? "画面卡住、点了没反应时用这个。只重建手机这端的接收端，不动机上的任何设置。" : done)
+            }
+            Section {
+                Button("重置网络设置", role: .destructive) {
+                    let d = UserDefaults.standard
+                    for key in ["carmix.wifi.ssid", "carmix.wifi.password", "carmix.wifi.channel",
+                                "carmix.hotspot.ssid", "carmix.hotspot.password", "carmix.browser.port",
+                                "carmix.reconnect.delay"] {
+                        d.removeObject(forKey: key)
+                    }
+                    done = "已清掉保存的 Wi-Fi、热点、端口和回连间隔，下次连接按默认来。"
+                }
+            } footer: {
+                Text("只清 CarMix 自己存的连接参数，不动 iOS 已记住的 Wi-Fi。")
+            }
+            Section {
+                Button("恢复推荐设置") {
+                    let d = UserDefaults.standard
+                    d.set(100.0, forKey: "carmix.volume.music")
+                    d.set(100.0, forKey: "carmix.volume.nav")
+                    d.set("auto", forKey: "carmix.perf.browser")
+                    d.set(0, forKey: "carmix.output.bitrateMbps")
+                    d.set(0, forKey: "carmix.output.frameCap")
+                    done = "码率、帧率回到自动，音量回到 100%，性能回到自动。"
+                }
+            } footer: {
+                Text(done.isEmpty ? "把所有调过的输出参数拉回默认，音量、码率、帧率一起恢复。" : "")
+            }
+        }
+        .navigationTitle("重置与恢复")
     }
 }
