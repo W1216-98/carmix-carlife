@@ -194,12 +194,15 @@ final class CarLifeUSBAudioBridge {
                 let isMedia = descriptor.type == 102 || descriptor.audioType.contains("media")
                 // 只有 music 包才评估 ducking。之前拿 101 的包也走这段，
                 // 于是 on/off 每秒抖几十次，音乐音量跟着抽——这才是上一版音乐"忽大忽小"的原因。
+                if isMedia, self.voiceHold {
+                    // v2.0.2：按你的要求——录音期间音乐先停，录完自动继续播。
+                    // 和 2.0.0 那次的区别：100 的输入格式已经清零，iOS 不会再为了“车机供麦”
+                    // 把 102 拆掉（2.0.1 日志 14:24:58 就是被拆了才回不来）。
+                    // 所以这里的“停”只是不发采样，102 的流、时钟、解码器全部原地保留，
+                    // 语音流一收（voice_hold off）下一包音乐就接上，不用等谁去重建。
+                    return
+                }
                 if isMedia {
-                    // v2.0.2：语音占用期间不再让音乐整段消失。
-                    // OpenXPlay 的做法只是停它自己的输出 10 秒（IsPlayingOutput NO→YES），
-                    // 音乐 App 一直在播，说完马上接上；我们 v2.0.0 直接丢掉音乐包，
-                    // 结果 102 一旦被拆就再也回不来（2.0.1 日志 14:25:10 起连续 6 字节静音包）。
-                    // 现在改成压到 30%，音乐采样一直往前推，说完自动抬回 1.0。
                     let ducking = nowUp < self.duckUntil
                     let shouldDuck = ducking || nowUp < self.alertUntil || self.voiceHold
                     let gain: Float = ducking ? self.duckGain : 0.30
@@ -224,7 +227,7 @@ final class CarLifeUSBAudioBridge {
                         // 微信语音这条流来了：进入原地保留，音乐让位。
                         if !self.voiceHold {
                             self.voiceHold = true
-                            self.onLog?("voice_hold on 语音占用，音乐压低不断流（说完自动抬回原音量）")
+                            self.onLog?("voice_hold on 录音开始：音乐先停，录完自动继续播（102 流保留不重建）")
                         }
                         self.lastVoiceAt = nowUp
                     }
@@ -473,7 +476,7 @@ final class CarLifeUSBAudioBridge {
         // 到点由 mixAlert 按绝对帧位置叠进来，预垫完整保留。
         if voiceHold, now - lastVoiceAt > 1.5 {
             voiceHold = false
-            onLog?("voice_hold off 语音流停了 1.5 秒，音乐立刻恢复")
+            onLog?("voice_hold off 语音流超时 1.5 秒，音乐继续播")
         }
         if outQueue.isEmpty, alertCursor >= 0 || voiceHold, now - lastMediaAt > 0.25 {
             let blockFrames = Int64(CarLifePCMAccumulator.packetFrames)
@@ -594,7 +597,7 @@ final class CarLifeUSBAudioBridge {
         }
         if voiceHold, !streams.values.contains(where: { $0.descriptor.type == 100 }) {
             voiceHold = false
-            onLog?("voice_hold off 语音流已收，音乐立刻恢复")
+            onLog?("voice_hold off 录音结束，音乐继续播（102 流未重建）")
         }
         // A prompt stream ending must not cut the music stream mid-packet.
         guard streams.isEmpty else { return }
