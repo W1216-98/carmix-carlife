@@ -168,8 +168,21 @@ struct ResolutionView: View {
     @EnvironmentObject private var engine: ProbeModel
     @State private var customWidth = "1280"
     @State private var customHeight = "720"
+    /// 上次从车机那里学到的屏幕，用来在界面上直接告诉你它是不是竖屏。
+    private var learned: String {
+        let d = UserDefaults.standard
+        let w = d.integer(forKey: "carmix.hu.screen.w"), h = d.integer(forKey: "carmix.hu.screen.h")
+        guard w > 0, h > 0 else { return "还没连过车机，连上之后这里会记住它的屏幕尺寸。\n" }
+        return "上次车机屏幕：\(w) × \(h)（\(h > w ? "竖屏" : "横屏")），自动档会照它来。\n"
+    }
 
-    private let presets: [(Int, Int)] = [(0, 0), (1024, 600), (1280, 720), (1920, 720), (1920, 1080)]
+    // v2.0.5r8：加了竖屏车机的尺寸。竖屏车机（914×1920、720×1280 这类）以前只能选横屏，
+    // 选完就是一条被拉扁的画面，现在竖屏直接选竖着的。
+    private let presets: [(Int, Int)] = [
+        (0, 0),
+        (1280, 720), (1920, 720), (1920, 1080),
+        (720, 1280), (914, 1920), (1080, 1920)
+    ]
 
     var body: some View {
         List {
@@ -180,7 +193,7 @@ struct ResolutionView: View {
                         engine.outputHeightOverride = item.1
                     } label: {
                         HStack {
-                            Text(item.0 == 0 ? "自动（跟随 Android）" : "\(item.0) × \(item.1)")
+                            Text(item.0 == 0 ? "自动（跟随车机，竖屏也跟）" : "\(item.0) × \(item.1)" + (item.1 > item.0 ? "（竖屏）" : ""))
                                 .foregroundStyle(.primary)
                             Spacer()
                             if engine.outputWidthOverride == item.0 {
@@ -190,7 +203,7 @@ struct ResolutionView: View {
                     }
                 }
             } footer: {
-                Text("「自动（跟随 Android）」按对端上报的屏幕自动匹配，USB 有线和 Wi-Fi 无线走同一套，没有固定 720p。手动选则强制用你选的尺寸渲染。带宽紧张时往小里选更稳。改完要重新开始一次投屏才按新尺寸渲染。")
+                Text(learned + "「自动（跟随车机）」按对端上报的屏幕自动匹配，USB 有线和 Wi-Fi 无线走同一套，没有固定 720p。手动选则强制用你选的尺寸渲染。带宽紧张时往小里选更稳。改完要重新开始一次投屏才按新尺寸渲染。")
             }
             Section("自定义") {
                 HStack {

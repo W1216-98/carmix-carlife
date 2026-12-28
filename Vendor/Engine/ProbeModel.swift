@@ -1173,8 +1173,22 @@ final class ProbeModel: NSObject, ObservableObject {
             // 自动档：车机报上来的屏幕就是目标画布，让 iOS 立刻按它重渲染一次，
             // 这样画面是原生 1:1，不会先渲染 1280×720 再缩放。手动档不动。
             if outputWidthOverride == 0 && outputHeightOverride == 0 {
-                lastAutoRenderSize = (frameWidth, frameHeight)
-                carPlay.applyRenderSize(width: frameWidth, height: frameHeight)
+                // v2.0.5r8：车机报上来的画布就是它的真实屏幕（竖屏车机会给 914×1920 这种）。
+                // 1) 按偶数对齐（H.264 只收偶数尺寸）；
+                // 2) 存进 UserDefaults，下次开机直接按这个尺寸向 iOS 声明，
+                //    不用先声明 1280×720 再重启一次 —— 竖屏车机不会再被横屏画布拉歪。
+                let evenW = max(320, (frameWidth / 2) * 2)
+                let evenH = max(240, (frameHeight / 2) * 2)
+                lastAutoRenderSize = (evenW, evenH)
+                let d = UserDefaults.standard
+                let changed = (d.integer(forKey: "carmix.hu.screen.w") != evenW
+                               || d.integer(forKey: "carmix.hu.screen.h") != evenH)
+                d.set(evenW, forKey: "carmix.hu.screen.w")
+                d.set(evenH, forKey: "carmix.hu.screen.h")
+                if changed {
+                    log("hu_screen_learned \(evenW)x\(evenH) \(evenH > evenW ? "竖屏" : "横屏")，下次直接按这个尺寸声明")
+                }
+                carPlay.applyRenderSize(width: evenW, height: evenH)
             }
             startEncoding()
         case .touch(let event):
@@ -1901,8 +1915,17 @@ final class ProbeModel: NSObject, ObservableObject {
             guard keyframe else { return }
             DispatchQueue.main.async { self?.cachedIDR = bytes }
         }
-        let encWidth = outputWidthOverride > 0 ? outputWidthOverride : width
-        let encHeight = outputHeightOverride > 0 ? outputHeightOverride : height
+        var encWidth = outputWidthOverride > 0 ? outputWidthOverride : width
+        var encHeight = outputHeightOverride > 0 ? outputHeightOverride : height
+        // v2.0.5r8：车机是竖屏、但手动填的是横屏尺寸（或反过来）时，按车机的方向对调，
+        // 否则竖屏上就是一条被拉扁的横画面。对调只在方向冲突时发生，尺寸数字不变。
+        if outputWidthOverride > 0, width > 0, height > 0,
+           (encWidth > encHeight) != (width > height) {
+            swap(&encWidth, &encHeight)
+            log("resolution_auto_swap 车机方向=\(width > height ? "横" : "竖") 手动尺寸对调为 \(encWidth)x\(encHeight)")
+        }
+        encWidth = (encWidth / 2) * 2
+        encHeight = (encHeight / 2) * 2
         let encFPS = outputFrameCap > 0 ? min(fps, outputFrameCap) : fps
         if encWidth != width || encHeight != height || encFPS != fps {
             log("carmix_output_override negotiated=\(width)x\(height)@\(fps) encode=\(encWidth)x\(encHeight)@\(encFPS)")

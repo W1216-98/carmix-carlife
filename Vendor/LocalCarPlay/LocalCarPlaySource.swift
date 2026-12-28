@@ -134,6 +134,17 @@ final class LocalCarPlaySource: ObservableObject {
     func start(ssid: String, password: String, channel: UInt8, backgroundEnabled: Bool = true) {
         guard !isActive else { return }
         lastStart = (ssid, password, channel, backgroundEnabled)
+        // v2.0.5r8：上次学到的车机屏幕尺寸（可能是竖屏 914×1920）先拿来声明，
+        // 不用每次开机都先按 1280×720 起一遍再重启 —— 竖屏车机不会白黑一次。
+        if preferredWidth == 0 || preferredHeight == 0 {
+            let d = UserDefaults.standard
+            let w = d.integer(forKey: "carmix.hu.screen.w"), h = d.integer(forKey: "carmix.hu.screen.h")
+            if (320...3840).contains(w), (240...2160).contains(h), w % 2 == 0, h % 2 == 0 {
+                preferredWidth = w
+                preferredHeight = h
+                onLog?("carplay_use_learned_size target=\(w)x\(h) \(h > w ? "竖屏" : "横屏")")
+            }
+        }
         // A user start begins a new budget; only an automatic restart keeps counting.
         recovery.reset()
         startNow(ssid: ssid, password: password, channel: channel, backgroundEnabled: backgroundEnabled)
