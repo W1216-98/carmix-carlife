@@ -219,7 +219,10 @@ final class CarLifeUSBAudioBridge {
                     let ducking = nowUp < self.duckUntil
                     let shouldDuck = ducking || nowUp < self.alertUntil || self.voiceHold
                     let gain: Float = ducking ? self.duckGain : 0.30
-                    stream.targetGain = shouldDuck ? gain : 1.0
+                    // v2.0.5r3：「更多声音与车机 → 分类音量 → 音乐」真的参与混音，
+                    // 不是只存一个数。100% 是原样，50% 就是一半。
+                    let userMusic = Self.userVolume("carmix.volume.music")
+                    stream.targetGain = (shouldDuck ? gain : 1.0) * userMusic
                     if shouldDuck != self.ducking {
                         self.ducking = shouldDuck
                         self.onLog?(shouldDuck
@@ -369,8 +372,9 @@ final class CarLifeUSBAudioBridge {
         let srcStart = Int((from - alertCursor) * Int64(ch))
         let dstStart = Int((from - frame) * Int64(ch))
         let count = Int((to - from) * Int64(ch))
+        let g = Self.userVolume("carmix.volume.nav")
         for i in 0..<count {
-            let v = Int(out[dstStart + i]) + Int(alertBuf[srcStart + i])
+            let v = Int(out[dstStart + i]) + Int(Float(alertBuf[srcStart + i]) * g)
             out[dstStart + i] = Int16(max(-32768, min(32767, v)))
         }
         // 已经播出（或已经过期）的部分丢掉。
@@ -401,13 +405,20 @@ final class CarLifeUSBAudioBridge {
         let srcStart = Int((from - voiceCursor) * Int64(ch))
         let dstStart = Int((from - frame) * Int64(ch))
         let count = Int((to - from) * Int64(ch))
+        let g = Self.userVolume("carmix.volume.nav")
         for i in 0..<count {
-            let v = Int(out[dstStart + i]) + Int(voiceBuf[srcStart + i])
+            let v = Int(out[dstStart + i]) + Int(Float(voiceBuf[srcStart + i]) * g)
             out[dstStart + i] = Int16(max(-32768, min(32767, v)))
         }
         let consumed = Int((to - voiceCursor) * Int64(ch))
         if consumed > 0 { voiceBuf.removeFirst(consumed); voiceCursor = to }
         return out.withUnsafeBufferPointer { Data(buffer: $0) }
+    }
+
+    /// v2.0.5r3：分类音量读的是「更多声音与车机」里那几根滑杆，默认 100%。
+    static func userVolume(_ key: String) -> Float {
+        let raw = UserDefaults.standard.object(forKey: key) as? Double ?? 100
+        return Float(max(0, min(100, raw)) / 100)
     }
 
     private static func peak(_ data: Data) -> Int {
