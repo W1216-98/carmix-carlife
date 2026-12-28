@@ -289,10 +289,10 @@ final class LocalNativeReceiver {
             }
             return RTSPResponse()
         case ("TEARDOWN", _):
-            if try session.media?.teardown(request.body) == true {
-                session.media = nil
-                DispatchQueue.main.async { [weak self] in self?.onStopReason?(.videoEnded) }
-            }
+            // v2.0.1：不再整条会话跟着 iOS 的 TEARDOWN 一起结束。
+            // 微信发语音时 iOS 每来一次 TEARDOWN，旧代码就把 media 清空、报 videoEnded，
+            // 桥跟着重建 → 黑屏 + 音乐重来。OpenXPlay 的会话是全程不断的，这里对齐它。
+            _ = session.media?.teardownHolding(request.body)
             return RTSPResponse()
         default: return RTSPResponse(status: 501, reason: "Not Implemented")
         }

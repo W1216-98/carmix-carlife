@@ -124,6 +124,8 @@ final class ProbeModel: NSObject, ObservableObject {
     private var settingsVisible = false
     private var temporaryPreviewUntil = -Double.infinity
     private var lastNavigationSentAt = -Double.infinity
+    /// v2.0.1：车机没订阅导航模块时，隔几秒重播一次「导航已开始」，逼它重新订阅。
+    private var lastNavigationAnnounceRetry: Double = -Double.infinity
     /// Set after a route-end hide is queued. MODULE_STATUS stop waits one tick so the hide is
     /// written first; the Honda head unit otherwise stops the navigation module before it
     /// processes the hide and keeps the last turn card on the cluster.
@@ -469,6 +471,12 @@ final class ProbeModel: NSObject, ObservableObject {
         autoResumeLastSession = defaults.object(forKey: "carmix.autoResumeLastSession") == nil
             ? true : defaults.bool(forKey: "carmix.autoResumeLastSession")
         lastSessionWasLive = defaults.bool(forKey: "carmix.lastSessionWasLive")
+        // v2.0.1：上次进程是不是在投屏中被系统杀掉/崩溃，靠这个标记判断。
+        // 2.0.0 实测里 03:40:53、03:45:41 两次冷启动，日志看不出是崩溃还是用户自己重启，加这条才能分清。
+        if defaults.bool(forKey: "carmix.sessionAliveNow") {
+            log("last_exit=abnormal 上次进程在投屏中被杀掉/崩溃（没有走正常停止）")
+        }
+        defaults.set(false, forKey: "carmix.sessionAliveNow")
         autoStartOnLaunch = defaults.object(forKey: "autoStartOnLaunch") == nil
             ? true : defaults.bool(forKey: "autoStartOnLaunch")
         autoStartOnAccessory = defaults.object(forKey: "autoStartOnAccessory") == nil
@@ -922,6 +930,7 @@ final class ProbeModel: NSObject, ObservableObject {
     private func markSessionLive() {
         lastSessionWasLive = true
         defaults.set(true, forKey: "carmix.lastSessionWasLive")
+        defaults.set(true, forKey: "carmix.sessionAliveNow")
         autoReconnectAttempts = 0
         cancelAutoReconnect()
     }
@@ -931,6 +940,7 @@ final class ProbeModel: NSObject, ObservableObject {
         userStopped = true
         lastSessionWasLive = false
         defaults.set(false, forKey: "carmix.lastSessionWasLive")
+        defaults.set(false, forKey: "carmix.sessionAliveNow")
         cancelAutoReconnect()
         log("session_stopped_by_user")
         stop()
@@ -1095,13 +1105,22 @@ final class ProbeModel: NSObject, ObservableObject {
                 // v1.9.1：点过车辆图标、处在「保持推送」状态 —— 这次断开是我们让车机回桌面换来的，
                 // 不是掉线。桥、编码参数、音频汇点全部原地保留，不 stopVideo、不重建、不自动回连。
                 // 没有时限：只要 iPhone 这边 CarPlay 不断、用户没主动停，就一直保持。
-                if returnCarUIKeepsSession, carUIHold {
+                if returnCarUIKeepsSession, carUIHold || carPlay.isReady {
                     videoTransport = nil
                     accessoryStreaming = false
                     lastForwardedTurn = nil
                     if origin == .wired { server?.setExternalAccessoryActive(false) }
-                    discovery = "已返回车机桌面 · 连接与声音保持，点 CarLife 立刻接回"
-                    log("car_ui_hold 车机回桌面导致的断开：桥与音频原地保留，不重建、不自动回连（保持推送中）")
+                    if carUIHold {
+                        discovery = "已返回车机桌面 · 连接与声音保持，点 CarLife 立刻接回"
+                        log("car_ui_hold 车机回桌面导致的断开：桥与音频原地保留，不重建、不自动回连（保持推送中）")
+                    } else {
+                        // v2.0.1：实测 03:46:14 车机端自己关了会话（peer_closed），旧代码立刻 stopVideo +
+                        // 自动回连，8 秒后桥才重新建起来，用户看到的就是黑屏。OpenXPlay 的会话全程不重建，
+                        // 这里改成：iPhone 那边 CarPlay 还在，就只断 CarLife 这一侧，桥、编码器、解码器全保留，
+                        // 车机点回 CarLife 时用同一套编码参数直接续上。
+                        discovery = "车机断了一次 · 桥和声音原地保留，点 CarLife 立刻接回"
+                        log("peer_close_hold 车机端关了会话但 iPhone CarPlay 还在：桥与音频原地保留，不重建、不自动回连")
+                    }
                 } else {
                     videoTransport = nil
                     accessoryStreaming = false
@@ -1473,19 +1492,11 @@ final class ProbeModel: NSObject, ObservableObject {
         // 用户要「一点都别变」：不发任何消息、不停视频，会话/画面/声音/导航全部原样。
         // 以前这里发 probe 65569，车机回 video_stopped，紧接着 6 秒 peer_closed 整条断掉，
         // 表现就是「点返回，音乐全断、手机显示画面已暂停」。
-        if returnCarUIKeepsSession && homeProbeID == 0 {
-            // v1.8.8：默认档不再「什么都不发」。只发协议标准 BACKGROUND(65562)，
-            // 车机端 CarLife 会自己退到它的桌面，而控制通道、心跳、音频、CarPlay 会话全保留。
-            // 绝不发 65569（1.8.5 的默认值）：1.8.4 日志 04:36:57 发出去，车机 04:37:09 就
-            // session_closed cause=peer_closed，之后 7 条通道全部重建 —— 用户看到的就是
-            // 「点图标把会话结束了」「再进来重新建立画面 + 3 秒黑屏」。
-            server?.notifyCarBackground(probeID: 0)
-            wired?.notifyCarBackground()
-            phaseTitle = "已返回车机桌面（连接与声音一直保持）"
-            discovery = "车机回自己的桌面 · 连接没断，点 CarLife 图标立刻接回"
-            log("car_ui_return mode=background_only 只发 65562 BACKGROUND，不发 probe，会话/音频/画面全保留")
-            return
-        }
+        // v2.0.1：用户实测「点桌面图标一点反应都没有」——因为保存的探测号是 0，
+        // 走的是「不发 probe，只发 65562 BACKGROUND」那一档，这台车机不吃这一套，桌面纹丝不动。
+        // 现在 0 一律按 65569（0x10021）发：实测能让车机退回自己的 Android 桌面。
+        // 它带来的那次 peer_closed 由 carUIHold 兜住，不拆桥、不重建、不自动回连。
+        let homeProbe = homeProbeID == 0 ? 65569 : homeProbeID
         // v1.9.1：保持连接那一档不再先 stopVideo()。
         // 以前无论哪档都先拆视频桥，桥一拆，点回来必然重建编码器 + 车机重新解画面，
         // 用户看到的就是「退出去再进来要重新建立画面 + 黑屏过渡」。
@@ -1498,11 +1509,11 @@ final class ProbeModel: NSObject, ObservableObject {
         if returnCarUIKeepsSession {
             // 会话一点不动：控制通道、心跳、所有 TCP 连接全保留，只把视频这一路按协议 STOP 掉。
             // 车机端 CarLife 结束投屏、退回自己的桌面，再点进来时我们重播编码信息就继续。
-            server?.notifyCarBackground(probeID: homeProbeID)
+            server?.notifyCarBackground(probeID: homeProbe)
             wired?.notifyCarBackground()
             phaseTitle = "已返回车机桌面（连接保持）：在车机上点 CarLife 图标，画面立刻接回"
             discovery = "已返回 Android 桌面 · 连接没断，点 CarLife 图标立刻接回"
-            log("car_ui_return mode=keep_session 发回桌面请求 probe=\(homeProbeID)，会话/心跳/音频全保留")
+            log("car_ui_return mode=keep_session 发回桌面请求 probe=\(homeProbe)，会话/心跳/音频全保留")
         } else {
             // 「返回 Android 桌面」：结束这次投屏，同时暂停发现广播 —— 不暂停的话车机 CarLife
             // 十几秒后收到广播又自己连回来，看着就像点了没返回（1.7.2 就是这个毛病）。
@@ -1758,6 +1769,19 @@ final class ProbeModel: NSObject, ObservableObject {
         }
         guard sent else {
             log("navi_send_failed action=\(info.action.rawValue) transport=\(videoTransport?.rawValue ?? "none") hu_started=\(!navigationStreaming.isEmpty)")
+            // v2.0.1：2.0.0 实测 navi_send_failed 153 次，全是车机没开导航订阅（hu_started=false），
+            // 导航声音根本发不出去。发不出去时每隔 5 秒重播一次「导航模块已开始」，
+            // 让车机重新订阅 turn-by-turn，下一轮就有通道可发。
+            if now() - lastNavigationAnnounceRetry >= 5 {
+                lastNavigationAnnounceRetry = now()
+                let retried: Bool
+                switch videoTransport {
+                case .wired: retried = wired?.retryNavigationAnnounce() ?? false
+                case .wireless: retried = server?.retryNavigationAnnounce() ?? false
+                case nil: retried = false
+                }
+                log("navi_announce_retry transport=\(videoTransport?.rawValue ?? "none") sent=\(retried)")
+            }
             return false
         }
         lastForwardedTurn = info
@@ -1944,6 +1968,10 @@ final class ProbeModel: NSObject, ObservableObject {
         logs.removeAll()
         log("log_cleared_by_user")
     }
+
+    /// v2.0.1：给后台断言这类外部组件留一个写日志的入口。
+    /// `log` 是 private，以前接不进来，2.0.0 日志里「后台断言」一条都没有、没法验证。
+    func note(_ line: String) { log(line) }
 
     private func log(_ line: String) {
         guard diagnosticPolicy.accepts(line, at: now()) else { return }

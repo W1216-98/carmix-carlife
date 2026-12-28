@@ -407,6 +407,10 @@ final class CarLifeServer: CarLifeSessionHost {
     func nudgeNavigationFocus() -> Bool {
         queue.sync { session?.nudgeNavigationFocus() ?? false }
     }
+    /// v2.0.1：车机没订阅导航时重播导航模块开始，给它一次重新订阅的机会。
+    func retryNavigationAnnounce() -> Bool {
+        queue.sync { session?.retryNavigationAnnounce() ?? false }
+    }
 
     func sendAssistantGuide(_ info: CarLifeAssistantGuideInfo) -> Bool {
         queue.sync { session?.sendAssistantGuide(info) ?? false }

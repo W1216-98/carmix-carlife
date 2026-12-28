@@ -357,6 +357,38 @@ final class CarPlayMediaSession {
         let streams = audio.map { $0.value.feedback(type: $0.key, ntp: timing.timestamp()) }
         return try PropertyListSerialization.data(fromPropertyList: ["streams": streams], format: .binary, options: 0)
     }
+    /// v2.0.1：对齐 OpenXPlay —— iPhone 发来的 TEARDOWN 只停它点名的音频流，
+    /// 画面流（110）、屏幕连接、解码器状态一律原地保留。
+    ///
+    /// 实测日志（2026-12-28 2.0.0）里，微信一发语音 iOS 就发一条 TEARDOWN，
+    /// 以前我们跟着把它当成整条会话结束（`onStopReason(.videoEnded)`），
+    /// 于是桥重建、画面黑一下、102 音乐流重来一遍，用户看到的就是「点图标黑屏」「语音后没声音」。
+    /// OpenXPlay 的做法是：声音输出停 10 秒再开（IsPlayingOutput NO→YES），会话从不拆。
+    /// 这里照它的思路做：只停音频，别的都不动。
+    func teardownHolding(_ body: Data) -> Bool {
+        guard !body.isEmpty,
+              let values = try? PropertyListSerialization.propertyList(from: body, format: nil) as? [String: Any],
+              let streams = values["streams"] as? [[String: Any]] else {
+            for type in Array(audio.keys) { stopAudio(type) }
+            onLog?("carplay_teardown_hold 收到空 TEARDOWN：只停音频，画面/解码器原地保留")
+            return false
+        }
+        var types: [Int] = []
+        for stream in streams {
+            guard let type = stream["type"] as? NSNumber else { continue }
+            types.append(type.intValue)
+            if type.intValue == 110 {
+                // 屏幕流是真被停了，这个必须跟着停；iPhone 重开会重新 SETUP 110，
+                // 我们已经把显示层和解码器保住了，回来时不用重建。
+                stopVideoSource()
+            } else {
+                stopAudio(type.intValue)
+            }
+        }
+        onLog?(CWL("carplay_teardown_hold 收到 TEARDOWN types={1}：画面保留，等 iPhone 重新 SETUP 复用解码器", [String(describing: types)]))
+        return false
+    }
+
     /// A stream-specific teardown must not terminate the other live streams.
     func teardown(_ body: Data) throws -> Bool {
         guard !body.isEmpty, let values = try PropertyListSerialization.propertyList(from: body, format: nil) as? [String: Any],

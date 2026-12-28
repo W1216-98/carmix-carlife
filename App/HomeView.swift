@@ -55,7 +55,13 @@ struct HomeView: View {
             } message: {
                 Text(alertText ?? "")
             }
-            .onAppear { route(store.target) }
+            .onAppear {
+                route(store.target)
+                // v2.0.1：把后台断言的日志接到引擎里，不然切后台到底有没有拿到任务票在日志里看不到。
+                #if os(iOS)
+                BackgroundAssertion.shared.onLog = { line in engine.note(line) }
+                #endif
+            }
             .onChange(of: store.target) { _, value in route(value) }
             .onChange(of: scenePhase) { _, phase in
                 switch phase {

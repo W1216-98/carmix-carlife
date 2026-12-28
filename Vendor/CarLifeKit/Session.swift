@@ -749,6 +749,17 @@ final class CarLifeSession {
         return true
     }
 
+    /// v2.0.1：车机没订阅导航（NAVI_NEXT_TURN_INFO 被拒）时，重播一次导航模块开始，
+    /// 让它重新订阅 turn-by-turn。只重播模块状态，不动路线、不动音频。
+    func retryNavigationAnnounce() -> Bool {
+        guard isActive, authenticated else { return false }
+        navigationAnnounced = false
+        navigationFocusNudged = false
+        announceNavigationIfNeeded()
+        diagnostic("navi_announce_retry sent=\(navigationAnnounced) reason=not_subscribed")
+        return navigationAnnounced
+    }
+
     private func announceNavigationStopped() {
         guard navigationAnnounced else { return }
         if navigationContentVisible, streamsTurnByTurn,
