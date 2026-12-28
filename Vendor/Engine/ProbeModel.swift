@@ -1487,6 +1487,13 @@ final class ProbeModel: NSObject, ObservableObject {
         } else {
             carPlay.suspendPreviewOnly()
         }
+        // v2.0.5：明确打一条「后台投屏音轨」，和 CarMode 日志同口径，
+        // 下次对比两边日志时一眼能看出我们后台到底有没有把投屏续住。
+        if carPlay.backgroundIsRunning {
+            log("后台投屏音轨已启动：画中画+静音音轨接手，CarPlay 会话与 CarLife 推送后台继续")
+        } else {
+            log("后台投屏音轨未启动：Session activation failed（后台保活没拿到音频会话）")
+        }
         log("local_preview_kept_alive background_keepalive=\(carPlay.backgroundIsRunning)")
     }
     /// CarPlay 首页车辆按钮：只停 CarLife 投屏，让车机回到自己的桌面；

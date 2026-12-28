@@ -98,7 +98,13 @@ final class BackgroundKeepAlive {
             if ticks % 30 == 0 { self.onLog?("background_health player_playing=\(self.player?.isPlaying == true)") }
         }
         watchdog = timer; timer.resume()
-        onLog?(CWL("后台保持已开启"))
+        // v2.0.5：对齐 CarMode 的「后台投屏音轨」。同一个东西，名字和日志都改成车机上能对上的。
+        #if os(iOS)
+        let route = AVAudioSession.sharedInstance().currentRoute.outputs.map { $0.portType.rawValue }.joined(separator: ", ")
+        onLog?(CWL("后台投屏音轨已启动 48 kHz 双声道静音 · route={1}", [route.isEmpty ? CWL("无") : route]))
+        #else
+        onLog?(CWL("后台投屏音轨已启动 48 kHz 双声道静音"))
+        #endif
         return true
     }
 
@@ -117,7 +123,7 @@ final class BackgroundKeepAlive {
         node = nil
         engine = nil
         CarPlayAudio.endMediaSession()
-        onLog?(CWL("后台保持已关闭"))
+        onLog?(CWL("后台投屏音轨已停止"))
     }
 
     private func revive(reason: String) {
@@ -132,7 +138,9 @@ final class BackgroundKeepAlive {
         }
         // Log the first few and then every 10th so a flapping session cannot flood the log.
         if restarts <= 5 || restarts % 20 == 0 {
-            onLog?(ok ? CWL("后台保持已恢复（{1}，第 {2} 次）", [String(describing: reason), String(describing: restarts)]) : CWL("后台保持恢复失败（{1}）", [String(describing: reason)]))
+            onLog?(ok
+                ? CWL("后台投屏音轨已恢复（{1}，第 {2} 次）", [String(describing: reason), String(describing: restarts)])
+                : CWL("后台投屏音轨恢复失败：Session activation failed（{1}）", [String(describing: reason)]))
         }
     }
 
