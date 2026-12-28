@@ -96,6 +96,10 @@ final class CarLifeUSBAudioBridge {
     /// 这是照 OpenXPlay 的做法（它语音时 IsPlayingOutput=NO、说完立刻 YES）。
     private var voiceHold = false
     private var lastVoiceAt: Double = 0
+    /// v2.0.3r7：这一轮让位里有没有真的收到过语音采样。
+    /// 2026-12-29 01:29:47 日志里 100 流反复 SETUP，麦克风又起不来，
+    /// 每 0.5 秒就 voice_hold on/off 抖 6 轮、补 6 次播放键，音乐被反复推。
+    private var voiceHeard = false
     private static let alertCap = 48_000 * 2
     /// 语音先攒够 3 块（约 64ms）再开口，把解码和网络的抖动吸收掉；语音停了自动复位。
     private var alertPrimed = false
@@ -230,13 +234,14 @@ final class CarLifeUSBAudioBridge {
                         // 微信语音这条流来了：进入原地保留，音乐让位。
                         if !self.voiceHold {
                             self.voiceHold = true
+                            self.voiceHeard = false
                             self.onLog?("voice_hold on 录音开始：音乐先停，录完自动继续播（102 流保留不重建）")
                         }
                         // v2.0.3r6（2026-12-29 日志定位）：只有「真的有声音的 100 包」才算还在说话。
                         // 上一版在这里无条件 lastVoiceAt = now，而微信录完之后 100 流会一直开着、
                         // 每秒送 50 个 3 字节 DTX 空帧，于是 voice_hold 永远不超时、音乐永远回不来
                         // （01:06:23 之后 102 一条解码都没有）。
-                        if Self.peak(data) > 260 { self.lastVoiceAt = nowUp }
+                        if Self.peak(data) > 260 { self.lastVoiceAt = nowUp; self.voiceHeard = true }
                     }
                     // 静音包不占时间轴：101 建流时 iOS 会连发一串 3 字节 Opus DTX 空帧
                     // （日志里 110 个），102 那边还有 6 字节 AAC 占位包，解出来峰值都是 0。
@@ -484,12 +489,17 @@ final class CarLifeUSBAudioBridge {
             ducking = false
             onLog?("audio_duck off gain=1.00（导航整段说完 1.2 秒，音乐抬回）")
         }
-        if voiceHold, now - lastVoiceAt > 0.5 {
-            // v2.0.3r2：录音结束后 0.5 秒（原来是 1.5 秒）就把音乐接回。
-            // iOS 有时不发 100 的 TEARDOWN，只停包，这一段就是录音期间那段无声的尾巴。
-            voiceHold = false
-            onLog?("voice_hold off 语音流 0.5 秒无真实声音，音乐立刻接回")
-            onVoiceEnded?()
+        if voiceHold {
+            // v2.0.3r7：0.5 秒太短。微信录完后 100 流还会继续开合几轮，
+            // 2.0.3 日志里就是这样 0.5 秒一断、音乐反复推。
+            // 真说过话的，给 3 秒句间停顿；一次都没收到真实采样的（麦克风没起来），0.8 秒就放开。
+            let limit = voiceHeard ? 3.0 : 0.8
+            if now - lastVoiceAt > limit {
+                voiceHold = false
+                voiceHeard = false
+                onLog?("voice_hold off 语音流 \(String(format: "%.1f", limit)) 秒无真实声音，音乐接回")
+                onVoiceEnded?()
+            }
         }
         if outQueue.isEmpty, alertCursor >= 0 || voiceHold, now - lastMediaAt > 0.25 {
             let blockFrames = Int64(CarLifePCMAccumulator.packetFrames)
