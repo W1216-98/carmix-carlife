@@ -2,6 +2,7 @@
 import Foundation
 import UIKit
 import SwiftUI
+import AVFoundation
 #if os(iOS)
 import AVFAudio
 #endif
@@ -436,6 +437,31 @@ final class LocalCarPlaySource: ObservableObject {
         onLog?("local_preview_suspended background_keepalive=\(backgroundIsRunning) bridge=kept")
     }
     func press(_ control: CarPlayControl) { receiver.press(control) }
+
+    // MARK: - 画中画（用户 2026-12-28 要求）
+    private var pipHost: PictureInPictureHost?
+
+    var pictureInPictureActive: Bool { pipHost?.isActive ?? false }
+
+    /// 切后台/点桌面图标时先试着进画中画：进了就是系统替我们保着这一路视频，
+    /// 会话、CarLife 推送、音乐导航都留在后台继续跑，回到前台不用重建。
+    /// 返回 false 说明这台设备不支持（或层还没帧），调用方才退回去暂停预览。
+    @discardableResult
+    func startPictureInPicture() -> Bool {
+        guard isActive else { return false }
+        if pipHost == nil {
+            let host = PictureInPictureHost(layer: surface.pictureInPictureLayer)
+            host.onLog = { [weak self] line in self?.onLog?(line) }
+            pipHost = host
+        }
+        let ok = pipHost?.start() ?? false
+        onLog?("pip_request ok=\(ok ? 1 : 0) frames=\(frames)")
+        return ok
+    }
+
+    func stopPictureInPicture() {
+        pipHost?.stop()
+    }
 
     /// 车机侧外观：true 夜间、false 白天。不传就是让 iPhone 自己跟随系统。
     func applyNightMode(_ night: Bool) {

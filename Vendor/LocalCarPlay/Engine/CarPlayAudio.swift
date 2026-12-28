@@ -608,20 +608,37 @@ private final class NativeMicrophone {
             // 静音保活播放器一起停了 —— 实测日志紧接着就是「后台保持恢复失败（音频路由变化）」
             // 「后台保持恢复失败（后台音频维护）」，用户报「退到后台 3 秒就断连」。
             // 保活靠的就是这个会话一直活着，所以任何时候都不许 deactivate，只切类别。
+            // v2.0.3r2（用户 2026-12-28 拍板：录音时音乐让出、录完立刻接回）：
+            // 会话处于「激活 + playback」时直接 setCategory(.playAndRecord) 一定被 iOS 拒，
+            // 报 560557684（'!act'，含义就是“会话还激活着，不能改类别”）——1.9.x 日志里反复撞的就是这条。
+            // 唯一可行顺序：先 setActive(false) 让出 → setCategory → 再 setActive(true)。
+            // 让出这一刻音乐本来就要停（用户要求），所以这里不再是副作用。
             var categoryOK = false
-            for attempt in 1...3 {
-                do {
-                    try session.setCategory(.playAndRecord, mode: .default,
-                                            options: [.defaultToSpeaker, .mixWithOthers, .allowBluetooth])
-                    categoryOK = true
-                    break
-                } catch {
-                    onLog?(CWL("麦克风会话类别设置失败（第 {1} 次）：{2}", [String(attempt), String(describing: error.localizedDescription)]))
-                    if attempt < 3 { Thread.sleep(forTimeInterval: 0.1) }
+            do {
+                try session.setCategory(.playAndRecord, mode: .default,
+                                        options: [.defaultToSpeaker, .mixWithOthers, .allowBluetooth])
+                categoryOK = true
+            } catch {
+                onLog?(CWL("麦克风会话类别被拒：{1}", [String(describing: error.localizedDescription)]))
+                session.setActive(false, options: [])
+                Thread.sleep(forTimeInterval: 0.12)
+                for attempt in 1...3 {
+                    do {
+                        try session.setCategory(.playAndRecord, mode: .default,
+                                                options: [.defaultToSpeaker, .mixWithOthers, .allowBluetooth])
+                        categoryOK = true
+                        onLog?(CWL("音乐已让出，会话切到 playAndRecord（第 {1} 次）", [String(attempt)]))
+                        break
+                    } catch {
+                        onLog?(CWL("让出后切 playAndRecord 仍失败（第 {1} 次）：{2}", [String(attempt), String(describing: error.localizedDescription)]))
+                        if attempt < 3 { Thread.sleep(forTimeInterval: 0.2) }
+                    }
                 }
             }
             if !categoryOK {
                 // 兜底：不带 mixWithOthers，至少把麦克风拉起来，宁可短暂打断音乐也别让微信没声音。
+                session.setActive(false, options: [])
+                Thread.sleep(forTimeInterval: 0.1)
                 do {
                     try session.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker])
                     categoryOK = true

@@ -1476,7 +1476,14 @@ final class ProbeModel: NSObject, ObservableObject {
         guard isRunning else { carPlay.suspendLocalPreview(); return }
         if !backgroundEnabled { backgroundEnabled = true }
         carPlay.setBackgroundEnabled(true)
-        carPlay.suspendPreviewOnly()
+        // v2.0.3r2：先进画中画。进了画中画，系统替我们保着这一路视频，
+        // CarPlay 会话、CarLife 推送、音乐导航都在后台继续跑；回到前台不用重连、不用重建。
+        // 只有设备不支持/帧还没进层时才退回原来的「暂停手机预览」。
+        if carPlay.startPictureInPicture() {
+            log("pip_kept_alive 画中画接手后台渲染，手机预览不暂停")
+        } else {
+            carPlay.suspendPreviewOnly()
+        }
         log("local_preview_kept_alive background_keepalive=\(carPlay.backgroundIsRunning)")
     }
     /// CarPlay 首页车辆按钮：只停 CarLife 投屏，让车机回到自己的桌面；

@@ -61,6 +61,12 @@ struct HomeView: View {
                 #if os(iOS)
                 BackgroundAssertion.shared.onLog = { line in engine.note(line) }
                 #endif
+                // 日志里打上版本和这一版的关键开关，下次看日志能直接对上号。
+                #if os(iOS)
+                let v = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?"
+                let b = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"
+                engine.note("app_version=\(v) build=\(b) voice=mic_uplink pip=1")
+                #endif
             }
             .onChange(of: store.target) { _, value in route(value) }
             .onChange(of: scenePhase) { _, phase in
@@ -76,6 +82,8 @@ struct HomeView: View {
                     #if os(iOS)
                     BackgroundAssertion.shared.stop()
                     #endif
+                    // 回到前台：先关画中画，画面回到本机窗口，再走原来的恢复逻辑。
+                    engine.carPlay.stopPictureInPicture()
                     engine.prepare()
                 default:
                     break

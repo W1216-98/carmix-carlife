@@ -474,9 +474,11 @@ final class CarLifeUSBAudioBridge {
         // 那等于把 298ms 的预垫砍成 21ms，导航头几个字必然被输出时钟追上、断断续续。
         // v1.9.1：改成发静音块把时钟往前推，语音游标一个字都不动，
         // 到点由 mixAlert 按绝对帧位置叠进来，预垫完整保留。
-        if voiceHold, now - lastVoiceAt > 1.5 {
+        if voiceHold, now - lastVoiceAt > 0.5 {
+            // v2.0.3r2：录音结束后 0.5 秒（原来是 1.5 秒）就把音乐接回。
+            // iOS 有时不发 100 的 TEARDOWN，只停包，这一段就是录音期间那段无声的尾巴。
             voiceHold = false
-            onLog?("voice_hold off 语音流超时 1.5 秒，音乐继续播")
+            onLog?("voice_hold off 语音流 0.5 秒无包，音乐立刻接回")
         }
         if outQueue.isEmpty, alertCursor >= 0 || voiceHold, now - lastMediaAt > 0.25 {
             let blockFrames = Int64(CarLifePCMAccumulator.packetFrames)

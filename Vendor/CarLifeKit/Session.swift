@@ -795,12 +795,12 @@ final class CarLifeSession {
     /// so a cluster never shows guidance the head unit did not ask for.
     func sendNextTurn(_ info: CarLifeNextTurnInfo) -> Bool {
         guard isActive, authenticated else { diagnostic("navi_refused reason=session_not_authenticated"); return false }
-        guard streamsTurnByTurn else {
-            if !reportedUnsubscribedNextTurn {
-                reportedUnsubscribedNextTurn = true
-                diagnostic("navi_refused reason=not_subscribed streaming=\(streamingModules.count)")
-            }
-            return false
+        if !streamsTurnByTurn, !reportedUnsubscribedNextTurn {
+            // v2.0.3r2：实测 OPPO 车机版 CarLife 一次都不订阅 turn-by-turn（navi_subscribe=0），
+            // 原来这里直接 return false，导航一个字都发不出去（日志 navi_send_failed 389 次）。
+            // 改为照发：车机愿意收就显示，不愿意收也不比现在更差，至少通道上真的有包。
+            reportedUnsubscribedNextTurn = true
+            diagnostic("navi_send_unsubscribed 车机未订阅，仍按通道照发 streaming=\(streamingModules.count)")
         }
         let payload = info.encoded()
         let accepted = send(1, 65584, payload)
