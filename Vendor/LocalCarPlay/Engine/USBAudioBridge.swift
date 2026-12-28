@@ -222,7 +222,8 @@ final class CarLifeUSBAudioBridge {
                     // 听感就是「音乐在导航里忽大忽小」。现在先续期，再决定要不要入队。
                     // 句内换气停顿也要继续压着，所以留一个短续期；
                     // 真正「说完就恢复」交给语音流关闭那一刻（见 endOnQueue），不再靠长计时兜。
-                    self.alertUntil = nowUp + 0.35
+                    // v2.0.3r4：句间换气不抬起音乐（原来 0.35 秒），整段播报期间保持压低。
+                    self.alertUntil = nowUp + 1.2
                     if descriptor.type == 100 {
                         // 微信语音这条流来了：进入原地保留，音乐让位。
                         if !self.voiceHold {
@@ -461,19 +462,22 @@ final class CarLifeUSBAudioBridge {
             alertPrimed = false
             alertCursor = -1
             alertClockStart = nil
-            // v1.9.1：导航这一句播完了，把它那一路解码流连同插值/增益状态一起释放，
-            // 下一句重新建（CarMode 就是「一播一建」）。微信语音那条 100 是常驻流，不在这里动。
-            let stale = streams.filter { $0.value.descriptor.type == 101 }.map(\.key)
-            if !stale.isEmpty {
-                for id in stale { streams.removeValue(forKey: id) }
-                onLog?("usb_alert_stream_released count=\(stale.count) 导航播完释放解码流")
-            }
+            // v2.0.3r4（用户 2026-12-29 拍板）：导航解码流不再逐句释放。
+            // 旧日志 14 秒里出现 36 次 usb_alert_stream_released，每句导航都把 101 的
+            // 解码器连同插值/增益状态扔掉、下一句再重建再预垫，句首句尾各切一刀，
+            // 听感就是「一个字一顿」。101 流本身是常驻的，解码器留着即可。
         }
         // 音乐没在播（或还没起播）时，语音不能干等着，但也绝不能再像以前那样
         // 把语音队首直接抠出来发、还把游标改成「当前位置 + 1 块」——
         // 那等于把 298ms 的预垫砍成 21ms，导航头几个字必然被输出时钟追上、断断续续。
         // v1.9.1：改成发静音块把时钟往前推，语音游标一个字都不动，
         // 到点由 mixAlert 按绝对帧位置叠进来，预垫完整保留。
+        // v2.0.3r4：整段导航说完、缓冲空了、且过了 1.2 秒，才把音乐抬回原音量。
+        // 以前是 101 流一结束就立刻 unduck，句尾会突然一冲，听起来忽大忽小。
+        if ducking, !voiceHold, now > alertUntil, alertBuf.isEmpty, alertCursor < 0 {
+            ducking = false
+            onLog?("audio_duck off gain=1.00（导航整段说完 1.2 秒，音乐抬回）")
+        }
         if voiceHold, now - lastVoiceAt > 0.5 {
             // v2.0.3r2：录音结束后 0.5 秒（原来是 1.5 秒）就把音乐接回。
             // iOS 有时不发 100 的 TEARDOWN，只停包，这一段就是录音期间那段无声的尾巴。
@@ -591,11 +595,15 @@ final class CarLifeUSBAudioBridge {
                $0.descriptor.type == 101 || $0.descriptor.type == 100
                    || $0.descriptor.audioType.contains("alert") || $0.descriptor.audioType.contains("speech")
            }) {
-            alertUntil = 0
-            if ducking {
-                ducking = false
-                onLog?("audio_duck off gain=1.00（语音流已收，音乐立刻恢复）")
+            if endedType == 100 {
+                // 微信语音这条流收了：音乐立刻放回来，用户说完就要能听到。
+                alertUntil = 0
+                if ducking {
+                    ducking = false
+                    onLog?("audio_duck off gain=1.00（语音流已收，音乐立刻恢复）")
+                }
             }
+            // 101 导航不在这里抬起：交给 pump，整段说完满 1.2 秒才恢复，句间保持压低。
         }
         if voiceHold, !streams.values.contains(where: { $0.descriptor.type == 100 }) {
             voiceHold = false
