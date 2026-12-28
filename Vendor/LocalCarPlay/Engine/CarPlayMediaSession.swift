@@ -367,7 +367,8 @@ final class CarPlayMediaSession {
     /// 这里照它的思路做：只停音频，别的都不动。
     func teardownHolding(_ body: Data) -> Bool {
         guard !body.isEmpty,
-              let values = try? PropertyListSerialization.propertyList(from: body, format: nil) as? [String: Any],
+              let parsed = try? PropertyListSerialization.propertyList(from: body, format: nil),
+              let values = parsed as? [String: Any],
               let streams = values["streams"] as? [[String: Any]] else {
             for type in Array(audio.keys) { stopAudio(type) }
             onLog?("carplay_teardown_hold 收到空 TEARDOWN：只停音频，画面/解码器原地保留")

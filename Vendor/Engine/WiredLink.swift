@@ -429,6 +429,10 @@ final class CarLifeWiredLink: NSObject, StreamDelegate, CarLifeSessionHost {
     func nudgeNavigationFocus() -> Bool {
         worker.value { self.carlife?.nudgeNavigationFocus() ?? false } ?? false
     }
+    /// v2.0.1：车机没订阅导航时重播导航模块开始，给它一次重新订阅的机会。
+    func retryNavigationAnnounce() -> Bool {
+        worker.value { self.carlife?.retryNavigationAnnounce() ?? false } ?? false
+    }
     func sendPCM(_ lane: CarLifeAudioLane, data: Data?, timestamp: UInt32 = 0) {
         guard audioRoute.usesCarLifeAudio else { return }
         if let data {
