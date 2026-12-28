@@ -1215,10 +1215,12 @@ struct PCMInfoView: View {
     @AppStorage("carmix.volume.nav") private var navVolume = 100.0
     var body: some View {
         Form {
-            Section("CarLife 声音格式（协议写死的）") {
+            Section {
                 LabeledContent("采样", value: "PCM 16-bit 48 kHz 立体声")
                 LabeledContent("固定码率", value: "1536 kbps")
                 LabeledContent("每包", value: "1024 帧 · 4096 字节")
+            } header: {
+                Text("CarLife 声音格式（协议写死的）")
             } footer: {
                 Text("整条 CarLife 只有一条音轨道，音乐、导航、微信语音都混在这一路上送。所以分类音量里只有音乐和导航两根能单独调，其余四类没法分开。")
             }
