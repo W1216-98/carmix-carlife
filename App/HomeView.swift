@@ -1,416 +1,135 @@
 import SwiftUI
+import Combine
 
+/// CarMix 直连：打开就是全屏 CarPlay 画面（对标 OpenXPlay）。
+/// 不连车、不装车机端 App：iPhone 自己接收 CarPlay，画面在本机全屏显示，
+/// 同时在同一局域网的浏览器里看同一块画面，点画面能反控（H264Surface 自带触摸链路）。
 struct HomeView: View {
     @EnvironmentObject private var engine: ProbeModel
-    @EnvironmentObject private var store: OutputStore
     @ObservedObject private var cast = BrowserCast.shared
-    @Environment(\.scenePhase) private var scenePhase
-    @AppStorage("carmix.pip.onLeave") private var pipOnLeave = true
-    @AppStorage("carmix.carplay.corner") private var cornerStyle = "圆角"
-    @AppStorage("carmix.browser.port") private var browserPort = 8080
 
-    @State private var showSettings = false
-    @State private var showLogs = false
-    @State private var showOutputs = false
-    @State private var showMirror = false
-    @State private var alertText: String?
-    /// 开关点下去到真正连上之间有个空档，用它撑住开关，不然会自己弹回去。
-    @State private var connecting = false
+    @State private var started = false
+    @State private var barHidden = false
+    @State private var hint = "正在启动…"
 
-    private var isLocal: Bool { store.target == .local }
-    private var running: Bool {
-        if store.target == .browser { return engine.carPlay.isActive && cast.isRunning }
-        return isLocal ? engine.carPlay.isActive : engine.isRunning
-    }
+    private var surface: H264Surface { engine.carPlay.surface }
 
     var body: some View {
-        NavigationStack {
-            VStack(spacing: 14) {
-                statusCard
-                outputRow
-                previewCard
-                touchHint
-                controlBar
-                Spacer(minLength: 0)
-            }
-            .padding(.horizontal, 16)
-            .padding(.top, 8)
-            .background(Color(uiColor: .systemGroupedBackground))
-            .navigationTitle("CarMix-互联")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    Button { showLogs = true } label: { Image(systemName: "doc.text.magnifyingglass") }
-                }
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button { showSettings = true } label: { Image(systemName: "gearshape") }
-                }
-            }
-            .sheet(isPresented: $showSettings) { SettingsView() }
-            .sheet(isPresented: $showLogs) { LogView() }
-            .sheet(isPresented: $showOutputs) { OutputPickerView() }
-            .fullScreenCover(isPresented: $showMirror) { MirrorView() }
-            .alert("提示", isPresented: Binding(get: { alertText != nil }, set: { if !$0 { alertText = nil } })) {
-                Button("知道了", role: .cancel) { alertText = nil }
-            } message: {
-                Text(alertText ?? "")
-            }
-            .onAppear {
-                route(store.target)
-                // v2.0.1：把后台断言的日志接到引擎里，不然切后台到底有没有拿到任务票在日志里看不到。
-                #if os(iOS)
-                BackgroundAssertion.shared.onLog = { line in engine.note(line) }
-                #endif
-                // 日志里打上版本和这一版的关键开关，下次看日志能直接对上号。
-                #if os(iOS)
-                let v = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?"
-                let b = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"
-                engine.note("app_version=\(v) build=\(b) voice=mic_uplink pip=1")
-                #endif
-            }
-            .onChange(of: store.target) { _, value in route(value) }
-            .onChange(of: scenePhase) { _, phase in
-                switch phase {
-                case .background:
-                    // v2.0.0：切后台先给自己要一张后台任务票（学 OpenXPlay 的 background assertion），
-                    // 再进原来的保活逻辑。
-                    #if os(iOS)
-                    BackgroundAssertion.shared.start(reason: "切后台")
-                    #endif
-                    if pipOnLeave { engine.backgroundedKeepingStream() } else { engine.backgrounded() }
-                case .active:
-                    #if os(iOS)
-                    BackgroundAssertion.shared.stop()
-                    #endif
-                    // 回到前台：先关画中画，画面回到本机窗口，再走原来的恢复逻辑。
-                    engine.carPlay.stopPictureInPicture()
-                    engine.prepare()
-                default:
-                    break
-                }
+        ZStack(alignment: .topLeading) {
+            Color.black.ignoresSafeArea()
+            CarPlaySurfaceView(surface: surface)
+                .ignoresSafeArea()
+
+            if !barHidden {
+                overlay
+                    .padding(.horizontal, 14)
+                    .padding(.top, 8)
+                    .transition(.opacity)
             }
         }
+        .statusBarHidden(true)
+        .persistentSystemOverlays(.hidden)
+        .onAppear(perform: boot)
+        .onReceive(Timer.publish(every: 1, on: .main, in: .common).autoconnect()) { _ in tick() }
     }
 
-    private var statusLine: String {
-        if store.target == .browser {
-            return cast.isRunning ? "浏览器输出已开启" : "浏览器输出未启动"
-        }
-        if isLocal { return engine.carPlay.isActive ? "本机屏幕运行中" : "本机屏幕未启动" }
-        return engine.statusTitle
-    }
+    // MARK: - 浮层
 
-    // MARK: - 状态
-
-    private var statusCard: some View {
-        VStack(alignment: .leading, spacing: 10) {
+    private var overlay: some View {
+        VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 8) {
                 Circle()
-                    .fill(running ? Color.green : Color.secondary.opacity(0.4))
-                    .frame(width: 9, height: 9)
-                Text(statusLine)
-                    .font(.headline)
-                Spacer()
-                Text(store.target.title)
-                    .font(.footnote.weight(.medium))
-                    .foregroundStyle(.secondary)
-                Button {
-                    refreshStatus()
-                } label: {
-                    Image(systemName: "arrow.clockwise")
-                        .font(.footnote.weight(.semibold))
-                }
-                .buttonStyle(.plain)
-                .foregroundStyle(.secondary)
-                .accessibilityLabel("刷新启动状态")
-            }
-            Text(engine.phaseTitle)
-                .font(.footnote)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-            HStack(spacing: 18) {
-                infoPair("本机地址", engine.localAddress.isEmpty
-                         ? (engine.phoneActsAsHotspot ? "热点未接入" : "未连接 Wi-Fi")
-                         : engine.localAddress)
-                infoPair("网关", engine.gatewayAddress.isEmpty ? "—" : engine.gatewayAddress)
-            }
-            if store.target == .browser {
-                HStack(spacing: 6) {
-                    Image(systemName: "safari").font(.caption)
-                    Text(cast.addressHint)
-                        .font(.caption.monospaced())
-                        .textSelection(.enabled)
-                }
-                .foregroundStyle(.secondary)
-            }
-            if !engine.hotspotStatus.isEmpty {
-                Text(engine.hotspotStatus)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            Toggle(isOn: $engine.keepPhonePreview) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("手机同时显示画面").font(.subheadline.weight(.medium))
-                    Text("投给车机时手机也实时显示，不停格；关掉更省电")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-            }
-            .tint(.accentColor)
-            if engine.carPlay.isActive && !engine.carPlay.isReady {
-                Button {
-                    engine.carPlay.stop()
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
-                        engine.startLocalCarPlay()
-                    }
-                } label: {
-                    Label("本机 CarPlay 卡住了？点这里重启", systemImage: "arrow.clockwise")
-                        .font(.footnote.weight(.medium))
-                }
-                .buttonStyle(.bordered)
-            }
-        }
-        .padding(16)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-    }
-
-    private var connectionHint: String {
-        if connecting && !running { return "正在连接…" }
-        if running { return "已连接，关掉这个开关就断开" }
-        if engine.returnedToCarUI { return "已返回 Android 桌面 · 打开开关接回画面" }
-        return store.target.isReady ? "打开就开始连接" : "先切一个可用的输出"
-    }
-
-    private func refreshStatus() {
-        engine.refreshNetwork()
-        // 卡在「已激活但没画面」时，刷新这一下顺手把它重启，比来回开关更省事。
-        if engine.carPlay.isActive && !engine.carPlay.isReady {
-            engine.carPlay.stop()
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
-                engine.startLocalCarPlay()
-            }
-            alertText = "资源已重新启动，看两秒后状态是否变成运行中"
-        }
-    }
-
-    private func infoPair(_ title: String, _ value: String) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text(title).font(.caption2).foregroundStyle(.secondary)
-            Text(value).font(.footnote.monospacedDigit())
-        }
-    }
-
-    // MARK: - 当前输出
-
-    private var outputRow: some View {
-        Button { showOutputs = true } label: {
-            HStack(spacing: 12) {
-                Image(systemName: store.target.symbol)
-                    .font(.system(size: 17, weight: .semibold))
+                    .fill(engine.carPlay.frames > 0 ? Color.green : Color.orange)
+                    .frame(width: 8, height: 8)
+                Text(title)
+                    .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(.white)
-                    .frame(width: 34, height: 34)
-                    .background(Color.accentColor, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("当前输出").font(.subheadline.weight(.semibold))
-                    Text(store.target.subtitle).font(.caption).foregroundStyle(.secondary)
-                        .lineLimit(2).multilineTextAlignment(.leading)
+                Spacer(minLength: 8)
+                Button {
+                    withAnimation { barHidden = true }
+                } label: {
+                    Text("隐藏")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(Color.white.opacity(0.18), in: Capsule())
                 }
-                Spacer()
-                Text(store.target.title).font(.footnote).foregroundStyle(.secondary)
-                Image(systemName: "chevron.right").font(.footnote.weight(.semibold)).foregroundStyle(.tertiary)
             }
-            .padding(14)
-            .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-        }
-        .buttonStyle(.plain)
-    }
-
-    // MARK: - 画面
-
-    private var previewRadius: CGFloat { cornerStyle == "圆角" ? 18 : 4 }
-
-    private var previewCard: some View {
-        ZStack {
-            RoundedRectangle(cornerRadius: previewRadius, style: .continuous)
-                .fill(Color.black)
-            if engine.carPlay.isActive && engine.carPlay.frames > 0 {
-                CarPlaySurfaceView(surface: engine.carPlay.surface)
-                    .clipShape(RoundedRectangle(cornerRadius: previewRadius, style: .continuous))
-            } else {
-                VStack(spacing: 8) {
-                    Image(systemName: "car.side")
-                        .font(.system(size: 30, weight: .light))
-                        .foregroundStyle(.white.opacity(0.6))
-                    Text(isLocal ? "点下面「开始」显示本机 CarPlay 画面" : "画面会跟随 \(store.target.title) 输出")
-                        .font(.footnote)
-                        .foregroundStyle(.white.opacity(0.65))
-                        .multilineTextAlignment(.center)
+            Text(detail)
+                .font(.system(size: 11))
+                .foregroundStyle(.white.opacity(0.75))
+                .lineLimit(2)
+            HStack(spacing: 10) {
+                Button(action: toggle) {
+                    Text(engine.carPlay.isActive ? "停止接收" : "开始接收")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(Color.white.opacity(0.2), in: Capsule())
                 }
-                .padding(24)
+                if cast.isRunning {
+                    Text(cast.addressHint)
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(.white.opacity(0.9))
+                }
             }
         }
-        .frame(height: 216)
-        .overlay(alignment: .bottomTrailing) {
-            if engine.carPlay.frames > 0 {
-                Button { showMirror = true } label: {
-                    Label("全屏", systemImage: "arrow.up.left.and.arrow.down.right")
-                        .font(.caption.weight(.semibold))
-                        .padding(.horizontal, 10).padding(.vertical, 6)
-                        .background(.ultraThinMaterial, in: Capsule())
-                }
-                .padding(10)
-            }
-        }
-        .overlay(alignment: .topLeading) {
-            // CarMix 加的：点视频里的车辆图标经常判不准，这里给一个确定能点的入口。
-            if engine.carPlay.frames > 0 && isLocal {
-                Button { engine.returnToCarUI() } label: {
-                    Label("回桌面", systemImage: "chevron.left")
-                        .font(.caption.weight(.semibold))
-                        .padding(.horizontal, 10).padding(.vertical, 6)
-                        .background(.ultraThinMaterial, in: Capsule())
-                }
-                .padding(10)
-            }
-        }
-        .overlay(alignment: .topTrailing) {
-            if engine.carPlay.frames > 0 {
-                Text("\(engine.carPlay.frames) 帧")
-                    .font(.caption2.monospacedDigit())
-                    .padding(.horizontal, 8).padding(.vertical, 4)
-                    .background(.ultraThinMaterial, in: Capsule())
-                    .padding(10)
-            }
+        .padding(12)
+        .background(.black.opacity(0.55), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .onTapGesture(count: 2) {
+            withAnimation { barHidden.toggle() }
         }
     }
 
-    private var touchHint: some View {
-        HStack(spacing: 6) {
-            Image(systemName: "hand.tap")
-                .font(.caption)
-            Text(engine.carPlay.frames > 0 ? "直接在画面上点、滑，就是操作车机（触控会回传给 CarPlay）。" : "画面出来后，可以在这一块上直接点按、滑动，等于在车机上操作。")
-                .font(.caption)
-                .fixedSize(horizontal: false, vertical: true)
-        }
-        .foregroundStyle(.secondary)
-        .frame(maxWidth: .infinity, alignment: .leading)
+    private var title: String {
+        if engine.carPlay.frames > 0 { return "画面已到达 · \(engine.carPlay.frames) 帧" }
+        if engine.carPlay.isActive { return "已启动，等待 iPhone 投画面" }
+        return "未启动"
     }
 
-    // MARK: - 控制
+    private var detail: String {
+        if !engine.carPlay.status.isEmpty { return engine.carPlay.status }
+        return hint
+    }
 
-    private var controlBar: some View {
-        VStack(spacing: 10) {
-            // 用户要求：这里不再是一个按钮，改成开关，避免反复点重复触发。
-            Toggle(isOn: Binding(get: { running || connecting }, set: { want in
-                if want == (running || connecting) { return }
-                connecting = want
-                toggle()
-            })) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(store.target.isReady ? "连接" : "连接（该输出还没接通）")
-                        .font(.headline)
-                    Text(connectionHint)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-            }
-            .tint(running ? .green : .accentColor)
-            .padding(16)
-            .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-            .onChange(of: running) { _, _ in connecting = false }
-            if !store.target.isReady {
-                Text("\(store.target.title) 输出还在接入中，当前版本请先用本机投屏或有线／无线 CarLife。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-            }
+    // MARK: - 动作
+
+    private func boot() {
+        guard !started else { return }
+        started = true
+        engine.refreshNetwork()
+        startReceiver()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 8) {
+            withAnimation { barHidden = true }
         }
+    }
+
+    private func startReceiver() {
+        guard !engine.carPlay.isActive else { return }
+        // 声音路由先设好再起画面，否则本机 CarPlay 会话可能握不上、一帧都不出。
+        engine.carPlay.audioRoute = engine.effectiveAudioRoute
+        engine.carPlay.start(ssid: engine.hotspotSSID,
+                             password: engine.hotspotPassword,
+                             channel: UInt8(engine.sourceChannel) ?? 36,
+                             backgroundEnabled: true)
+        hint = "本机全屏显示；同一 Wi-Fi 打开下面地址可在浏览器看同一画面"
     }
 
     private func toggle() {
-        guard store.target.isReady else {
-            alertText = "\(store.target.title) 还没接通，下一版接入后会出现在这里。"
-            return
-        }
-        if isLocal || store.target == .browser {
-            if engine.carPlay.isActive {
-                BrowserCast.shared.stop()
-                BrowserCast.shared.stateProvider = nil
-                engine.carPlay.stop()
-            } else {
-                // 声音路由必须先设好再起画面，否则本机 CarPlay 会话可能握不上、一帧都不出。
-                engine.carPlay.audioRoute = engine.effectiveAudioRoute
-                engine.carPlay.start(ssid: engine.hotspotSSID, password: engine.hotspotPassword,
-                                 channel: UInt8(engine.sourceChannel) ?? 36, backgroundEnabled: true)
-                if store.target == .browser {
-                    engine.refreshNetwork()
-                    // 等本机画面真的出帧再开 8080，不然网页只能一直转「重连中」。
-                    waitForPictureThenCast(attempt: 0)
-                }
-            }
-            return
-        }
-        if engine.returnedToCarUI {
-            // 车辆按钮回的是车机桌面，CarPlay 一直连着，这里只把画面重新推回去。
-            engine.resumeProjection()
-            return
-        }
-        if engine.isRunning {
-            // 用 stopByUser 而不是 stop：只有用户主动停才算"别再自动恢复"，
-            // 掉线自救走的是 stop()，不会被这里连带清掉恢复标记。
-            engine.stopByUser()
-            engine.stopLocalCarPlay()
-            return
-        }
-        // 这一步必须走 startProjection：它会先起本机 CarPlay，等画面就绪再自动接上 CarLife。
-        // 直接调 start() 会因为本机画面还没就绪被拦下来，表现就是「点了没反应」。
-        let profile = engine.hotspotSSID.trimmingCharacters(in: .whitespacesAndNewlines)
-        if profile.isEmpty {
-            if store.target == .wired {
-                engine.hotspotSSID = "CarLife"
-                _ = engine.saveWiFiProfile()
-                engine.startProjection()
-            } else {
-                alertText = "先去「设置 → Wi-Fi 预设」存一下车机热点名和密码（无线必须），再回来点开始。"
-            }
-            return
-        }
-        engine.startProjection()
-    }
-
-    /// 浏览器输出：本机画面出帧后才启动网页服务；30 秒还没画面就明确报错，不假装开启。
-    private func waitForPictureThenCast(attempt: Int) {
-        guard store.target == .browser else { return }
-        if engine.carPlay.isReady && engine.carPlay.frames > 0 {
-            BrowserCast.shared.stateProvider = { [weak engine] in
-                guard let engine else { return [:] }
-                return [
-                    "ready": engine.carPlay.isReady,
-                    "frames": engine.carPlay.frames,
-                    "status": engine.carPlay.status.isEmpty ? engine.statusTitle : engine.carPlay.status
-                ]
-            }
-            BrowserCast.shared.start(surface: engine.carPlay.surface, port: UInt16(max(1024, min(65535, browserPort))))
-            return
-        }
-        guard attempt < 60 else {
-            alertText = "本机 CarPlay 30 秒内没出画面，网页才开不起来。先回「手机镜像」确认画面能出来，再来开浏览器输出。"
-            return
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
-            waitForPictureThenCast(attempt: attempt + 1)
+        if engine.carPlay.isActive {
+            cast.stop()
+            engine.carPlay.stop()
+        } else {
+            startReceiver()
         }
     }
 
-    private func route(_ target: OutputTarget) {
-        switch target {
-        case .wired: engine.selectMode(.wired)
-        case .wireless: engine.selectMode(.wireless)
-        default: break
+    /// 真的有帧了再开 8080，不然网页只能一直转“重连中”。
+    private func tick() {
+        if engine.carPlay.frames > 0, !cast.isRunning {
+            cast.start(surface: surface, port: 8080)
         }
-        engine.refreshNetwork()
     }
 }
-

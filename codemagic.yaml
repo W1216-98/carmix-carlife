@@ -27,3 +27,34 @@ workflows:
           cd .. && shasum -a 256 *.ipa
     artifacts:
       - CarMix-互联_v*_unsigned.ipa
+
+  direct-ipa:
+    name: CarMix 直连 未签名 IPA
+    instance_type: mac_mini_m2
+    max_build_duration: 45
+    environment:
+      xcode: latest
+      vars:
+        MARKETING_VERSION: "0.2.0"
+        CURRENT_PROJECT_VERSION: "2"
+        BUNDLE_ID: "com.carmix.direct"
+    scripts:
+      - name: 生成 Xcode 工程
+        script: |
+          python3 scripts/make_xcodeproj.py
+      - name: 编译未签名 IPA
+        script: |
+          set -e
+          xcodebuild -project CarMixCarLife.xcodeproj -scheme CarMixCarLife \
+            -configuration Release -sdk iphoneos -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            MARKETING_VERSION="$MARKETING_VERSION" CURRENT_PROJECT_VERSION="$CURRENT_PROJECT_VERSION" \
+            PRODUCT_BUNDLE_IDENTIFIER="$BUNDLE_ID" \
+            build
+          APP=build/Build/Products/Release-iphoneos/CarMixCarLife.app
+          rm -rf out && mkdir -p out/Payload
+          cp -R "$APP" out/Payload/
+          cd out && zip -qry "../CarMix-直连_v${MARKETING_VERSION}_unsigned.ipa" Payload
+          cd .. && shasum -a 256 *.ipa
+    artifacts:
+      - CarMix-直连_v*_unsigned.ipa
