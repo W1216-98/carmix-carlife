@@ -100,6 +100,13 @@ final class CarLifeUSBAudioBridge {
     /// 2026-12-29 01:29:47 日志里 100 流反复 SETUP，麦克风又起不来，
     /// 每 0.5 秒就 voice_hold on/off 抖 6 轮、补 6 次播放键，音乐被反复推。
     private var voiceHeard = false
+    /// v2.0.5：100 语音（微信录音/通话）单独一条队列、单独一个游标、单独一套时钟。
+    /// 以前 100 和 101 导航共用 alertBuf：导航播报和语音一起来时，
+    /// 两个流抢同一个游标，一个顶掉另一个 —— 听感就是「导航一顿一顿、语音断句」。
+    private var voiceBuf: [Int16] = []
+    private var voiceCursor: Int64 = -1
+    private var voiceClockStart: Double?
+    private var voiceBaseFrame: Int64 = 0
     private static let alertCap = 48_000 * 2
     /// 语音先攒够 3 块（约 64ms）再开口，把解码和网络的抖动吸收掉；语音停了自动复位。
     private var alertPrimed = false
@@ -254,6 +261,18 @@ final class CarLifeUSBAudioBridge {
                     // 包与包之间固定留 1.33ms 空洞，每秒约 47 次 → 一个字被切成三截。
                     // 现在语音进自己的连续队列，出块时按「绝对帧位置」逐采样叠加，
                     // 起点不需要对齐 1024 的块边界，铺出来是一条无缝的线。
+                    let voiceLane = descriptor.type == 100
+                    if voiceLane {
+                        // v2.0.5：100 走自己的队列，和 101 导航彻底分开。
+                        if self.voiceCursor < 0 {
+                            self.voiceBaseFrame = self.emittedFrames
+                            self.voiceClockStart = nowUp
+                            self.voiceCursor = self.emittedFrames + Int64(CarLifePCMAccumulator.packetFrames) * Self.alertLeadBlocks
+                        }
+                        data.withUnsafeBytes { raw in
+                            self.voiceBuf.append(contentsOf: raw.bindMemory(to: Int16.self))
+                        }
+                    } else {
                     if self.alertCursor < 0 {
                         // 开口前预垫（默认 14 块 ≈ 298ms），先把解码和网络抖动吃掉，不让第一块就欠着放。
                         // v1.9.1：同时起一条语音自己的时钟，之后它按自己走，不再看音乐的脸色。
@@ -264,6 +283,7 @@ final class CarLifeUSBAudioBridge {
                     data.withUnsafeBytes { raw in
                         let p = raw.bindMemory(to: Int16.self)
                         self.alertBuf.append(contentsOf: p)
+                    }
                     }
                     self.pump()
                     self.debugNs += Int64((ProcessInfo.processInfo.systemUptime - tBeg) * 1_000_000)
@@ -352,6 +372,37 @@ final class CarLifeUSBAudioBridge {
         // 已经播出（或已经过期）的部分丢掉。
         let consumed = Int((to - alertCursor) * Int64(ch))
         if consumed > 0 { alertBuf.removeFirst(consumed); alertCursor = to }
+        return out.withUnsafeBufferPointer { Data(buffer: $0) }
+    }
+
+    /// v2.0.5：100 语音的独立混音，逻辑与导航那条一致，但队列/游标/时钟完全分开。
+    private func mixVoice(into block: Data, atFrame frame: Int64) -> Data {
+        guard voiceCursor >= 0, !voiceBuf.isEmpty else { return block }
+        let ch = CarLifePCMAccumulator.channels
+        let blockFrames = Int64(CarLifePCMAccumulator.packetFrames)
+        let blockEnd = frame + blockFrames
+        let queued = Int64(voiceBuf.count / ch)
+        if voiceCursor >= blockEnd { return block }
+        if voiceCursor + queued <= frame {
+            voiceBuf.removeAll(keepingCapacity: true)
+            voiceCursor = -1
+            voiceClockStart = nil
+            return block
+        }
+        var out = block.withUnsafeBytes { Array($0.bindMemory(to: Int16.self)) }
+        guard out.count >= Int(blockFrames) * ch else { return block }
+        let from = max(frame, voiceCursor)
+        let to = min(blockEnd, voiceCursor + queued)
+        guard to > from else { return block }
+        let srcStart = Int((from - voiceCursor) * Int64(ch))
+        let dstStart = Int((from - frame) * Int64(ch))
+        let count = Int((to - from) * Int64(ch))
+        for i in 0..<count {
+            let v = Int(out[dstStart + i]) + Int(voiceBuf[srcStart + i])
+            out[dstStart + i] = Int16(max(-32768, min(32767, v)))
+        }
+        let consumed = Int((to - voiceCursor) * Int64(ch))
+        if consumed > 0 { voiceBuf.removeFirst(consumed); voiceCursor = to }
         return out.withUnsafeBufferPointer { Data(buffer: $0) }
     }
 
@@ -501,7 +552,7 @@ final class CarLifeUSBAudioBridge {
                 onVoiceEnded?()
             }
         }
-        if outQueue.isEmpty, alertCursor >= 0 || voiceHold, now - lastMediaAt > 0.25 {
+        if outQueue.isEmpty, alertCursor >= 0 || voiceCursor >= 0 || voiceHold, now - lastMediaAt > 0.25 {
             let blockFrames = Int64(CarLifePCMAccumulator.packetFrames)
             if !primed48 {
                 // 还没起播：一次把预垫块数铺够，别等定时器一块一块挤。
@@ -547,6 +598,7 @@ final class CarLifeUSBAudioBridge {
               outQueue.count > keep {
             var item = outQueue.removeFirst()
             if alertCursor >= 0 { item.0 = mixAlert(into: item.0, atFrame: item.1) }
+            if voiceCursor >= 0 { item.0 = mixVoice(into: item.0, atFrame: item.1) }
             let ms = UInt32(max(0, item.1) * 1000 / Int64(CarLifePCMAccumulator.sampleRate))
             sink?(.music, item.0, ms)
             lastSinkAt = now

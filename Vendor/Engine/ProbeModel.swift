@@ -962,7 +962,9 @@ final class ProbeModel: NSObject, ObservableObject {
     }
 
     private func scheduleAutoReconnectTick() {
-        let delays: [Double] = [0.8, 2.2, 5, 9]
+        // v2.0.5：第一次回连间隔可在「更多声音与车机」里调（默认 0.8 秒）。
+        let userDelay = UserDefaults.standard.double(forKey: "carmix.reconnect.delay")
+        let delays: [Double] = [userDelay > 0 ? userDelay : 0.8, 2.2, 5, 9]
         let index = min(autoReconnectAttempts, delays.count - 1)
         autoReconnectTimer?.invalidate()
         let timer = Timer(timeInterval: delays[index], repeats: false) { [weak self] _ in
@@ -1161,6 +1163,7 @@ final class ProbeModel: NSObject, ObservableObject {
                 phaseTitle = "已回到 CarPlay 画面"
                 log("car_ui_resume_auto 车机重连后自动恢复")
             } else if lastSessionWasLive {
+                carPlay.resumeAfterHeadUnitReconnect()
                 // 掉线后自己接回来的：分辨率、帧率、音频、导航订阅都按重新握手带回，
                 // 这里只确认一句，方便你在日志里一眼看到"恢复了"。
                 phaseTitle = "已自动接回上次会话：画面 / 声音 / 导航继续"
@@ -1839,12 +1842,14 @@ final class ProbeModel: NSObject, ObservableObject {
         }
     }
 
+    /// v2.0.5：最近一个关键帧（含参数集），车机重连时先补这一帧。
+    private var cachedIDR: Data?
     private func startEncoding() {
         guard width > 0, height > 0, carPlay.isReady else { return }
         // Bind the negotiated link once. Per-frame main-actor tasks used to form an unbounded
         // queue before USB's own bounded gate, then catch up when the app became active again.
         // Bridge.stop invalidates its generation; stopped links also reject submissions.
-        let send: (Data, Bool) -> Void
+        var send: (Data, Bool) -> Void
         switch videoTransport {
         case .wired:
             guard let link = wired else { return }
@@ -1853,6 +1858,14 @@ final class ProbeModel: NSObject, ObservableObject {
             guard let link = server else { return }
             send = { [weak link] bytes, keyframe in link?.sendVideo(accessUnit: bytes, keyframe: keyframe) }
         case nil: return
+        }
+        // v2.0.5：把最后一个关键帧缓存住。车机点回 CarLife 时新会话第一帧不用等编码器
+        // 再出一个 IDR（原来要等 1~2 秒，用户看到的就是黑屏），直接把缓存那一帧补发过去。
+        let transportSend = send
+        send = { [weak self] bytes, keyframe in
+            transportSend(bytes, keyframe)
+            guard keyframe else { return }
+            DispatchQueue.main.async { self?.cachedIDR = bytes }
         }
         let encWidth = outputWidthOverride > 0 ? outputWidthOverride : width
         let encHeight = outputHeightOverride > 0 ? outputHeightOverride : height
@@ -1869,6 +1882,10 @@ final class ProbeModel: NSObject, ObservableObject {
         // 这就是「退出去再进来还要重新建立画面」。现在只请求一个关键帧，画面直接续。
         let key = "\(String(describing: videoTransport))|\(encWidth)x\(encHeight)@\(encFPS)|\(encBitrate)"
         if activeEncodeKey == key {
+            if let idr = cachedIDR {
+                send(idr, true)
+                log("car_ui_instant_idr 回连立刻补发缓存关键帧 bytes=\(idr.count)（不用等编码器）")
+            }
             carPlay.bridge.requestKeyFrame()
             log("carplay_encode_reused \(key) 编码器没重建，只请求关键帧")
             return

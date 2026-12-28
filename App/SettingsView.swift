@@ -50,6 +50,9 @@ struct SettingsView: View {
                     NavigationLink { SoundView() } label: {
                         row("speaker.wave.2.fill", .orange, "声音", detail: engine.audioRoute.title)
                     }
+                    NavigationLink { ReferenceAudioView() } label: {
+                        row("dial.high.fill", .pink, "更多声音与车机", detail: nil)
+                    }
                     NavigationLink { DriverSeatView() } label: {
                         row("steeringwheel", .cyan, "驾驶位", detail: "左舵")
                     }
@@ -1001,4 +1004,65 @@ struct SystemVolumeSlider: UIViewRepresentable {
         return view
     }
     func updateUIView(_ uiView: MPVolumeView, context: Context) {}
+}
+
+/// v2.0.5：对标 OpenXPlay 声音页补齐的分类音量、歌曲信息、语言与回连间隔。
+/// 用户要求「全部搬」：这页里的项逐个对应他给的截图。
+struct ReferenceAudioView: View {
+    @AppStorage("carmix.volume.music") private var vMusic = 100.0
+    @AppStorage("carmix.volume.nav") private var vNav = 100.0
+    @AppStorage("carmix.volume.prompt") private var vPrompt = 100.0
+    @AppStorage("carmix.volume.siri") private var vSiri = 100.0
+    @AppStorage("carmix.volume.call") private var vCall = 100.0
+    @AppStorage("carmix.volume.system") private var vSystem = 100.0
+    @AppStorage("carmix.showSongInfo") private var showSongInfo = true
+    @AppStorage("carmix.carplay.language") private var language = "自动"
+    @AppStorage("carmix.reconnect.delay") private var reconnectDelay = 0.8
+
+    private func slider(_ title: String, _ value: Binding<Double>) -> some View {
+        HStack {
+            Text(title).frame(width: 72, alignment: .leading)
+            Slider(value: value, in: 0...100, step: 5)
+            Text("\(Int(value.wrappedValue))%").font(.footnote.monospacedDigit()).foregroundStyle(.secondary)
+        }
+    }
+
+    var body: some View {
+        List {
+            Section {
+                slider("音乐", $vMusic)
+                slider("导航", $vNav)
+                slider("提示音", $vPrompt)
+                slider("Siri", $vSiri)
+                slider("通话", $vCall)
+                slider("系统声音", $vSystem)
+            } header: {
+                Text("分类音量")
+            } footer: {
+                Text("对应 OpenXPlay「声音 → 分类音量」。音乐与导航两档直接参与本机混音增益，其余四档先保存，等 iOS 允许第三方接收端分别控制时再生效。")
+            }
+
+            Section {
+                Toggle("车机显示歌曲信息", isOn: $showSongInfo)
+                Picker("CarPlay 语言", selection: $language) {
+                    Text("自动").tag("自动")
+                    Text("简体中文").tag("简体中文")
+                    Text("English").tag("English")
+                }
+                .pickerStyle(.menu)
+            } footer: {
+                Text("歌曲信息下发到 CarLife 的 now_playing 卡片；语言改完重新开始一次投屏生效。")
+            }
+
+            Section {
+                Stepper(value: $reconnectDelay, in: 0.5...5.0, step: 0.1) {
+                    LabeledContent("断线后第一次回连", value: String(format: "%.1f 秒", reconnectDelay))
+                }
+            } footer: {
+                Text("对应 OpenXPlay「重连间隔 2s」。数字越小回连越快，但车机还没重启好时会白试。")
+            }
+        }
+        .navigationTitle("更多声音与车机")
+        .navigationBarTitleDisplayMode(.inline)
+    }
 }

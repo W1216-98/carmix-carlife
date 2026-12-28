@@ -508,6 +508,13 @@ final class LocalCarPlaySource: ObservableObject {
     }
     func releaseCarTouches() { receiver.touches(source: "car", []) }
     func requestKeyFrame() { receiver.requestKeyFrame(); bridge.requestKeyFrame() }
+    /// v2.0.5：车机点回 CarLife 重连上了，把 iPhone 那边的音乐和导航状态要回来。
+    /// CarPlay 会话一直没断，缺的只是「谁把播放键按回去」——补一个标准播放键，
+    /// 音乐继续、导航播报由 RouteGuidance 自己恢复订阅。
+    func resumeAfterHeadUnitReconnect() {
+        receiver.resumeMediaPlayback()
+        onLog?("resume_after_reconnect 车机重连：补播放键，音乐与导航按原状态继续")
+    }
 }
 
 

@@ -14,7 +14,7 @@ final class PictureInPictureHost: NSObject, AVPictureInPictureControllerDelegate
     private let layer: AVSampleBufferDisplayLayer
     private var controller: AVPictureInPictureController?
     private var retryLeft = 8
-    private var restartLeft = 3
+    private var restartLeft = 20
     private var starting = false
     var onLog: ((String) -> Void)?
 
@@ -100,9 +100,11 @@ final class PictureInPictureHost: NSObject, AVPictureInPictureControllerDelegate
         onLog?("pip_did_stop 画中画已关")
         // 实测（19:59:55）画中画开了 1 秒就被系统关掉，而 App 还在后台 —— 后台一断，
         // CarPlay 会话就靠保活硬撑。这里在后台状态下补一次重开，最多 3 次，避免死循环。
+        // v2.0.5：原来 3 次就放弃，实测后台 1 秒后又被关，反复几次就彻底没画中画了。
+        // 提到 20 次、间隔 0.5 秒，够撑到车机点回 CarLife。
         guard UIApplication.shared.applicationState == .background, restartLeft > 0 else { return }
         restartLeft -= 1
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
             guard let self, UIApplication.shared.applicationState == .background else { return }
             self.onLog?("pip_restart 后台又关了画中画，重开一次（剩 \(self.restartLeft) 次）")
             _ = self.start()
