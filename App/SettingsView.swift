@@ -1145,7 +1145,7 @@ struct PortsView: View {
     var body: some View {
         Form {
             Section("当前协商") {
-                LabeledContent("画面", value: "\(engine.stats.width)×\(engine.stats.height)@\(engine.stats.fps)")
+                LabeledContent("画面", value: "\(engine.width)×\(engine.height)@\(Int(engine.stats.fps))")
                 LabeledContent("编码", value: "H.264")
                 LabeledContent("码率", value: engine.stats.bitrateKbps > 0 ? String(format: "%.1f Mbps", Double(engine.stats.bitrateKbps) / 1000) : "—")
             }

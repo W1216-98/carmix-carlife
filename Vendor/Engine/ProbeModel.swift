@@ -253,9 +253,10 @@ final class ProbeModel: NSObject, ObservableObject {
     private var uiTimer: Timer?
     private var prepared = false
     private var uiTick = 0
-    private var width = 0
-    private var height = 0
-    private var fps = 30
+    // v2.0.5r9：首页链路卡和端口页要读它，所以不再 private。
+    private(set) var width = 0
+    private(set) var height = 0
+    private(set) var fps = 30
     /// CarMix 输出参数：车机协商结果之上的本地覆盖，0 表示跟随车机。
     @Published var outputFrameCap = 0 { didSet { defaults.set(outputFrameCap, forKey: "carmix.output.frameCap"); applyVideoPreferences() } }
     /// 编码码率（Mbps）。0 = 自动，用编码器默认 4 Mbps；手动档让用户在「显示」里自己压画质，

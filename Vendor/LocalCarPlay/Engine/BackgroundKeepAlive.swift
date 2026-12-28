@@ -63,7 +63,6 @@ final class BackgroundKeepAlive {
     private static let regLock = NSLock()
     private final class WeakKA { weak var value: BackgroundKeepAlive?; init(_ v: BackgroundKeepAlive) { value = v } }
     private static var instances: [WeakKA] = []
-    private var suspended = false
     static func standDownAllForCapture() {
         regLock.lock(); let list = instances.compactMap { $0.value }; regLock.unlock()
         for ka in list { ka.suspendForCapture() }
@@ -74,19 +73,11 @@ final class BackgroundKeepAlive {
     }
     private func suspendForCapture() {
         onQueue {
-            guard self.active, !self.suspended else { return }
-            self.suspended = true
-            self.player?.stop()
-            self.node?.stop()
-            self.engine?.stop()
+            guard self.active, !self.paused else { return }
+            self.paused = true
+            self.player?.stop(); self.player = nil
+            self.node?.stop(); self.engine?.stop(); self.node = nil; self.engine = nil
             self.onLog?(CWL("后台投屏音轨让出（录音开始，先把音频会话腾出来）"))
-        }
-    }
-    private func resumeAfterCapture() {
-        onQueue {
-            guard self.active, self.suspended else { return }
-            self.suspended = false
-            self.revive(reason: CWL("录音结束"))
         }
     }
 
@@ -128,7 +119,6 @@ final class BackgroundKeepAlive {
         timer.setEventHandler { [weak self] in
             guard let self, self.active, !self.paused else { return }
             let session = AVAudioSession.sharedInstance()
-            if self.suspended { return }
             if !self.silentIsPlaying || (session.category != .playback && session.category != .playAndRecord) {
                 self.revive(reason: CWL("后台音频维护"))
             }
