@@ -712,6 +712,21 @@ final class CarLifeUSBAudioBridge {
         }
     }
 
+    /// v2.0.5r4：录音一结束就走这里 —— 立刻取消降音/让位，把音乐接回来。
+    /// 用户要的是「录完用音乐播放键接回去」，所以这里不靠后台音轨，靠播放键 + 取消降音。
+    func resumeMusicNow(reason: String) {
+        queue.async { [weak self] in
+            guard let self else { return }
+            let nowUp = ProcessInfo.processInfo.systemUptime
+            let wasHeld = self.voiceHold
+            self.voiceHold = false
+            self.duckUntil = 0
+            self.alertUntil = 0
+            for stream in self.streams.values { stream.targetGain = Self.userVolume("carmix.volume.music") }
+            self.onLog?(wasHeld ? "录音结束，音乐已接回（\(reason)）" : "录音结束，音乐本来没被掐，保持播放（\(reason)）")
+        }
+    }
+
     private func expireIdle() {
         let now = ProcessInfo.processInfo.systemUptime
         // A paused player may stop sending RTP for a while without tearing the stream

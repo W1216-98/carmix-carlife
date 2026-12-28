@@ -338,8 +338,8 @@ final class LocalNativeReceiver {
         // v2.0.3r7：同一次录音只补一次播放键。01:29:47 日志里连补 6 次，
         // 每补一次音乐就被推一下，听起来像一直在重头放。
         let now = ProcessInfo.processInfo.systemUptime
-        guard now - lastMediaPlayAt > 2.0 else {
-            log("media_play_skipped 2 秒内已补过播放键，不重复发")
+        guard now - lastMediaPlayAt > 1.2 else {
+            log("media_play_skipped 1.2 秒内已补过播放键，不重复发")
             return
         }
         lastMediaPlayAt = now

@@ -107,12 +107,14 @@ final class LocalCarPlaySource: ObservableObject {
         }
         // 录音结束：先让 iPhone 把音乐重新播起来（补播放键），我们继续送 102。
         audioBridge.onVoiceEnded = { [weak self] in
-            self?.receiver.resumeMediaPlayback()
+            guard let self else { return }
+            self.audioBridge.resumeMusicNow(reason: "录音结束")
+            self.receiver.resumeMediaPlayback()
         }
         // 麦克风静音判定「这句录完了」：结束让位 + 给 iPhone 补播放键，两条路都兜住。
         receiver.onVoiceFinished = { [weak self] in
             guard let self else { return }
-            self.audioBridge.endVoiceHoldNow(reason: "麦克风静音判定录完")
+            self.audioBridge.resumeMusicNow(reason: "麦克风静音判定录完")
             self.receiver.resumeMediaPlayback()
         }
         receiver.onDuckAudio = { [weak self] gain, ms in
