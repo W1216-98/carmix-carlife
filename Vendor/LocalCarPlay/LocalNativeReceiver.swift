@@ -333,16 +333,7 @@ final class LocalNativeReceiver {
     /// 录音结束后补发一个「播放」键：iOS 在配件接管麦克风时会把手机里的音乐停掉，
     /// 单靠我们自己继续往 102 送是没用的 —— 手机端的音乐根本没在播。
     /// 这个键是标准 HID 媒体键（Play，不是 Play/Pause 切换），不会误暂停。
-    private var lastMediaPlayAt: Double = 0
     func resumeMediaPlayback() {
-        // v2.0.3r7：同一次录音只补一次播放键。01:29:47 日志里连补 6 次，
-        // 每补一次音乐就被推一下，听起来像一直在重头放。
-        let now = ProcessInfo.processInfo.systemUptime
-        guard now - lastMediaPlayAt > 2.0 else {
-            log("media_play_skipped 2 秒内已补过播放键，不重复发")
-            return
-        }
-        lastMediaPlayAt = now
         queue.async { [weak self] in
             guard let self else { return }
             for session in self.sessions.values {

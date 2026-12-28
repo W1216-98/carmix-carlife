@@ -99,15 +99,6 @@ final class CarPlayAudio {
     /// v1.8.8：一旦用过麦克风，会话类别就锁在 playAndRecord，任何流都不许再切回 playback。
     /// 类别来回切一次 = 音频路由变化 = 后台保活失效 + CarPlay 音频流重建，用户就是「断连接」。
     static var recordHeld = false
-    /// v2.0.3r7：要开麦前先把所有正在出音的引擎停掉。
-    /// 根因（2026-12-29 01:29:46 日志）：音乐正在播时引擎持有正在跑的音频 I/O，
-    /// 这时 setCategory(.playAndRecord) 必被拒 560557684('!act')；
-    /// 紧接着 try? setActive(false) 也静默失败（引擎还占着 I/O），于是重试三次全撞同一错，
-    /// 兜底独占类别再激活也失败，最后麦克风引擎 -10868 / 2003329396 起不来。
-    /// 第一次能成，是因为那一刻音乐还没在出自己的声。
-    private static let registryLock = NSLock()
-    private final class WeakAudio { weak var value: CarPlayAudio?; init(_ v: CarPlayAudio) { value = v } }
-    private static var liveInstances: [WeakAudio] = []
     #if os(iOS)
     private static var hasSpeakerOverride = false
     /// CarMix 加的：App 播 CarPlay 音频时往哪儿送。
@@ -146,25 +137,6 @@ final class CarPlayAudio {
         timer.setEventHandler { [weak self] in self?.reportIfDue() }
         monitor = timer
         timer.resume()
-        Self.registryLock.lock()
-        Self.liveInstances.removeAll { $0.value == nil || $0.value === self }
-        Self.liveInstances.append(WeakAudio(self))
-        Self.registryLock.unlock()
-    }
-    /// v2.0.3r7：开麦前把所有正在出音的引擎停下来，让 setActive(false) 真能成功。
-    /// 音乐本来就要让出（用户要求录音时先停），所以这不是新增副作用。
-    static func standDownPlaybackForCapture(reason: String) {
-        registryLock.lock()
-        let list = liveInstances.compactMap { $0.value }
-        registryLock.unlock()
-        for audio in list { audio.pauseEngineForCapture(reason: reason) }
-    }
-    private func pauseEngineForCapture(reason: String) {
-        guard let engine, playing else { return }
-        engine.stop()
-        playing = false
-        if Self.playingStreams > 0 { Self.playingStreams -= 1 }
-        onLog?(CWL("播放引擎已让出（{1}）：会话停用后再切 playAndRecord", [reason]))
     }
     /// 静音填充包补一块等长静音：不补输出时间轴就出现空洞，车机端直接断粮。
     /// 只处理 ≤8 字节的填充包；真正的解码失败（大包）不在这里兜，免得把故障听成安静。
@@ -355,11 +327,6 @@ final class CarPlayAudio {
         do {
             #if os(iOS)
             let session = AVAudioSession.sharedInstance()
-            if Self.recordHeld {
-                // v2.0.3r7：用过麦克风后类别已经锁在 playAndRecord，这里只激活、只重启引擎。
-                // 再调 setCategory(.playback) 必被拒 560557684，而且一改类别 iOS 就重新仲裁整条会话。
-                try? session.setActive(true)
-            } else {
             switch Self.outputPreference {
             case .followSystem:
                 // 由 iPhone 输出：跟随系统当前路由 —— 接了车机蓝牙就走 A2DP，没接就走扬声器。
@@ -401,7 +368,6 @@ final class CarPlayAudio {
                 try? session.overrideOutputAudioPort(.speaker)
                 Self.hasSpeakerOverride = true
                 onLog?(CWL("音频输出：iPhone 扬声器"))
-            }
             }
             #endif
             step = "建播放图"
@@ -683,20 +649,6 @@ private final class NativeMicrophone {
             // 报 560557684（'!act'，含义就是“会话还激活着，不能改类别”）——1.9.x 日志里反复撞的就是这条。
             // 唯一可行顺序：先 setActive(false) 让出 → setCategory → 再 setActive(true)。
             // 让出这一刻音乐本来就要停（用户要求），所以这里不再是副作用。
-            // v2.0.3r7（2026-12-29 日志根因）：第一条语音能成，后面全没声音，是因为
-            // 音乐正在播时我们的 AVAudioEngine 还占着正在跑的音频 I/O：
-            // setCategory(.playAndRecord) 必被拒 560557684('!act')，紧跟的 try? setActive(false)
-            // 静默失败，重试三次撞同一个错，兜底把类别改成独占再激活也失败，
-            // 麦克风引擎最后报 -10868 / 2003329396 起不来（01:29:49、01:30:14、01:30:30 三段）。
-            // 正确顺序：先停自家播放引擎让出 I/O → setActive(false) 真停用 → setCategory → setActive(true)。
-            CarPlayAudio.standDownPlaybackForCapture(reason: "录音开始，音乐让出")
-            Thread.sleep(forTimeInterval: 0.08)
-            do {
-                try session.setActive(false, options: [])
-                onLog?(CWL("会话已停用（播放引擎已让出），准备切 playAndRecord"))
-            } catch {
-                onLog?(CWL("会话停用失败：{1}（继续尝试切类别）", [String(describing: error.localizedDescription)]))
-            }
             var categoryOK = false
             do {
                 try session.setCategory(.playAndRecord, mode: .default,
