@@ -18,8 +18,8 @@ on:
 
 jobs:
   build:
-    runs-on: macos-13
-    timeout-minutes: 45
+    runs-on: macos-15
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
 
@@ -44,7 +44,7 @@ jobs:
           xcodebuild -project CarMixCarLife.xcodeproj -scheme CarMixCarLife \
             -configuration Release -sdk iphoneos -derivedDataPath build \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
-            build 2>&1 | tee /tmp/xcodebuild.log | tail -120
+            build 2>&1 | tee /tmp/xcodebuild.log | tail -160
 
       - name: Package unsigned IPA
         run: |
