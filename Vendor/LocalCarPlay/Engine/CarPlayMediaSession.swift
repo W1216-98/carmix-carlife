@@ -103,14 +103,11 @@ final class CarPlayMediaSession {
                     // 2.0.2 曾在这里强制 false，结果 iOS 给的 dataPort（日志里 59315/55516）
                     // 我方一次都没用，mic 包 0 个，对方必然静音。
                     // 现在 100 带 input/dataPort 就按车机供麦处理：采集 iPhone 麦克风 → Opus → UDP 回送。
-                    // v2.0.5r16：默认让 iPhone 自己录（见 CarPlayInfo 里的说明）。
-                    // iOS 有时仍会带着 input=true/dataPort 来问，这时直接不理：
-                    // 不去建采集引擎，就不会把音乐和麦克风抢在同一条会话里。
-                    let micFromAccessory = UserDefaults.standard.bool(forKey: "carmix.voice.micFromAccessory")
-                    let requestsMicrophone = type.intValue == 100 && wantsInput && micFromAccessory
-                    if type.intValue == 100, wantsInput, !micFromAccessory {
-                        onLog?(CWL("voice_local_mic 这条语音由 iPhone 本机麦克风录，配件不接管（不会再起采集引擎）"))
-                    }
+                    // v2.0.5r19：撤销 r16 的「不接管麦克风」。那版让 iOS 判定配件无音频能力
+                    // （`已请求媒体流 110，音频格式 无`），声音全跑 iPhone 扬声器。
+                    // 现在照常接管 100 流的麦克风请求，采集改走 AVCaptureSession（不再和
+                    // CarPlay 的 AVAudioEngine 抢 I/O，也不再切 playAndRecord 拆会话）。
+                    let requestsMicrophone = type.intValue == 100 && wantsInput
                     let microphonePort = requestsMicrophone ? (stream["dataPort"] as? NSNumber).flatMap { UInt16(exactly: $0.intValue) }.flatMap { $0 > 0 ? $0 : nil } : nil
                     // v1.9.1：同一条流（streamConnectionID 未变）重新 SETUP，只换上行端口，绝不重建。
                     // 1.8.7 日志 01:55:39 一秒内 7 条 type=100 SETUP，每条都把上一条杀掉重建，

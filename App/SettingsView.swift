@@ -714,7 +714,6 @@ struct AppearanceView: View {
 
 struct SoundView: View {
     @EnvironmentObject private var engine: ProbeModel
-    @AppStorage("carmix.voice.micFromAccessory") private var micFromAccessory = false
 
     private func row(_ route: CarLifeAudioRoute) -> some View {
         Button {
@@ -766,22 +765,6 @@ struct SoundView: View {
                 Text("音源")
             } footer: {
                 Text("切换后本机 CarPlay 会短暂重启，车机 CarLife 连接保持。")
-            }
-
-            Section {
-                Toggle(isOn: $micFromAccessory) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("由配件（车机）供麦")
-                        Text("关＝iPhone 本机麦克风录音，微信发语音直接有声音（默认）；开＝由本 App 采集再回送车机，需要重启连接才生效")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                .tint(.accentColor)
-            } header: {
-                Text("语音麦克风")
-            } footer: {
-                Text("参考实现（OpenXPlay）并不请求 iPhone 麦克风，微信语音照样能录。默认按它来：本 App 不声明麦克风输入，让 iOS 用本机麦克风。")
             }
 
             Section {

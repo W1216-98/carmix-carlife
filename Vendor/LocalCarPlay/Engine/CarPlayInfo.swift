@@ -101,17 +101,15 @@ enum CarPlayInfo {
                 // udp=205 / decoded=205，一个包都没丢、没出空洞，音乐通道「补静音 0 包，丢弃 0 采样帧」。
                 // 我上一版改成 0x800000 拿 48k 反而让 iOS 送 960 帧/包、静音包解不出帧。
                 (102, "media", 0x400000, 0)]
-            // v2.0.5r16（用户 2026-12-29 21:16 的关键线索）：OpenXPlay 根本不请求 iPhone 麦克风，
-            // 微信发语音照样有声音。说明它的配件声明里没有「自带麦克风」这一项，iOS 于是
-            // 直接用 iPhone 本机麦克风录音，整条采集完全不经过我们。
-            // 我们一直声明 audioInputFormats，iOS 就把麦克风交给我们采集 → 采集引擎又被
-            // CarPlay 自己的音频路由占着 I/O，起不来（2003329396），对方永远听不到。
-            // 现在默认不声明输入能力（输出能力全保留，不影响音乐/导航），
-            // 设置里留一个开关，想回「配件供麦」也能一键切回。
-            let micFromAccessory = UserDefaults.standard.bool(forKey: "carmix.voice.micFromAccessory")
+            // v2.0.5r19：撤销 r16。
+            // 2026-12-29 23:19 日志实证：不声明麦克风输入后，iOS 直接回
+            // `已请求媒体流 110，音频格式 无` —— 它认为这个配件根本没有音频能力，
+            // 一条音频流都不建，音乐/导航/提示音全从 iPhone 扬声器出（用户：「怎么从我 iPhone 出声音的？」）。
+            // 100 三档（default/telephony/speechRecognition）的输出+输入必须照旧全部声明；
+            // 语音上行要靠真采集（本版改成 AVCaptureSession 采麦），不能靠撤声明。
             info["audioFormats"] = profiles.map { type, audioType, output, input -> [String: Any] in
                 var entry: [String: Any] = ["type": type, "audioType": audioType, "audioOutputFormats": output]
-                if input != 0, micFromAccessory { entry["audioInputFormats"] = input }
+                if input != 0 { entry["audioInputFormats"] = input }
                 return entry
             }
             // A type-only latency entry is the fallback for requests without an audioType.

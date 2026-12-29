@@ -595,7 +595,7 @@ final class NativeAudioDecoder {
 
 /// On-demand mono PCM/Opus capture for a negotiated voice uplink. All state is main-thread.
 /// Music streams never request microphone permission or activate recording.
-private final class NativeMicrophone {
+private final class NativeMicrophone: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate {
     /// v1.9.2：引擎改成可替换。原来是一个 let 常量，起不来时只在同一台「半死」的引擎上
     /// 反复 stop/start，五次都是同一个错误码（2003329396 'what'）；现在失败就换一台新引擎。
     private var engine = AVAudioEngine()
@@ -615,6 +615,14 @@ private final class NativeMicrophone {
     private let captureQueue = DispatchQueue(label: "carmix.mic.capture")
     private var micRetries = 0
     private var installedTap = false
+    /// v2.0.5r19：AVCaptureSession 采集路径。
+    /// 之前一直用 AVAudioEngine.inputNode 采麦，而 CarPlay 自己的播放图正占着同一条音频 I/O，
+    /// 每次发语音必报 2003329396('what') 起不来（20:49、23:19 日志里各五次）。
+    /// AVCaptureSession 走摄像头/麦克风的采集栈，不需要把会话切成 playAndRecord、
+    /// 也不需要停音乐，录音和 CarPlay 播放互不抢 I/O。
+    private var avSession: AVCaptureSession?
+    private var avOutput: AVCaptureAudioDataOutput?
+    private let micQueue = DispatchQueue(label: "carmix.mic.avcapture")
     private var pending = Data()
     private var failures = 0
     /// 上行统计：日志里从来没有麦克风发出去的证据，微信没声音时无法判断是没采集还是没发出去。
@@ -630,6 +638,7 @@ private final class NativeMicrophone {
         packetizer = MicrophonePacketizer(secret: secret, connectionID: connectionID)
         self.peerHost = address; self.port = port
         connection = NWConnection(host: NWEndpoint.Host(address), port: NWEndpoint.Port(rawValue: port)!, using: .udp)
+        super.init()
     }
     /// v1.9.1：同一条 100 流重新 SETUP 只换了上行端口，就只换 UDP 连接，引擎和 tap 一律不动。
     func updatePort(_ newPort: UInt16) {
@@ -672,6 +681,17 @@ private final class NativeMicrophone {
         }
     }
     private func beginCaptureOnWorker() {
+        // v2.0.5r19：先走 AVCapture 采麦。不动 AVAudioSession、不切 playAndRecord、不停音乐，
+        // 成功了就直接上行，走不到下面那套 AVAudioEngine（那套已经被 CarPlay 的播放 I/O 占死）。
+        #if os(iOS)
+        if startAVCapture() {
+            self.micRetries = 0
+            onLog?(CWL("mic_avcapture_started 用 AVCaptureSession 采麦：不切 playAndRecord、音乐不中断"))
+            onLog?(CWL("{1} 麦克风已启动：{2} Hz 单声道（采集栈=AVCapture）", [
+                String(describing: format.name), String(describing: rate)]))
+            return
+        }
+        #endif
         do {
             #if os(iOS)
             let session = AVAudioSession.sharedInstance()
@@ -872,6 +892,106 @@ private final class NativeMicrophone {
             onLog?(CWL("{1} 麦克风已启动：{2} Hz 单声道", [String(describing: format.name), String(describing: rate)]))
         } catch { onLog?(CWL("无法启动麦克风：{1}", [String(describing: error.localizedDescription)])); stop() }
     }
+    /// 起一条 AVCaptureSession 采麦克风。返回 true 表示已经在出数据。
+    /// 只碰采集栈，不碰 AVAudioSession 的类别/激活状态。
+    private func startAVCapture() -> Bool {
+        #if os(iOS)
+        if let session = avSession, session.isRunning, avOutput != nil { return true }
+        guard AVCaptureDevice.default(for: .audio) != nil else {
+            onLog?(CWL("mic_avcapture_no_device 拿不到麦克风设备"))
+            return false
+        }
+        // 上行通道（Opus 编码器 + UDP）先备好，采集一有数据就能直接发。
+        do { try prepareUplink() } catch {
+            onLog?(CWL("mic_avcapture_uplink_failed {1}", [String(describing: error.localizedDescription)]))
+            return false
+        }
+        guard AVCaptureDevice.authorizationStatus(for: .audio) != .denied else {
+            onLog?(CWL("mic_avcapture_permission_denied"))
+            return false
+        }
+        let session = AVCaptureSession()
+        var committed = false
+        session.beginConfiguration()
+        session.sessionPreset = .medium
+        do {
+            guard let device = AVCaptureDevice.default(for: .audio) else { throw ProtocolError.malformed("无麦克风") }
+            let input = try AVCaptureDeviceInput(device: device)
+            guard session.canAddInput(input) else { throw ProtocolError.malformed("采集输入被拒") }
+            session.addInput(input)
+            let output = AVCaptureAudioDataOutput()
+            // 直接要 48k 单声道线性 PCM，省一次重采样。
+            output.audioSettings = [
+                AVFormatIDKey: kAudioFormatLinearPCM,
+                AVSampleRateKey: 48000.0,
+                AVNumberOfChannelsKey: 1,
+                AVLinearPCMBitDepthKey: 16,
+                AVLinearPCMIsFloatKey: false,
+                AVLinearPCMIsBigEndianKey: false,
+                AVLinearPCMIsNonInterleaved: false
+            ]
+            output.setSampleBufferDelegate(self, queue: micQueue)
+            guard session.canAddOutput(output) else { throw ProtocolError.malformed("采集输出被拒") }
+            session.addOutput(output)
+            session.commitConfiguration(); committed = true
+            session.startRunning()
+            guard session.isRunning else { throw ProtocolError.malformed("采集会话没跑起来") }
+            avSession = session
+            avOutput = output
+            let dev = session.inputs.compactMap { ($0 as? AVCaptureDeviceInput)?.device.localizedName }.first ?? "-"
+            onLog?(CWL("mic_avcapture_running device={1} format=48k/1ch/16bit", [dev]))
+            return true
+        } catch {
+            // 只有还没 commit 过才能再 commit，否则 AVCapture 会抛异常直接崩。
+            if !committed { session.commitConfiguration() }
+            if session.isRunning { session.stopRunning() }
+            onLog?(CWL("mic_avcapture_failed {1}，回落 AVAudioEngine 采集", [String(describing: error.localizedDescription)]))
+            return false
+        }
+        #else
+        return false
+        #endif
+    }
+    /// 上行准备：Opus 编码器 + UDP 起连接。两条采集路径共用。
+    private func prepareUplink() throws {
+        if format.isOpus, opusEncoder == nil { opusEncoder = try NativeOpusEncoder(rate: rate) }
+        connection.start(queue: .main)
+    }
+    /// AVCapture 回调（后台 micQueue）：把采集到的 PCM 交给同一条发送链路。
+    func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
+        guard active, failures < 20 else { return }
+        guard let buffer = Self.pcmBuffer(from: sampleBuffer) else { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.active else { return }
+            self.send(buffer)
+        }
+    }
+    /// CMSampleBuffer → AVAudioPCMBuffer。只处理单缓冲（AVCapture 音频就是单缓冲）。
+    private static func pcmBuffer(from sampleBuffer: CMSampleBuffer) -> AVAudioPCMBuffer? {
+        guard let description = CMSampleBufferGetFormatDescription(sampleBuffer),
+              let format = AVAudioFormat(cmAudioFormatDescription: description) else { return nil }
+        let frames = AVAudioFrameCount(CMSampleBufferGetNumSamples(sampleBuffer))
+        guard frames > 0, let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frames) else { return nil }
+        buffer.frameLength = frames
+        var blockBuffer: CMBlockBuffer?
+        var list = AudioBufferList()
+        let status = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
+            sampleBuffer, bufferListSizeNeededOut: nil, bufferListOut: &list,
+            bufferListSize: MemoryLayout<AudioBufferList>.size,
+            blockBufferAllocator: nil, blockBufferMemoryAllocator: nil,
+            flags: UInt32(kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment),
+            blockBufferOut: &blockBuffer)
+        guard status == noErr else { return nil }
+        let target = UnsafeMutableAudioBufferListPointer(buffer.mutableAudioBufferList)
+        let source = UnsafeMutableAudioBufferListPointer(&list)
+        for index in 0..<min(target.count, source.count) {
+            guard let src = source[index].mData, let dst = target[index].mData else { continue }
+            let bytes = min(Int(source[index].mDataByteSize), Int(target[index].mDataByteSize))
+            if bytes > 0 { memcpy(dst, src, bytes) }
+        }
+        return buffer
+    }
+
     /// 装麦克风 tap。格式交给系统自己定（format: nil），转换器等第一次拿到真实 buffer 再建：
     /// 会话刚从 Playback 切到 playAndRecord 时 inputNode 格式还没就绪，提前建会抛「麦克风格式」。
     private func installTap(slots: DispatchSemaphore) {
@@ -972,6 +1092,16 @@ private final class NativeMicrophone {
     }
     func stop() {
         guard active else { return }; active = false
+        // v2.0.5r19：采集路径收尾。AVCapture 只停自己的会话，不动 AVAudioSession，
+        // 音乐该继续继续（以前一停麦就切类别，音乐必断）。
+        if let avOutput { avOutput.setSampleBufferDelegate(nil, queue: nil); self.avOutput = nil }
+        if let session = avSession {
+            session.stopRunning()
+            for input in session.inputs { session.removeInput(input) }
+            for output in session.outputs { session.removeOutput(output) }
+            avSession = nil
+            onLog?(CWL("mic_avcapture_stopped 仅停采集栈，音频会话与音乐未动"))
+        }
         if installedTap { engine.inputNode.removeTap(onBus: 0); installedTap = false }
         engine.stop(); connection.cancel(); converter = nil; pending.removeAll()
         #if os(iOS)
