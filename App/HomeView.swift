@@ -129,43 +129,6 @@ struct HomeView: View {
                 .font(.footnote)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
-            // 点「打开开关」后这条进度条实时走：监听 → 车机连上 → 认证 → 协商 → 首帧。
-            // 数值直接来自连接状态和后端真实帧数，不是假动画。
-            if linkProgress > 0 || connecting || (running && linkProgress < 1) {
-                VStack(alignment: .leading, spacing: 6) {
-                    // 滑块式进度条：一条轨道加一个圆头滑块，跟着真实进度走，
-                    // 100% 时滑块变绿停在右端。
-                    GeometryReader { geo in
-                        let w = max(geo.size.width, 1)
-                        let knob: CGFloat = 18
-                        let x = min(max(CGFloat(linkProgress) * (w - knob) + knob / 2, knob / 2), w - knob / 2)
-                        ZStack(alignment: .leading) {
-                            Capsule()
-                                .fill(Color.secondary.opacity(0.18))
-                                .frame(height: 8)
-                            Capsule()
-                                .fill(linkProgress >= 1 ? Color.green : Color.accentColor)
-                                .frame(width: max(x, 4), height: 8)
-                            Circle()
-                                .fill(Color.white)
-                                .overlay(Circle().stroke(linkProgress >= 1 ? Color.green : Color.accentColor, lineWidth: 2))
-                                .frame(width: knob, height: knob)
-                                .shadow(color: .black.opacity(0.12), radius: 2, y: 1)
-                                .offset(x: x - knob / 2)
-                        }
-                        .frame(height: knob)
-                    }
-                    .frame(height: 18)
-                    HStack {
-                        Text(linkStageText)
-                        Spacer()
-                        Text("\(Int((linkProgress * 100).rounded()))%")
-                            .monospacedDigit()
-                    }
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                }
-            }
             HStack(spacing: 18) {
                 infoPair("本机地址", engine.localAddress.isEmpty
                          ? (engine.phoneActsAsHotspot ? "热点未接入" : "未连接 Wi-Fi")
@@ -242,6 +205,42 @@ struct HomeView: View {
         case .connected: return CWL("车机已连接，正在认证")
         case .authenticated: return CWL("认证通过，正在协商画面")
         case .streaming: return engine.stats.frames > 0 ? CWL("画面已在车机播放") : CWL("等待第一帧画面")
+        }
+    }
+
+    /// 滑块式链接进度条：轨道 + 白色圆头滑块，100% 变绿停在右端。
+    /// 数值全部来自 engine.status / 真实帧数，不是假动画。
+    private var linkProgressBar: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            GeometryReader { geo in
+                let w = max(geo.size.width, 1)
+                let knob: CGFloat = 18
+                let x = min(max(CGFloat(linkProgress) * (w - knob) + knob / 2, knob / 2), w - knob / 2)
+                ZStack(alignment: .leading) {
+                    Capsule()
+                        .fill(Color.secondary.opacity(0.18))
+                        .frame(height: 8)
+                    Capsule()
+                        .fill(linkProgress >= 1 ? Color.green : Color.accentColor)
+                        .frame(width: max(x, 4), height: 8)
+                    Circle()
+                        .fill(Color.white)
+                        .overlay(Circle().stroke(linkProgress >= 1 ? Color.green : Color.accentColor, lineWidth: 2))
+                        .frame(width: knob, height: knob)
+                        .shadow(color: .black.opacity(0.12), radius: 2, y: 1)
+                        .offset(x: x - knob / 2)
+                }
+                .frame(height: knob)
+            }
+            .frame(height: 18)
+            HStack {
+                Text(linkStageText)
+                Spacer()
+                Text("\(Int((linkProgress * 100).rounded()))%")
+                    .monospacedDigit()
+            }
+            .font(.caption2)
+            .foregroundStyle(.secondary)
         }
     }
 
@@ -404,23 +403,29 @@ struct HomeView: View {
     private var controlBar: some View {
         VStack(spacing: 10) {
             // 用户要求：这里不再是一个按钮，改成开关，避免反复点重复触发。
-            Toggle(isOn: Binding(get: { running || connecting }, set: { want in
-                if want == (running || connecting) { return }
-                connecting = want
-                toggle()
-            })) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(store.target.isReady ? "连接" : "连接（该输出还没接通）")
-                        .font(.headline)
-                    Text(connectionHint)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+            // 链接进度条也放在这一块里（开关下面），是滑块式的，跟着真实握手进度走。
+            VStack(alignment: .leading, spacing: 10) {
+                Toggle(isOn: Binding(get: { running || connecting }, set: { want in
+                    if want == (running || connecting) { return }
+                    connecting = want
+                    toggle()
+                })) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(store.target.isReady ? "连接" : "连接（该输出还没接通）")
+                            .font(.headline)
+                        Text(connectionHint)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .tint(running ? .green : .accentColor)
+                .onChange(of: running) { _, _ in connecting = false }
+                if linkProgress > 0 || connecting || (running && linkProgress < 1) {
+                    linkProgressBar
                 }
             }
-            .tint(running ? .green : .accentColor)
             .padding(16)
             .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-            .onChange(of: running) { _, _ in connecting = false }
             if !store.target.isReady {
                 Text("\(store.target.title) 输出还在接入中，当前版本请先用本机投屏或有线／无线 CarLife。")
                     .font(.caption)

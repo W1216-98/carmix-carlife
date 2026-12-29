@@ -200,7 +200,9 @@ final class LocalCarPlaySource: ObservableObject {
             }
             let usesUSB = route.usesCarLifeAudio
             CarPlayAudio.outputPreference = .followSystem
+            // v2.0.5r12：设置 →「车机显示歌曲信息」真的控制这条通道（0x5001 歌曲信息）。
             probe.nowPlayingEnabled = config.audioEnabled
+                && (UserDefaults.standard.object(forKey: "carmix.showSongInfo") as? Bool ?? true)
             do { try config.validate() }
             catch { throw SourceStartError.wifiUnavailable }
             // Automatic recovery already has these credentials in memory. Do not write a
