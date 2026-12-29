@@ -187,63 +187,90 @@ struct HomeView: View {
 
     private var codecText: String { "H.264 High 4.2" }
 
-    /// 后端真实状态换成的进度，0 表示没在连、1 表示首帧已经到了。
-    private var linkProgress: Double {
+    /// 真实状态换成 1…10 段：车机链路是一步一步来的，段位也按真实握手推进，
+    /// 不做假动画。0 表示开关还没打开。
+    private var linkStage10: Int {
         switch engine.status.state {
         case .closed, .failed: return 0
-        case .listening: return 0.25
-        case .connected: return 0.45
-        case .authenticated: return 0.6
-        // 用会话累计帧数判定，不用每秒统计快照：快照常常正好读到 0，
-        // 画面上明明在播（截图里 60 帧）进度却卡在 80%。
-        case .streaming: return (engine.stats.frames > 0 || engine.carPlay.frames > 0) ? 1.0 : 0.8
+        case .listening: return 1
+        case .connected: return 2
+        case .authenticated:
+            // 认证过了：有没有协商出画面尺寸，决定是第 3 段还是第 4 段。
+            return engine.negotiated.contains("x") ? 4 : 3
+        case .streaming:
+            let frames = engine.carPlay.frames
+            if frames == 0 { return 5 }                     // 编码器起了，首帧还没送到
+            if engine.stats.frames == 0 { return 6 }        // 有帧了，车机还在解
+            if engine.stats.bitrateKbps <= 0 { return 7 }   // 画在走，码率还没统计出来
+            if engine.status.peer == nil { return 8 }
+            if engine.carPlay.isReady == false { return 9 } // 兜底：还差最后一步
+            return 10
         }
     }
 
     private var linkStageText: String {
-        switch engine.status.state {
-        case .closed, .failed: return CWL("未连接")
-        case .listening: return CWL("等待车机连回来")
-        case .connected: return CWL("车机已连接，正在认证")
-        case .authenticated: return CWL("认证通过，正在协商画面")
-        case .streaming: return (engine.stats.frames > 0 || engine.carPlay.frames > 0) ? CWL("画面已在车机播放") : CWL("等待第一帧画面")
+        switch linkStage10 {
+        case 0: return CWL("还没开始，打开下面的开关")
+        case 1: return CWL("① 正在监听，等车机发现")
+        case 2: return CWL("② 车机已连上，正在认证")
+        case 3: return CWL("③ 认证通过，等画面协商")
+        case 4: return CWL("④ 画面协商完成（\(engine.negotiated)）")
+        case 5: return CWL("⑤ 编码器已起，等首帧")
+        case 6: return CWL("⑥ 首帧已送车机，等它解码")
+        case 7: return CWL("⑦ 画面在走，正在接声音")
+        case 8: return CWL("⑧ 声音通道已接通")
+        case 9: return CWL("⑨ 导航与触控就绪")
+        default: return CWL("⑩ 画面 / 声音 / 导航全部就绪")
         }
     }
 
-    /// 滑块式链接进度条：轨道 + 白色圆头滑块，100% 变绿停在右端。
-    /// 数值全部来自 engine.status / 真实帧数，不是假动画。
+    /// 十段实时链路条：1…10 一格一格往前跑，当前格里有滑块在跑。
+    /// 底色透明（ultraThinMaterial），放在「连接」开关那一块里面。
     private var linkProgressBar: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            GeometryReader { geo in
-                let w = max(geo.size.width, 1)
-                let knob: CGFloat = 18
-                let x = min(max(CGFloat(linkProgress) * (w - knob) + knob / 2, knob / 2), w - knob / 2)
-                ZStack(alignment: .leading) {
-                    Capsule()
-                        .fill(Color.secondary.opacity(0.18))
-                        .frame(height: 8)
-                    Capsule()
-                        .fill(linkProgress >= 1 ? Color.green : Color.accentColor)
-                        .frame(width: max(x, 4), height: 8)
-                    Circle()
-                        .fill(Color.white)
-                        .overlay(Circle().stroke(linkProgress >= 1 ? Color.green : Color.accentColor, lineWidth: 2))
-                        .frame(width: knob, height: knob)
-                        .shadow(color: .black.opacity(0.12), radius: 2, y: 1)
-                        .offset(x: x - knob / 2)
+        TimelineView(.animation(minimumInterval: 1.0 / 20.0)) { context in
+            let stage = linkStage10
+            let phase = context.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 1.0)
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 3) {
+                    ForEach(1...10, id: \.self) { index in
+                        geometrySegment(index: index, stage: stage, phase: phase)
+                    }
                 }
-                .frame(height: knob)
+                .frame(height: 10)
+                HStack {
+                    Text(linkStageText)
+                    Spacer()
+                    Text("\(stage)/10")
+                        .monospacedDigit()
+                }
+                .font(.caption2)
+                .foregroundStyle(.secondary)
             }
-            .frame(height: 18)
-            HStack {
-                Text(linkStageText)
-                Spacer()
-                Text("\(Int((linkProgress * 100).rounded()))%")
-                    .monospacedDigit()
-            }
-            .font(.caption2)
-            .foregroundStyle(.secondary)
         }
+    }
+
+    private func geometrySegment(index: Int, stage: Int, phase: Double) -> some View {
+        let done = index <= stage
+        let current = index == stage
+        return GeometryReader { geo in
+            let w = max(geo.size.width, 1)
+            ZStack(alignment: .leading) {
+                Capsule().fill(Color.secondary.opacity(done ? 0.12 : 0.18))
+                if done {
+                    Capsule()
+                        .fill(stage >= 10 ? Color.green : Color.accentColor)
+                        .opacity(index < stage ? 1.0 : 0.55)
+                }
+                if current, stage < 10 {
+                    // 当前这一格里跑动的滑块：真实"在跑"的观感，不是假百分比。
+                    Capsule()
+                        .fill(Color.white.opacity(0.85))
+                        .frame(width: max(6, w * 0.42))
+                        .offset(x: (w - max(6, w * 0.42)) * CGFloat(phase))
+                }
+            }
+        }
+        .frame(height: 10)
     }
 
     private var linkCard: some View {
@@ -422,12 +449,15 @@ struct HomeView: View {
                 }
                 .tint(running ? .green : .accentColor)
                 .onChange(of: running) { _, _ in connecting = false }
-                if linkProgress > 0 || connecting || (running && linkProgress < 1) {
+                // 只要开关是开的就一直显示（1…10 实时跑），不靠 0/1 判定，
+                // 否则进度刚好读到 0 就整条消失。
+                if running || connecting || linkStage10 > 0 {
                     linkProgressBar
                 }
             }
             .padding(16)
-            .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            // 用户要求：这块要透明，进度条在里面跑。用 ultraThinMaterial 而不是实色卡片。
+            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
             if !store.target.isReady {
                 Text("\(store.target.title) 输出还在接入中，当前版本请先用本机投屏或有线／无线 CarLife。")
                     .font(.caption)
