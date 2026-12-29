@@ -1012,20 +1012,86 @@ struct LogView: View {
     @EnvironmentObject private var engine: ProbeModel
     @Environment(\.dismiss) private var dismiss
     @State private var copied = false
+    /// v2.0.5r17（用户 2026-12-29 要求）：日志页加搜索，能快速、精准定位要看的那几行。
+    /// 支持多个关键词（空格分开，必须同时命中）、大小写不敏感、命中词高亮。
+    @State private var query = ""
+    @State private var onlyProblems = false
+
+    private static let quickTags: [(String, String)] = [
+        ("语音", "voice_local_mic 语音流 麦克风 mic_"),
+        ("音频", "音频 解码 underrun 欠载 pcm"),
+        ("画面", "video_size video_negotiated idr 关键帧 帧"),
+        ("导航", "navi duck 导航"),
+        ("回桌面", "car_ui video_stopped carui_audio_keep peer_closed"),
+        ("报错", "失败 error 拒绝 timeout")
+    ]
+
+    private var keywords: [String] {
+        query.split(whereSeparator: { $0 == " " || $0 == "，" || $0 == "," })
+            .map { String($0).lowercased() }
+            .filter { !$0.isEmpty }
+    }
+
+    private var filtered: [String] {
+        let lines = engine.logs
+        var out: [String] = []
+        for line in lines {
+            let lower = line.lowercased()
+            if onlyProblems,
+               !(lower.contains("失败") || lower.contains("error") || lower.contains("拒绝")
+                 || lower.contains("timeout") || lower.contains("超时")) { continue }
+            var hit = true
+            for key in keywords where !lower.contains(key) { hit = false; break }
+            if hit { out.append(line) }
+        }
+        return out
+    }
+
+    /// 命中词加底色，方便一眼找到。
+    private func highlighted(_ line: String) -> AttributedString {
+        var attr = AttributedString(line)
+        for key in keywords {
+            var search = attr.startIndex..<attr.endIndex
+            while let range = attr[search].range(of: key, options: [.caseInsensitive]) {
+                attr[range].backgroundColor = .yellow.opacity(0.45)
+                attr[range].font = .system(size: 12, weight: .semibold, design: .monospaced)
+                search = range.upperBound..<attr.endIndex
+                if search.isEmpty { break }
+            }
+        }
+        return attr
+    }
 
     var body: some View {
         NavigationStack {
             List {
-                if engine.logs.isEmpty {
-                    Text("还没有日志").foregroundStyle(.secondary)
+                Section {
+                    Toggle("只看报错行", isOn: $onlyProblems)
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(Self.quickTags, id: \.0) { tag in
+                                Button(tag.0) { query = tag.1 }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
+                            }
+                        }
+                        .padding(.vertical, 2)
+                    }
+                } footer: {
+                    Text(engine.logs.isEmpty ? "还没有日志"
+                         : "共 \(engine.logs.count) 行，当前筛选出 \(filtered.count) 行。多个关键词用空格分开，要同时命中才算。")
+                }
+                if filtered.isEmpty {
+                    Text(engine.logs.isEmpty ? "还没有日志" : "没有命中的行").foregroundStyle(.secondary)
                 } else {
-                    ForEach(Array(engine.logs.enumerated().reversed()), id: \.offset) { _, line in
-                        Text(line)
+                    ForEach(Array(filtered.enumerated().reversed()), id: \.offset) { _, line in
+                        Text(highlighted(line))
                             .font(.caption.monospaced())
                             .textSelection(.enabled)
                     }
                 }
             }
+            .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: "搜日志：语音 / 麦克风 / video_size / peer_closed")
             .task {
                 engine.refreshLogSnapshot()
                 while !Task.isCancelled {
@@ -1047,7 +1113,11 @@ struct LogView: View {
                 ToolbarItemGroup(placement: .topBarTrailing) {
                     ShareLink(item: engine.logFileURL) { Image(systemName: "square.and.arrow.up") }
                     Button("复制") {
-                        UIPasteboard.general.string = engine.logText()
+                        // 有筛选条件就复制筛出来的那几行，方便直接把现场发给我。
+                        let text = query.isEmpty && !onlyProblems
+                            ? engine.logText()
+                            : filtered.joined(separator: "\n")
+                        UIPasteboard.general.string = text
                         copied = true
                     }
                     Button("清空") { engine.clearLogs() }
