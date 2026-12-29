@@ -343,7 +343,9 @@ final class LocalCarPlaySource: ObservableObject {
     /// 自动档换了目标画布（车机上报新尺寸）时按新尺寸重渲染。
     /// 走 scheduleRestart：只重建本机 CarPlay 这一侧，车机那条 CarLife 通道不断。
     func applyRenderSize(width: Int, height: Int) {
-        guard width >= 320, width <= 3840, height >= 240, height <= 2160,
+        // v2.0.5r11：车机画布可以是竖屏 1080×2264，高度上限从 2160 放宽到 2400，
+        // 否则这条 guard 直接 return，CarPlay 还按旧的 1920×914 渲染 —— 竖屏就被拉偏。
+        guard width >= 240, width <= 3840, height >= 240, height <= 2400,
               width % 2 == 0, height % 2 == 0 else { return }
         guard width != preferredWidth || height != preferredHeight else { return }
         onLog?("carplay_render_size target=\(width)x\(height) previous=\(preferredWidth)x\(preferredHeight)")

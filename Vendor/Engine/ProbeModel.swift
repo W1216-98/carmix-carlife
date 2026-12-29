@@ -1244,12 +1244,16 @@ final class ProbeModel: NSObject, ObservableObject {
         case .keyframe:
             // 这条会话一帧都还没发出去、车机又在要关键帧：把缓存的关键帧直接补上，
             // 车机不用等编码器再产一个 IDR（以前这里是 1~2 秒黑屏）。
-            if framesThisSession == 0, let idr = cachedIDR, let send = videoSend {
+            if framesThisSession == 0, let send = videoSend {
                 let now = ProcessInfo.processInfo.systemUptime
                 if now - lastIDRRetryAt > 1.0 {
                     lastIDRRetryAt = now
-                    send(idr, true)
-                    log("car_ui_instant_idr_retry 车机请求画面：立刻补发缓存关键帧 bytes=\(idr.count)")
+                    if let idr = cachedIDR, cachedIDRKey == activeEncodeKey {
+                        send(idr, true)
+                        log("car_ui_instant_idr_retry 车机请求画面：补发缓存关键帧 bytes=\(idr.count)")
+                    } else {
+                        log("car_ui_instant_idr_stale 缓存关键帧尺寸和当前编码参数不一致，改要新关键帧")
+                    }
                 }
             }
             carPlay.requestKeyFrame(); telemetry.recordKeyframeRequest()
@@ -1887,6 +1891,9 @@ final class ProbeModel: NSObject, ObservableObject {
 
     /// v2.0.5：最近一个关键帧（含参数集），车机重连时先补这一帧。
     private var cachedIDR: Data?
+    /// v2.0.5r11：缓存的关键帧属于哪一套编码参数。尺寸变了还发旧 IDR，
+    /// 车机解码器对不上 SPS/PPS 会直接丢帧，用户看到的就是「回来一直黑」。
+    private var cachedIDRKey: String?
     /// v2.0.5r2：当前这条视频会话的发送闭包 + 已写帧数。
     /// 车机重新接入后要先等它发出 video_requested，再补缓存关键帧 ——
     /// 02:33:32 那次是在会话关闭前 0 秒发的，等于发进了一个已经死掉的管道，还是黑屏。
@@ -1914,7 +1921,10 @@ final class ProbeModel: NSObject, ObservableObject {
         send = { [weak self] bytes, keyframe in
             transportSend(bytes, keyframe)
             guard keyframe else { return }
-            DispatchQueue.main.async { self?.cachedIDR = bytes }
+            DispatchQueue.main.async {
+                self?.cachedIDR = bytes
+                self?.cachedIDRKey = self?.activeEncodeKey
+            }
         }
         var encWidth = outputWidthOverride > 0 ? outputWidthOverride : width
         var encHeight = outputHeightOverride > 0 ? outputHeightOverride : height
@@ -1947,7 +1957,7 @@ final class ProbeModel: NSObject, ObservableObject {
         let key = "\(String(describing: videoTransport))|\(encWidth)x\(encHeight)@\(encFPS)|\(encBitrate)"
         if activeEncodeKey == key {
             videoSend = send
-            if let idr = cachedIDR {
+            if let idr = cachedIDR, cachedIDRKey == key {
                 send(idr, true)
                 log("car_ui_instant_idr 回连立刻补发缓存关键帧 bytes=\(idr.count)（不用等编码器）")
             }

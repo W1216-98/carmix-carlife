@@ -86,7 +86,7 @@ final class CarLifeUSBAudioBridge {
     /// v1.9.2：语音开口预垫块数。1.8.7 为了抗抖把它抬到 14 块（≈298ms），
     /// 代价是导航播报比画面晚 0.3 秒、句首听着拖。现在语音有自己的时钟锚点、
     /// 也有静音补块顶着，不再需要这么厚的垫子，回落 2 块（≈43ms），句首跟上画面。
-    private static let alertLeadBlocks: Int64 = 10
+    private static let alertLeadBlocks: Int64 = 20
     /// 桥侧真实欠载计数（按 48k 主机时钟落后两块以上算一次），只用于日志诊断。
     private var underrunEvents = 0
     /// 上一次真正往 CarLife 发出音频块的时刻（v1.9.2 真欠载判定用）。

@@ -342,19 +342,23 @@ final class LocalNativeReceiver {
         // v2.0.3r7：同一次录音只补一次播放键。01:29:47 日志里连补 6 次，
         // 每补一次音乐就被推一下，听起来像一直在重头放。
         let now = ProcessInfo.processInfo.systemUptime
-        guard now - lastMediaPlayAt > 1.2 else {
+        guard now - lastMediaPlayAt > 0.8 else {
             log("media_play_skipped 1.2 秒内已补过播放键，不重复发")
             return
         }
         lastMediaPlayAt = now
-        queue.async { [weak self] in
+        let press = { [weak self] in
             guard let self else { return }
             for session in self.sessions.values {
                 guard let media = session.media else { continue }
                 media.pressHID(CarPlayInfo.HID.media, Data([CarPlayInfo.MediaKey.play.rawValue]), release: Data([0]))
             }
         }
-        log("media_play_sent 录音结束，给 iPhone 补播放键把音乐拉回来")
+        queue.async { press() }
+        // v2.0.5r11：iOS 打开麦克风时会把音乐停掉，一次播放键有时被它自己吞掉（日志里
+        // 18:06:20 补了键、音乐还是没回来）。1 秒后再补一次，只补两次，不会一直推。
+        queue.asyncAfter(deadline: .now() + 1.0) { press() }
+        log("media_play_sent 录音结束，给 iPhone 补播放键把音乐拉回来（1 秒后再补一次）")
     }
     /// 麦克风静音判定录完：交给上层结束让位、补播放键。
     var onVoiceFinished: (() -> Void)?

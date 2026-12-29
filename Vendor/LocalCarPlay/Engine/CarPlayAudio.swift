@@ -922,10 +922,9 @@ private final class NativeMicrophone {
         }
         let now = ProcessInfo.processInfo.systemUptime
         if peak > 0.004 { lastLoudAt = now; return }
-        guard now - lastLoudAt > 1.2, active else { return }
-        onLog?(CWL("mic_silence_stop 麦克风连续 1.2 秒没声音：判定这句录完，停止采集并把音乐接回"))
-        onSilence?()
-        stop()
+        // v2.0.5r11：这里原来「连续 1.2 秒没声音就停麦」——微信里说话中间停顿是常态，
+        // 18:10:37 日志就是 mic_udp 刚发 50 包、紧接着 mic_silence_stop 把麦停掉，
+        // 后半句直接被吞。现在只在日志里记「安静」，不再停麦；停麦只由 iOS 关流决定。
     }
     func stop() {
         guard active else { return }; active = false

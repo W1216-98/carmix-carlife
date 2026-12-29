@@ -46,7 +46,8 @@ final class CarPlayMediaSession {
     private(set) var videoSourceActive = false
     var onLog: ((String) -> Void)?
     /// v2.0.3r7：先放音、后开麦的间隔（对齐 CarMode 的 1.7 秒）。
-    static var voiceUplinkDelay: TimeInterval = 1.5
+    /// v2.0.5r11：取消 1.5 秒延迟。iOS 的 100 流只活 1~2 秒，延迟等于整句都错过。
+    static var voiceUplinkDelay: TimeInterval = 0
     /// 麦克风静音判定「这句录完了」：往上告诉接收器，把音乐让位结束、补播放键。
     var onVoiceFinished: (() -> Void)?
     var onBrowserAudio: ((Int, AVAudioPCMBuffer, UInt64) -> Void)?
@@ -111,6 +112,9 @@ final class CarPlayMediaSession {
                        audioConnectionIDs[type.intValue] == connectionID.uint64Value {
                         if let microphonePort, requestsMicrophone {
                             existing.updateMicrophonePort(microphonePort)
+                            // v2.0.5r11：iOS 每次重协商都换 streamConnectionID 时也会走到下面新建，
+                            // 但只要还复用同一条流，就把麦克风保证在跑（重复调用无副作用）。
+                            existing.beginVoiceCapture(microphonePort: microphonePort)
                         }
                         replies.append(["type": type, "dataPort": existing.dataPort, "controlPort": existing.controlPort,
                                         "streamConnectionID": connectionID])
@@ -402,6 +406,12 @@ final class CarPlayMediaSession {
                 // 屏幕流是真被停了，这个必须跟着停；iPhone 重开会重新 SETUP 110，
                 // 我们已经把显示层和解码器保住了，回来时不用重建。
                 stopVideoSource()
+            } else if type.intValue == 100 {
+                // v2.0.5r11：100 是语音流，iOS 说完一句就会 TEARDOWN，1~2 秒后又 SETUP。
+                // 以前这里直接 stopAudio(100) 把麦克风停掉，下一句又得重新起引擎（还要撞 2003329396）。
+                // 现在麦克风保持常驻，只把音乐接回来 —— 用户要求「录完音乐继续」。
+                onVoiceFinished?()
+                onLog?("carplay_voice_hold 100 流 TEARDOWN：麦克风常驻不断，音乐接回")
             } else {
                 stopAudio(type.intValue)
             }

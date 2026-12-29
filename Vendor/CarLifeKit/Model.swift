@@ -53,7 +53,8 @@ struct CarLifeConfig: Equatable {
     /// CarLife's standard-screen tiers include 1920x1140, so the height ceiling must reach it
     /// or the negotiated picture is scaled to 1920x1080 and the aspect ratio is wrong.
     var maxWidth = 1920
-    var maxHeight = 1140
+    // v2.0.5r11：竖屏车机报 1080×2264，1140 的上限会把它压成横屏，这里放宽到 2400。
+    var maxHeight = 2400
     /// 用户在「显示」里手动设的输出尺寸。nil = 自动，跟随对端上报的屏幕（CarLifeAutoScreen）。
     var preferredOutputWidth: Int?
     var preferredOutputHeight: Int?
@@ -83,7 +84,7 @@ struct CarLifeConfig: Equatable {
     }
 
     func validate() throws {
-        guard (16...1920).contains(maxWidth), (16...1140).contains(maxHeight),
+        guard (16...1920).contains(maxWidth), (16...2400).contains(maxHeight),
               (1...60).contains(fps) else {
             throw CarLifeConfigError.invalidGeometry
         }
