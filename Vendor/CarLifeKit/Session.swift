@@ -842,19 +842,40 @@ final class CarLifeSession {
     /// USB audio is opt-in and never changes the default Bluetooth session's announcements.
     /// Build-142 sends one mixed 48 kHz stereo lane; prompts and voice are mixed on the phone.
     @discardableResult
+    /// v2.0.5r13（用户 2026-12-29 点名）：车机一回到它自己的桌面（不再显示 CarPlay 画面），
+    /// 我们就收到 video_stopped，这里以前把 streaming 置 false，于是下面 sendPCM 的
+    /// `streaming` 条件全部落空 —— 音频包一个都发不出去，音乐当场静音，而且「停顿一秒都不行」
+    /// 也做不到。画面停不等于音频停：CarLife 第 3 条音频道在会话期内一直可用。
+    private(set) var audioKeepsWhenVideoStopped = true
+    private var carUIAudioPackets = 0
+
     func sendPCM(_ lane: CarLifeAudioLane, data: Data, timestamp: UInt32 = 0) -> Bool {
         // CarMix 改过：音频 lane 不再要求 USB 配件会话，无线 CarLife 的 7 条 TCP 通道里
         // 第 3 条就是音频道，同一套消息号照样能送，这样「随画面传输」在 Wi-Fi 下也能出声。
-        guard config.usbAudioEnabled, authenticated, streaming,
+        guard config.usbAudioEnabled, authenticated,
+              streaming || audioKeepsWhenVideoStopped,
               lane == .music, data.count == lane.packetBytes else { return false }
+        if !streaming, !audioStreamOpen {
+            // 车机停画面时把音频道也一起收了，这里重开一次，保证音乐不断档。
+            audioStreamOpen = false
+            diagnostic("carui_audio_reopen 车机已停画面，重开第 3 条音频道让音乐继续")
+        }
         if !audioStreamOpen {
             guard write(CarLifeMessage(channel: lane.rawValue, id: lane.initID,
                 payload: lane.initialization)) else { return false }
             audioStreamOpen = true
             diagnostic("usb_audio_started channel=3 rate=48000 channels=2 format=s16le chunk=4096")
         }
-        return write(CarLifeMessage(channel: lane.rawValue, id: lane.dataID,
-            payload: data, timestamp: timestamp))
+        let ok = write(CarLifeMessage(channel: lane.rawValue, id: lane.dataID,
+                                     payload: data, timestamp: timestamp))
+        if !streaming {
+            // 车机停画面期间也留证：每 100 包（约 2.1 秒）打一行，日志里能直接看出音乐没断。
+            carUIAudioPackets += 1
+            if carUIAudioPackets % 100 == 1 {
+                diagnostic("carui_audio_keep packets=\(carUIAudioPackets) sent=\(ok)")
+            }
+        }
+        return ok
     }
     func stopPCM(_ lane: CarLifeAudioLane) {
         guard audioStreamOpen, lane == .music else { return }
