@@ -48,15 +48,17 @@
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
 	<key>NSBluetoothAlwaysUsageDescription</key>
-	<string>需要蓝牙权限，以便与车机配对并传输声音。</string>
+	<string>需要蓝牙权限：本机作为 CarPlay 接收端时要和这台 iPhone 建立连接、传声音。</string>
 	<key>NSBonjourServices</key>
 	<array>
 		<string>_airplay._tcp</string>
 	</array>
-	<key>NSMicrophoneUsageDescription</key>
-	<string>接收 CarPlay 时，语音输入需要把 iPhone 麦克风的声音送回 CarPlay，否则对方听不到。</string>
+	<key>NSHotspotConfigurationUsageDescription</key>
+	<string>需要加入 Wi-Fi 热点，才能让这台 iPhone 与本机接收端处在同一网络。</string>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>在本机接收 CarPlay 画面，并在局域网里让浏览器查看同一画面。</string>
+	<string>本机要在同一个局域网里接收这台 iPhone 的 CarPlay 画面，并让车机浏览器查看同一画面；iPhone 需要能发现本机。</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>车机侧语音输入（微信语音、Siri）需要 iPhone 麦克风的声音，否则对方听不到。</string>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>
@@ -65,7 +67,9 @@
 	<key>UIBackgroundModes</key>
 	<array>
 		<string>audio</string>
+		<string>bluetooth-central</string>
 		<string>external-accessory</string>
+		<string>bluetooth-peripheral</string>
 	</array>
 	<key>UILaunchScreen</key>
 	<dict/>
@@ -76,6 +80,9 @@
 	<key>UISupportedInterfaceOrientations</key>
 	<array>
 		<string>UIInterfaceOrientationPortrait</string>
+		<string>UIInterfaceOrientationPortraitUpsideDown</string>
+		<string>UIInterfaceOrientationLandscapeLeft</string>
+		<string>UIInterfaceOrientationLandscapeRight</string>
 	</array>
 </dict>
 </plist>
