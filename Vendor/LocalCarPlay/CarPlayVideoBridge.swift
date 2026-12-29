@@ -202,7 +202,9 @@ final class CarPlayVideoBridge {
         let auxiliary = [kCVPixelBufferPoolAllocationThresholdKey as String: 6] as CFDictionary
         guard CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(nil, pool, auxiliary, &output) == kCVReturnSuccess,
               let output else { return }
-        let geometry = CarLifeProjectionGeometry(sourceWidth: CVPixelBufferGetWidth(input), sourceHeight: CVPixelBufferGetHeight(input), outputWidth: width, outputHeight: height)
+        // 用户要「车机铺满」：默认裁切铺满，而不是上下补黑边。
+        let fillMode = (UserDefaults.standard.object(forKey: "carmix.canvas.fill") as? Bool) ?? true
+        let geometry = CarLifeProjectionGeometry(sourceWidth: CVPixelBufferGetWidth(input), sourceHeight: CVPixelBufferGetHeight(input), outputWidth: width, outputHeight: height, fill: fillMode)
         let bounds = CGRect(x: 0, y: 0, width: width, height: height)
         let image = CIImage(cvPixelBuffer: input).transformed(by: CGAffineTransform(scaleX: geometry.scale, y: geometry.scale))
             .transformed(by: CGAffineTransform(translationX: geometry.x, y: geometry.y))

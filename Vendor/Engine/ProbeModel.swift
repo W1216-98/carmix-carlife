@@ -413,7 +413,7 @@ final class ProbeModel: NSObject, ObservableObject {
     /// 读设置页那份 JSON 而不是复制一份状态，避免两处不一致。
     /// v2.0.5r18：iPhone 侧 CarPlay 渲染画布档位。
     /// fixed720（默认）/ fixed1080 / follow（跟随车机横屏）。
-    @Published var renderCanvasMode: String = UserDefaults.standard.string(forKey: "carmix.receiver.canvas") ?? "follow" {
+    @Published var renderCanvasMode: String = UserDefaults.standard.string(forKey: "carmix.receiver.canvas") ?? "fixed720" {
         didSet {
             UserDefaults.standard.set(renderCanvasMode, forKey: "carmix.receiver.canvas")
             syncCarPlayGeometry()

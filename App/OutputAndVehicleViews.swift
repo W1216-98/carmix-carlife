@@ -5,6 +5,7 @@ import SwiftUI
 struct OutputDetailView: View {
     @EnvironmentObject private var engine: ProbeModel
     @EnvironmentObject private var display: DisplayStore
+    @AppStorage("carmix.canvas.fill") private var canvasFill = true
 
     var body: some View {
         List {
@@ -41,7 +42,17 @@ struct OutputDetailView: View {
             } header: {
                 Text("iPhone 画面（CarPlay 画布）")
             } footer: {
-                Text("这一项只管 iPhone 自己那一侧的 CarPlay 画布，固定横屏，不会因为车机报竖屏就把你的画面转成竖条。车机那边按它自己的屏幕等比适配，尺寸不一样就补黑边、绝不拉伸。改完下次连车机生效。")
+                Text("默认 1280 × 720 横屏，iPhone 这一侧永远是横的，不会因为车机报竖屏就变成竖条。车机那边按它自己的真实分辨率输出，比例不同时按下面的「车机铺满方式」处理。改完下次连车机生效。")
+            }
+            Section {
+                Picker(selection: $canvasFill) {
+                    Text("裁切铺满（默认，无黑边）").tag(true)
+                    Text("保持比例（补黑边）").tag(false)
+                } label: {
+                    line("rectangle.fill", .purple, "车机铺满方式", canvasFill ? "裁切铺满" : "补黑边")
+                }
+            } footer: {
+                Text("裁切铺满是把画面等比放大到铺满车机屏幕，超出边缘裁掉——没有黑边；保持比例会看到黑边。都不拉伸、不变形。")
             }
             Section {
                 if engine.negotiated == "未协商" {
