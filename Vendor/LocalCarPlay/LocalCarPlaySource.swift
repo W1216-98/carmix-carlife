@@ -68,6 +68,9 @@ final class LocalCarPlaySource: ObservableObject {
     private let receiver = LocalNativeReceiver()
     private let probe = SameDeviceProbe()
     private let keepAlive = BackgroundKeepAlive()
+    /// v2.0.6r3：后台投屏音轨的「想要/不要」意图 + 重试计数（CarMode 的进后台即起、失败重试）。
+    private var backgroundTrackWanted = false
+    private var backgroundTrackRetry = 0
     @Published private(set) var backgroundIsRunning = false
     @Published private(set) var previewIsPaused = false
     private var run = UUID()
@@ -423,7 +426,7 @@ final class LocalCarPlaySource: ObservableObject {
     /// Closes every socket and resets the per-run state without touching the restart budget or
     /// notifying the CarLife side, so an automatic restart cannot tear the car link down.
     private func teardownRun(preserveBackground: Bool = false) {
-        if !preserveBackground { keepAlive.stop(); backgroundIsRunning = false }
+        if !preserveBackground { backgroundTrackWanted = false; backgroundTrackRetry = 0; keepAlive.stop(); backgroundIsRunning = false }
         run = UUID(); previewGate.reset(); probe.stop(); receiver.stop(); bridge.resetSource()
         audioBridge.stop()
         streamReadiness = CarPlaySourceFrameReadiness()
@@ -515,20 +518,72 @@ final class LocalCarPlaySource: ObservableObject {
     /// CarPlay 会话和 CarLife 推送续住，点回来立刻有画面。
     @discardableResult
     func startCarUITrack() -> Bool {
+        backgroundTrackWanted = true; backgroundTrackRetry = 0
         let ok = keepAlive.start()
         backgroundIsRunning = ok
         onLog?(ok ? "后台投屏音轨已启动（返回车机桌面）" : "后台投屏音轨未启动：Session activation failed（返回车机桌面）")
         return ok
     }
 
+    /// v2.0.6r3：对齐 CarMode 的「进后台就起、失败重试」。
+    ///
+    /// 参考日志（2026-12-28 17:15~17:16 那份）里它一进后台就试：
+    ///   `进入后台，无线 CarLife输出，后台投屏音轨未启动`
+    ///   `后台投屏音轨未启动：Session activation failed`（失败会一直试）
+    ///   `后台投屏音轨已启动`（17:16:12 出画后拿到会话）
+    /// 我们原来只在「点车辆图标回车机桌面」才起，所以只要用户不点车辆图标、直接锁屏或切后台，
+    /// 就没有这条续命音轨，iOS 十秒后把 App 挂起，回来就是黑屏重连。
+    ///
+    /// 麦克风不再被抢：CarPlayAudio 起采时会 `BackgroundKeepAlive.standDownAllForCapture()` 让出，
+    /// 采完 `restoreAllAfterCapture()` 接回，这条路 v2.0.5 已经验证过。
+    func ensureBackgroundTrack(reason: String) {
+        guard isActive else { return }
+        backgroundTrackWanted = true
+        let ok = keepAlive.start()
+        backgroundIsRunning = ok
+        if ok {
+            backgroundTrackRetry = 0
+            onLog?("后台投屏音轨已启动（\(reason)）")
+        } else {
+            onLog?("后台投屏音轨未启动：Session activation failed（\(reason)）")
+            scheduleBackgroundTrackRetry(reason: reason)
+        }
+    }
+    private func scheduleBackgroundTrackRetry(reason: String) {
+        guard backgroundTrackWanted, backgroundTrackRetry < 5 else { return }
+        backgroundTrackRetry += 1
+        let attempt = backgroundTrackRetry
+        DispatchQueue.main.asyncAfter(deadline: .now() + Double(attempt) * 1.5) { [weak self] in
+            guard let self, self.backgroundTrackWanted, self.isActive else { return }
+            let ok = self.keepAlive.start()
+            self.backgroundIsRunning = ok
+            if ok {
+                self.onLog?("后台投屏音轨已启动（\(reason)，第 \(attempt) 次重试）")
+                self.backgroundTrackRetry = 0
+            } else {
+                self.onLog?("后台投屏音轨仍未启动：Session activation failed（\(reason)，第 \(attempt) 次）")
+                self.scheduleBackgroundTrackRetry(reason: reason)
+            }
+        }
+    }
+    /// 回前台且车机不在桌面时，把这条静音音轨收掉，画面里不留第二套音频对象。
+    func releaseBackgroundTrackOnForeground(carUIHold: Bool) {
+        guard !carUIHold else { return }
+        backgroundTrackWanted = false; backgroundTrackRetry = 0
+        guard backgroundIsRunning else { return }
+        keepAlive.stop(); backgroundIsRunning = false
+        onLog?("后台投屏音轨已停止（回到前台，车机不在桌面）")
+    }
+
     func setBackgroundEnabled(_ enabled: Bool) {
         if var last = lastStart { last.background = enabled; lastStart = last }
-        // v2.0.5r2（用户 2026-12-29 点名）：这条音轨只允许「返回车机桌面」那一刻开，
-        // 在 CarPlay 画面里、App 一启动都不许开 —— 否则它会和麦克风抢同一台 AVAudioEngine。
+        // v2.0.6r3：这条音轨的「起」改由 ensureBackgroundTrack（进后台即起、失败重试）负责，
+        // 这里只处理关；录音前让出仍走 BackgroundKeepAlive.standDownAllForCapture()。
         guard isActive || isRecovering else { return }
-        if !enabled { keepAlive.stop(); backgroundIsRunning = false }
+        if !enabled { backgroundTrackWanted = false; keepAlive.stop(); backgroundIsRunning = false }
     }
     func stopCarUITrack() {
+        backgroundTrackWanted = false; backgroundTrackRetry = 0
         guard backgroundIsRunning else { return }
         keepAlive.stop(); backgroundIsRunning = false
         onLog?("后台投屏音轨已停止（车机已回到 CarPlay 画面）")

@@ -745,6 +745,8 @@ final class ProbeModel: NSObject, ObservableObject {
         refreshNetwork()
         wifiPath.start()
         carPlay.resume()
+        // v2.0.6r3：回前台、车机不在桌面时，把进后台起的那条静音音轨收掉（画面里只留一套音频对象）。
+        carPlay.releaseBackgroundTrackOnForeground(carUIHold: carUIHold)
         applyPreviewPolicy()
         if uiTimer == nil {
             let timer = Timer(timeInterval: 2, repeats: true) { [weak self] _ in
@@ -1550,7 +1552,12 @@ final class ProbeModel: NSObject, ObservableObject {
             log("wifi_profile_deleted remaining=\(wifiProfiles.count)")
         } catch { wifiProfileError = true; wifiProfileStatus = "删除密码失败，请解锁手机后重试。" }
     }
-    func backgrounded() { carPlay.suspendLocalPreview() }
+    func backgrounded() {
+        // v2.0.6r3：对齐 CarMode —— 进后台就把「后台投屏音轨」拉起来（失败重试），
+        // 不再只在「点车辆图标回车机桌面」时开。不发画中画这条路也要有续命音轨。
+        if isRunning { carPlay.ensureBackgroundTrack(reason: "切后台") }
+        carPlay.suspendLocalPreview()
+    }
     /// Leaving the foreground on a background-enabled run must not suspend the local preview
     /// when the picture is being forwarded to the head unit: the bridge keeps decoding.
     func backgroundedKeepingStream() {
@@ -1558,6 +1565,9 @@ final class ProbeModel: NSObject, ObservableObject {
         guard isRunning else { carPlay.suspendLocalPreview(); return }
         if !backgroundEnabled { backgroundEnabled = true }
         carPlay.setBackgroundEnabled(true)
+        // v2.0.6r3：进后台即起后台投屏音轨（CarMode 同款，失败会自动重试）。
+        // 画面里有画中画撑着、音轨负责把音频会话和会话寿命续住，两条一起上才不容易被挂起。
+        carPlay.ensureBackgroundTrack(reason: "切后台（画中画）")
         // v2.0.3r2：先进画中画。进了画中画，系统替我们保着这一路视频，
         // CarPlay 会话、CarLife 推送、音乐导航都在后台继续跑；回到前台不用重连、不用重建。
         // 只有设备不支持/帧还没进层时才退回原来的「暂停手机预览」。
@@ -1566,14 +1576,11 @@ final class ProbeModel: NSObject, ObservableObject {
         } else {
             carPlay.suspendPreviewOnly()
         }
-        // v2.0.5：明确打一条「后台投屏音轨」，和 CarMode 日志同口径，
-        // 下次对比两边日志时一眼能看出我们后台到底有没有把投屏续住。
+        // v2.0.6r3：进后台先起音轨（上面已 ensure），这里只按结果打口径，和 CarMode 日志对齐。
         if carPlay.backgroundIsRunning {
             log("后台投屏音轨已启动：画中画+静音音轨接手，CarPlay 会话与 CarLife 推送后台继续")
-        } else if carUIHold {
-            log("后台投屏音轨未启动：Session activation failed（车机已回桌面，音轨没拿到音频会话）")
         } else {
-            log("后台投屏音轨按规则不开：还在 CarPlay 画面里，只靠画中画保活")
+            log("后台投屏音轨未启动：Session activation failed（会在后台继续重试）")
         }
         log("local_preview_kept_alive background_keepalive=\(carPlay.backgroundIsRunning)")
     }
