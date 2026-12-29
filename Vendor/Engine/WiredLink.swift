@@ -50,6 +50,9 @@ final class CarLifeWiredLink: NSObject, StreamDelegate, CarLifeSessionHost {
     /// 「显示」里手动设的输出尺寸；nil 表示自动跟随车机上报。由 ProbeModel 每次启动前写入。
     var preferredOutput: (width: Int, height: Int)?
     var preferPortrait = false
+    /// 见 CarLifeConfig.desiredLandscape / forcedOrientation。
+    var desiredLandscape = false
+    var forcedOrientation = "auto"
     /// 「显示 → 帧率上限」手动值；0 = 自动，听对端。
     var preferredFPS = 0
     private var startedAt: Double = 0
@@ -208,6 +211,8 @@ final class CarLifeWiredLink: NSObject, StreamDelegate, CarLifeSessionHost {
         config.preferredOutputWidth = preferredOutput?.width
         config.preferredOutputHeight = preferredOutput?.height
         config.preferPortrait = preferPortrait
+        config.desiredLandscape = desiredLandscape
+        config.forcedOrientation = forcedOrientation
         config.forcedFPS = preferredFPS
         if preferredFPS > 0 { config.fps = preferredFPS }
         var deviceInfo = CarLifeDeviceInfo()

@@ -413,13 +413,36 @@ final class ProbeModel: NSObject, ObservableObject {
     /// 读设置页那份 JSON 而不是复制一份状态，避免两处不一致。
     /// v2.0.5r18：iPhone 侧 CarPlay 渲染画布档位。
     /// fixed720（默认）/ fixed1080 / follow（跟随车机横屏）。
-    @Published var renderCanvasMode: String = UserDefaults.standard.string(forKey: "carmix.receiver.canvas") ?? "fixed720" {
+    @Published var renderCanvasMode: String = ProbeModel.migratedCanvasMode() {
         didSet {
             UserDefaults.standard.set(renderCanvasMode, forKey: "carmix.receiver.canvas")
             syncCarPlayGeometry()
             log("render_canvas_mode \(renderCanvasMode) iphone=\(renderCanvasSize.0)x\(renderCanvasSize.1)（iPhone 侧永远横屏，车机按自己屏幕等比适配）")
         }
     }
+    /// v2.0.5r24：老版本把 "follow" 写进了 UserDefaults，光改默认值不生效——
+    /// build110 日志里没有 render_canvas_fixed，说明手机上存的还是 follow，iPhone 画布
+    /// 于是继续跟着车机的 1080×2264 变成竖条。这里按 schema 号一次性迁移回横屏。
+    static func migratedCanvasMode(defaults: UserDefaults = .standard) -> String {
+        let schema = 2
+        let stored = defaults.integer(forKey: "carmix.receiver.canvas.schema")
+        if stored < schema {
+            defaults.set(schema, forKey: "carmix.receiver.canvas.schema")
+            defaults.set("fixed720", forKey: "carmix.receiver.canvas")
+            return "fixed720"
+        }
+        return defaults.string(forKey: "carmix.receiver.canvas") ?? "fixed720"
+    }
+
+    /// 车机画布方向：auto / landscape / portrait，用户在「显示」里选。
+    var huOrientationMode: String {
+        defaults.string(forKey: "carmix.hu.orientation") ?? "auto"
+    }
+    /// iPhone 画布是不是横的——车机画布方向要跟它一致才能铺满。
+    var renderCanvasIsLandscape: Bool {
+        renderCanvasMode != "follow" && renderCanvasSize.0 >= renderCanvasSize.1
+    }
+
     /// 对应档位的固定画布尺寸，永远是横屏（宽 > 高）。
     var renderCanvasSize: (Int, Int) {
         switch renderCanvasMode {
@@ -869,6 +892,8 @@ final class ProbeModel: NSObject, ObservableObject {
                 link.preferredOutput = outputWidthOverride > 0 && outputHeightOverride > 0
                     ? (outputWidthOverride, outputHeightOverride) : nil
                 link.preferPortrait = displayOrientationIsPortrait
+                link.desiredLandscape = renderCanvasIsLandscape
+                link.forcedOrientation = huOrientationMode
                 link.preferredFPS = outputFrameCap
                 link.delegate = accessoryObserver
                 wired = link
@@ -895,6 +920,8 @@ final class ProbeModel: NSObject, ObservableObject {
                     config.preferredOutputWidth = outputWidthOverride > 0 ? outputWidthOverride : nil
                     config.preferredOutputHeight = outputHeightOverride > 0 ? outputHeightOverride : nil
                     config.preferPortrait = displayOrientationIsPortrait
+                    config.desiredLandscape = renderCanvasIsLandscape
+                    config.forcedOrientation = huOrientationMode
                     config.forcedFPS = outputFrameCap
                     config.fps = outputFrameCap > 0 ? outputFrameCap : config.fps
                     #if DEBUG
@@ -921,6 +948,8 @@ final class ProbeModel: NSObject, ObservableObject {
                 config.preferredOutputWidth = outputWidthOverride > 0 ? outputWidthOverride : nil
                 config.preferredOutputHeight = outputHeightOverride > 0 ? outputHeightOverride : nil
                 config.preferPortrait = displayOrientationIsPortrait
+                config.desiredLandscape = renderCanvasIsLandscape
+                config.forcedOrientation = huOrientationMode
                 config.forcedFPS = outputFrameCap
                 config.fps = outputFrameCap > 0 ? outputFrameCap : config.fps
                 #if DEBUG

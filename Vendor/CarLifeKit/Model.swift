@@ -60,6 +60,12 @@ struct CarLifeConfig: Equatable {
     var preferredOutputHeight: Int?
     /// 「屏幕方向」选了竖屏：自动档把对端画布转 90°，给竖屏车机用。
     var preferPortrait = false
+    /// v2.0.5r24：车机画布要跟 CarPlay 画面同一个方向，才能真铺满。
+    /// iPhone 侧画布是横的（16:9），车机却报 1080×2264 竖屏时，直接把画布按 2264×1080 发，
+    /// 车机横屏显示就是四边全满；不旋转内容（内容本来就是横的）。
+    var desiredLandscape = false
+    /// "auto" / "landscape" / "portrait"：用户在「显示 → 车机屏幕方向」里的选择。
+    var forcedOrientation = "auto"
     var fps = 30
     /// 用户在「显示 → 帧率上限」里手动设的值。>0 时按它出帧，不再被对端上报的 fps 压回去；
     /// 0 = 自动，取对端上报值与 `fps` 的较小者。

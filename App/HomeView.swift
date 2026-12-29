@@ -25,17 +25,22 @@ struct HomeView: View {
 
     var body: some View {
         NavigationStack {
-            VStack(spacing: 14) {
-                statusCard
-                linkCard
-                outputRow
-                previewCard
-                touchHint
-                controlBar
-                Spacer(minLength: 0)
+            // v2.0.5r24：整页改成可滚动。之前是死 VStack，屏幕放不下时 SwiftUI 会把
+            // 预览卡压成一个小方框（用户：「搞那么大个按钮在这里我怎么看 iPhone 上的实时画布」）。
+            // 现在是：预览卡占满宽度 16:9 且永远优先，按钮缩到小尺寸放到最下面。
+            ScrollView {
+                VStack(spacing: 14) {
+                    statusCard
+                    linkCard
+                    outputRow
+                    previewCard
+                    touchHint
+                    controlBar
+                }
+                .padding(.horizontal, 16)
+                .padding(.top, 8)
+                .padding(.bottom, 20)
             }
-            .padding(.horizontal, 16)
-            .padding(.top, 8)
             .background(Color(uiColor: .systemGroupedBackground))
             .navigationTitle("CarMix-互联")
             .navigationBarTitleDisplayMode(.inline)
@@ -364,8 +369,11 @@ struct HomeView: View {
     /// 不再固定 216 高再在里面补黑边（用户原话：黑边丑死了）。
     /// 没连上时按 16:9 占位。
     private var previewAspect: CGFloat {
-        let w = engine.width > 0 ? engine.width : 1280
-        let h = engine.height > 0 ? engine.height : 720
+        // 用 iPhone 这一侧 CarPlay 画布的尺寸（默认 1280×720 横屏），不再用车机上报的
+        // 1080×2264，否则预览会跟着车机变成竖长条、还看不全。
+        let canvas = engine.renderCanvasSize
+        let w = canvas.0 > 0 ? canvas.0 : 1280
+        let h = canvas.1 > 0 ? canvas.1 : 720
         guard w > 0, h > 0 else { return 16.0 / 9.0 }
         return CGFloat(w) / CGFloat(h)
     }
@@ -392,6 +400,7 @@ struct HomeView: View {
         }
         .aspectRatio(previewAspect, contentMode: .fit)
         .frame(maxWidth: .infinity)
+        .contentShape(RoundedRectangle(cornerRadius: previewRadius, style: .continuous))
         .overlay(alignment: .bottomTrailing) {
             if engine.carPlay.frames > 0 {
                 Button { showMirror = true } label: {
@@ -441,16 +450,25 @@ struct HomeView: View {
     // MARK: - 控制
 
     private var controlBar: some View {
-        VStack(spacing: 14) {
-            // v2.0.5r22（用户 2026-12-30 01:11 + 参考图）：照 OpenXPlay 首页做——
-            // 中间一个大圆按钮，外圈一圈进度环，下面一行「正在启动 · 25%」/「已连接 · 100%」。
-            // 进度不是假动画：环的填充量 = linkStage10 × 10%，只有真正接上车机才是 100%。
-            startRingButton
-            Text(progressCaption)
-                .font(.subheadline.weight(.medium))
-                .foregroundStyle(running && linkStage10 >= 10 ? Color.green : Color.primary)
-            if running || connecting || linkStage10 > 0 {
-                linkProgressBar
+        VStack(spacing: 12) {
+            // v2.0.5r24（用户 2026-12-30 02:19）：上一版把圆环做成 208 直径、还固定占 224 高，
+            // 屏幕放不下就把画布挤成小方块。这里改成小圆环（104）+ 旁边一行进度文字与十段条，
+            // 画布永远是页面主角。
+            HStack(spacing: 16) {
+                startRingButton
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(progressCaption)
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(running && linkStage10 >= 10 ? Color.green : Color.primary)
+                    if running || connecting || linkStage10 > 0 {
+                        linkProgressBar
+                    } else {
+                        Text("点左边圆形按钮开始连接车机")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                Spacer(minLength: 0)
             }
             if !store.target.isReady {
                 Text("\(store.target.title) 输出还在接入中，当前版本请先用本机投屏或有线／无线 CarLife。")
@@ -459,7 +477,9 @@ struct HomeView: View {
                     .multilineTextAlignment(.center)
             }
         }
-        .padding(.vertical, 8)
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
     }
 
     /// 大圆启动按钮：停止中是一个播放三角，运行中是方块「停止」，和参考图一致。
@@ -469,40 +489,32 @@ struct HomeView: View {
             let fraction = min(1.0, Double(stage) / 10.0)
             ZStack {
                 Circle()
-                    .stroke(Color.secondary.opacity(0.18), lineWidth: 5)
-                    .frame(width: 208, height: 208)
+                    .stroke(Color.secondary.opacity(0.18), lineWidth: 4)
+                    .frame(width: 104, height: 104)
                 Circle()
                     .trim(from: 0, to: max(0.001, fraction))
-                    .stroke(stage >= 10 ? Color.green : Color.primary.opacity(0.85),
-                            style: StrokeStyle(lineWidth: 5, lineCap: .round))
+                    .stroke(stage >= 10 ? Color.green : Color.accentColor,
+                            style: StrokeStyle(lineWidth: 4, lineCap: .round))
                     .rotationEffect(.degrees(-90))
-                    .frame(width: 208, height: 208)
+                    .frame(width: 104, height: 104)
                     .animation(.easeInOut(duration: 0.35), value: stage)
                 Circle()
                     .fill(Color.black)
-                    .frame(width: 188, height: 188)
+                    .frame(width: 88, height: 88)
                     .overlay {
-                        VStack(spacing: 10) {
-                            if running || connecting {
-                                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                    .fill(Color.white)
-                                    .frame(width: 34, height: 34)
-                                Text("停止")
-                                    .font(.headline)
-                                    .foregroundStyle(.white)
-                            } else {
-                                Image(systemName: "play.fill")
-                                    .font(.system(size: 34, weight: .semibold))
-                                    .foregroundStyle(.white)
-                                Text("启动")
-                                    .font(.headline)
-                                    .foregroundStyle(.white)
-                            }
+                        if running || connecting {
+                            RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                .fill(Color.white)
+                                .frame(width: 24, height: 24)
+                        } else {
+                            Image(systemName: "play.fill")
+                                .font(.system(size: 28, weight: .semibold))
+                                .foregroundStyle(.white)
                         }
                     }
                     .onTapGesture { toggle() }
             }
-            .frame(height: 224)
+            .frame(height: 112)
         }
     }
 
