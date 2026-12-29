@@ -6,11 +6,11 @@ on:
       marketing_version:
         description: "MARKETING_VERSION"
         required: false
-        default: "0.2.0"
+        default: "0.2.1"
       build_number:
         description: "CURRENT_PROJECT_VERSION"
         required: false
-        default: "2"
+        default: "3"
       bundle_id:
         description: "PRODUCT_BUNDLE_IDENTIFIER"
         required: false
