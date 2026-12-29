@@ -53,6 +53,7 @@
 	<key>NSBonjourServices</key>
 	<array>
 		<string>_airplay._tcp</string>
+		<string>_tds-carkit._tcp</string>
 	</array>
 	<key>NSHotspotConfigurationUsageDescription</key>
 	<string>需要加入车机自己开启的 Wi-Fi 热点，才能和车机处在同一网络。</string>
