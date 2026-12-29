@@ -133,6 +133,9 @@ struct SettingsView: View {
                     NavigationLink { FeedbackView() } label: {
                         row("bubble.left.and.text.bubble.right.fill", .blue, "反馈与建议", detail: nil)
                     }
+                    NavigationLink { ChangelogView() } label: {
+                        Label("更新日志", systemImage: "clock.arrow.circlepath")
+                    }
                     NavigationLink { AboutView() } label: {
                         row("info", .gray, "关于", detail: nil)
                     }
@@ -1285,5 +1288,54 @@ struct CarPlayResetView: View {
             }
         }
         .navigationTitle("重置与恢复")
+    }
+}
+
+
+// MARK: - 更新日志（v2.0.5r12）
+/// 真实数据：当前安装的版本号/构建号读自 Bundle，下面按版本列出改了什么。
+struct ChangelogView: View {
+    private var version: String {
+        (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "—"
+    }
+
+    private var build: String {
+        (Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String) ?? "—"
+    }
+
+    private let entries: [(String, [String])] = [
+        ("2.0.5（当前）", [
+            "竖屏车机不再被拉成横屏：按车机自己报的 1080×2264 直接出画面，宽高上限放宽到 2400",
+            "微信语音：去掉 1.5 秒延迟开麦和「1.2 秒没声音就停麦」，麦克风整段常驻",
+            "微信语音说完：立刻补播放键把音乐接回来，1 秒后再补一次",
+            "点桌面图标回桌面再进来：只补发与当前编码尺寸一致的关键帧，不再拿旧帧硬撑成黑屏",
+            "导航播报：预垫从 10 块加到 20 块（约 430ms），对齐参考实现的 460ms",
+            "首页链接进度条改成滑块式，并挪到「连接」开关那一块",
+            "车机显示歌曲信息开关接通真实通道"
+        ]),
+        ("2.0.4", ["分类音量里音乐/导航真正接进混音", "网页输出齿轮面板读真实状态"]),
+        ("2.0.3", ["声音回到车机通道", "修复录音让位后整段无声"]),
+        ("2.0.2", ["录音开始暂停音乐、录完恢复（第一版）"]),
+        ("2.0.1", ["后台投屏音轨只在返回车机桌面时启动"])
+    ]
+
+    var body: some View {
+        List {
+            Section {
+                LabeledContent("当前版本", value: version)
+                LabeledContent("构建号", value: build)
+            } footer: {
+                Text("这里的版本号读自安装包本身，不是写死的文案。")
+            }
+            ForEach(entries, id: \.0) { item in
+                Section(item.0) {
+                    ForEach(item.1, id: \.self) { line in
+                        Text(line).font(.subheadline)
+                    }
+                }
+            }
+        }
+        .navigationTitle("更新日志")
+        .navigationBarTitleDisplayMode(.inline)
     }
 }
