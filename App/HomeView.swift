@@ -360,6 +360,16 @@ struct HomeView: View {
 
     private var previewRadius: CGFloat { cornerStyle == "圆角" ? 18 : 4 }
 
+    /// v2.0.5r20：预览卡按「正在推的画面」的比例撑开，画面 1:1 填满这张卡，
+    /// 不再固定 216 高再在里面补黑边（用户原话：黑边丑死了）。
+    /// 没连上时按 16:9 占位。
+    private var previewAspect: CGFloat {
+        let w = engine.width > 0 ? engine.width : 1280
+        let h = engine.height > 0 ? engine.height : 720
+        guard w > 0, h > 0 else { return 16.0 / 9.0 }
+        return CGFloat(w) / CGFloat(h)
+    }
+
     private var previewCard: some View {
         ZStack {
             RoundedRectangle(cornerRadius: previewRadius, style: .continuous)
@@ -380,7 +390,8 @@ struct HomeView: View {
                 .padding(24)
             }
         }
-        .frame(height: 216)
+        .aspectRatio(previewAspect, contentMode: .fit)
+        .frame(maxWidth: .infinity)
         .overlay(alignment: .bottomTrailing) {
             if engine.carPlay.frames > 0 {
                 Button { showMirror = true } label: {

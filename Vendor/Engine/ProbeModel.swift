@@ -240,9 +240,8 @@ final class ProbeModel: NSObject, ObservableObject {
         get {
             let w = defaults.integer(forKey: "carmix.autoRender.width")
             let h = defaults.integer(forKey: "carmix.autoRender.height")
-            // v2.0.5r18：只认横屏。老版本存过 914×1920 这种竖条尺寸，
-            // 继续拿它去声明 CarPlay 就会把 iPhone 画面渲成竖条，必须丢掉。
-            return (w > 0 && h > 0 && w > h) ? (w, h) : nil
+            // v2.0.5r20：竖屏也认。车机竖屏上报时，iPhone 画布就该是同尺寸的竖屏，才铺满。
+            return (w > 0 && h > 0) ? (w, h) : nil
         }
         set {
             defaults.set(newValue?.0 ?? 0, forKey: "carmix.autoRender.width")
@@ -1215,26 +1214,18 @@ final class ProbeModel: NSObject, ObservableObject {
                 // 本机 CarPlay 一律按 canvasMode 的固定横屏画布渲染，尺寸不匹配由视频桥等比补黑边。
                 let evenW = max(320, (frameWidth / 2) * 2)
                 let evenH = max(240, (frameHeight / 2) * 2)
-                let landscape = evenW > evenH
-                if landscape { lastAutoRenderSize = (evenW, evenH) }
+                lastAutoRenderSize = (evenW, evenH)
                 let d = UserDefaults.standard
-                if landscape {
-                    let changed = (d.integer(forKey: "carmix.hu.screen.w") != evenW
-                                   || d.integer(forKey: "carmix.hu.screen.h") != evenH)
-                    d.set(evenW, forKey: "carmix.hu.screen.w")
-                    d.set(evenH, forKey: "carmix.hu.screen.h")
-                    if changed {
-                        log("hu_screen_learned \(evenW)x\(evenH) 横屏，只在「跟随车机」画布档下用作 iPhone 画布")
-                    }
-                } else {
-                    // 老版本留下的竖条尺寸清掉，别让它下次又被拿来声明。
-                    d.set(0, forKey: "carmix.hu.screen.w")
-                    d.set(0, forKey: "carmix.hu.screen.h")
-                    log("hu_screen_portrait_dropped \(evenW)x\(evenH) iPhone 画布保持横屏")
+                let changed = (d.integer(forKey: "carmix.hu.screen.w") != evenW
+                               || d.integer(forKey: "carmix.hu.screen.h") != evenH)
+                d.set(evenW, forKey: "carmix.hu.screen.w")
+                d.set(evenH, forKey: "carmix.hu.screen.h")
+                if changed {
+                    log("hu_screen_learned \(evenW)x\(evenH) \(evenH > evenW ? "竖屏" : "横屏")，iPhone 画布与车机同尺寸铺满")
                 }
-                if renderCanvasMode == "follow", landscape {
+                if renderCanvasMode == "follow" {
                     carPlay.applyRenderSize(width: evenW, height: evenH)
-                } else if renderCanvasMode != "follow" {
+                } else {
                     carPlay.applyRenderSize(width: renderCanvasSize.0, height: renderCanvasSize.1)
                     log("render_canvas_fixed \(renderCanvasSize.0)x\(renderCanvasSize.1) 车机输出=\(evenW)x\(evenH)（等比补黑边，不拉伸）")
                 }

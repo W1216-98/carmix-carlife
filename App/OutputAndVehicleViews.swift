@@ -465,8 +465,9 @@ struct MirrorView: View {
     @Environment(\.dismiss) private var dismiss
 
     private var aspect: CGFloat {
-        let w = engine.outputWidthOverride > 0 ? engine.outputWidthOverride : 1280
-        let h = engine.outputHeightOverride > 0 ? engine.outputHeightOverride : 720
+        // v2.0.5r20：优先用真正在推的尺寸（车机上报的真实分辨率），这样镜像也是铺满无边。
+        let w = engine.width > 0 ? engine.width : (engine.outputWidthOverride > 0 ? engine.outputWidthOverride : 1280)
+        let h = engine.height > 0 ? engine.height : (engine.outputHeightOverride > 0 ? engine.outputHeightOverride : 720)
         return CGFloat(w) / CGFloat(max(h, 1))
     }
 
