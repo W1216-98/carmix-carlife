@@ -18,8 +18,8 @@ on:
 
 jobs:
   build:
-    runs-on: macos-15
-    timeout-minutes: 60
+    runs-on: macos-15-intel
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
 
@@ -31,6 +31,7 @@ jobs:
           newest=$(printf '%s\n' "${apps[@]}" | sort -V | tail -1)
           sudo xcode-select -s "$newest/Contents/Developer"
           xcodebuild -version
+          uname -m
 
       - name: Generate project and build
         env:
@@ -44,7 +45,7 @@ jobs:
           xcodebuild -project CarMixCarLife.xcodeproj -scheme CarMixCarLife \
             -configuration Release -sdk iphoneos -derivedDataPath build \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
-            build 2>&1 | tee /tmp/xcodebuild.log | tail -160
+            build 2>&1 | tee /tmp/xcodebuild.log | tail -200
 
       - name: Package unsigned IPA
         run: |
