@@ -629,12 +629,12 @@ final class CarLifeSession {
             let auto = CarLifeAutoScreen.fit(requestedWidth: requestedWidth,
                                              requestedHeight: requestedHeight,
                                              maxWidth: config.maxWidth, maxHeight: config.maxHeight)
+            // v2.0.5r18：屏幕方向不再跟着「竖屏」设置翻转。用户要求 iPhone 侧永远横屏，
+            // 车机自己等比显示；翻转会把横画面塞进竖窗口，车机一拉就是「扁扁的」。
+            width = auto.width
+            height = auto.height
             if config.preferPortrait {
-                width = auto.height
-                height = auto.width
-            } else {
-                width = auto.width
-                height = auto.height
+                diagnostic("screen_portrait_request_ignored 输出保持横屏 \(width)x\(height)，竖屏车机由车机等比显示")
             }
             // 有线（EA / USB 共享网络）和无线都走这里；reason 说明这次为什么选这个尺寸。
             diagnostic("video_size auto=\(width)x\(height) reason=\(auto.reason) fitted=\(fittedWidth)x\(fittedHeight) transport=\(accessorySession ? "usb_accessory" : "network")")

@@ -31,15 +31,17 @@ struct OutputDetailView: View {
                 Text("选「自动」时按车机协商结果走；手动设了值就以你的设置为上限，车机要求更低时仍按车机的来。")
             }
             Section {
-                Picker(selection: $display.profile.orientation) {
-                    Text("自动").tag("auto")
-                    Text("横屏").tag("landscape")
-                    Text("竖屏").tag("portrait")
+                Picker(selection: $engine.renderCanvasMode) {
+                    Text("跟随车机（横屏，推荐）").tag("follow")
+                    Text("固定 1280 × 720").tag("fixed720")
+                    Text("固定 1920 × 1080").tag("fixed1080")
                 } label: {
-                    line("rectangle.portrait.rotate", .green, "屏幕方向", display.profile.orientationText)
+                    line("iphone.gen3", .blue, "iPhone 画面", engine.renderCanvasModeText)
                 }
+            } header: {
+                Text("iPhone 画面（CarPlay 画布）")
             } footer: {
-                Text("「自动」用对端上报的方向（车机基本都是横屏）；选「竖屏」会把 CarPlay 渲染成竖着的一块，给竖屏车机用。改完下次连车机生效。")
+                Text("这一项只管 iPhone 自己那一侧的 CarPlay 画布，固定横屏，不会因为车机报竖屏就把你的画面转成竖条。车机那边按它自己的屏幕等比适配，尺寸不一样就补黑边、绝不拉伸。改完下次连车机生效。")
             }
             Section {
                 if engine.negotiated == "未协商" {

@@ -17,12 +17,19 @@ enum CarLifeDrivingPolicy {
     }
 }
 
-/// 「自动（跟随 Android）」的屏幕尺寸决策。
+/// 「自动」的**车机输出**尺寸决策（v2.0.5r18 重写）。
 ///
-/// 车机在握手时会上报自己的一块画布（`video_negotiated requested=WxH`）：
-/// 真车机报的是它自己的屏幕，安卓手机装车机版 CarLife 时报的是手机分辨率（竖着）。
-/// 自动档就以这块画布为目标，让 iOS 直接按它渲染，不再固定 1280×720 再缩放。
-/// 有线（USB 配件 / USB 共享网络）和无线走的是同一套决策，没有例外。
+/// 车机在握手时上报一块画布（`video_negotiated requested=WxH`）。真实车机报自己的屏幕；
+/// 拿安卓手机装车机版 CarLife 测试时，报的是那台手机的分辨率（竖着，例如 1080×2264）。
+///
+/// 用户 2026-12-29 明确要求：
+/// 1) **iPhone 自己那一侧永远横屏**，不许因为车机报竖屏就把 iPhone 的 CarPlay 渲染成竖条；
+/// 2) 车机那边按它自己的屏幕等比适配，**不许拉伸**（以前竖屏上报被横过来再塞回去，
+///    车机一拉就成了「扁扁的」）。
+///
+/// 所以这里统一把「对端画布」归一到横屏：报竖屏就旋转 90° 当横屏用（2264×1080），
+/// 再按上限等比缩到偶数尺寸。真正的竖屏车机由车机自己把这块横画面等比显示在中间，
+/// 加黑边而不是变形。
 enum CarLifeAutoScreen {
     struct Fit {
         let width: Int
@@ -35,37 +42,30 @@ enum CarLifeAutoScreen {
 
     static func fit(requestedWidth: Int, requestedHeight: Int,
                     maxWidth: Int = 1920, maxHeight: Int = 2400) -> Fit {
-        var w = requestedWidth
-        var h = requestedHeight
-        guard w > 0, h > 0 else {
+        guard requestedWidth > 0, requestedHeight > 0 else {
             return Fit(width: fallback.width, height: fallback.height, reason: "no_peer_size")
         }
         let raw = "\(requestedWidth)x\(requestedHeight)"
-        // v2.0.5r11：车机报竖屏（1080×2264 这种）就出竖屏，不再强行换成横屏画布。
-        // 以前这里 swap 成横屏再压到 1140 高，得到 1920×914，车机把横画面拉进竖屏，
-        // 用户看到的就是「竖屏画面偏的一批」。
-        let portrait = h > w
-        let swapped = false
+        // 报竖屏就旋转成横屏：1080×2264 → 2264×1080。输出永远是横画面，比例不变、不拉伸。
+        let rotated = requestedHeight > requestedWidth
+        let w = rotated ? requestedHeight : requestedWidth
+        let h = rotated ? requestedWidth : requestedHeight
+        let note = rotated ? "peer_portrait_rotated" : "peer_landscape"
         let aspect = Double(w) / Double(h)
         // 小车机公告的 4:3（Honda CONNECT 3.0 报 1024×768，真实屏幕是 720p）按上游经验忽略。
-        // v2.0.5r12：竖屏 1080×2264 的宽高比是 0.48，也会掉进这个 4:3 分支被退回横屏 fallback，
-        // 所以必须把竖屏排除在外，否则「竖屏偏的一批」还是修不掉。
-        if !portrait, aspect < 1.4, w <= 1100 {
+        if !rotated, aspect < 1.4, w <= 1100 {
             return Fit(width: fallback.width, height: fallback.height,
                        reason: "small_4_3_ignored raw=\(raw)")
         }
         // 宽屏（带鱼屏 ~2.67:1）统一按 1920×720，这是这类车机的原生尺寸。
         if aspect >= 2.4 {
-            return Fit(width: 1920, height: 720, reason: "ultrawide raw=\(raw)")
+            return Fit(width: 1920, height: 720, reason: "ultrawide raw=\(raw) \(note)")
         }
-        // 其余保持对端比例，等比缩到上限内，并凑成偶数（编码器要求）。
-        // 竖屏的上限互换：竖屏高可以到 2400，宽保持 1920 以内。
-        let limitW = portrait ? maxHeight : maxWidth
-        let limitH = portrait ? maxWidth : maxHeight
-        let scale = min(1, Double(limitW) / Double(w), Double(limitH) / Double(h))
+        // 其余保持对端（横屏）比例，等比缩到上限内，并凑成偶数（编码器要求）。
+        let scale = min(1, Double(maxWidth) / Double(w), Double(maxHeight) / Double(h))
         let fw = max(240, Int(Double(w) * scale) / 2 * 2)
         let fh = max(320, Int(Double(h) * scale) / 2 * 2)
-        let note = portrait ? "peer_portrait" : "peer_landscape"
-        return Fit(width: fw, height: fh, reason: "peer_fit \(note) raw=\(raw) aspect=\(String(format: "%.2f", aspect))")
+        return Fit(width: fw, height: fh,
+                   reason: "peer_fit \(note) raw=\(raw) aspect=\(String(format: "%.2f", aspect))")
     }
 }

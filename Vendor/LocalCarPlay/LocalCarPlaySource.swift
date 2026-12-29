@@ -139,10 +139,13 @@ final class LocalCarPlaySource: ObservableObject {
         if preferredWidth == 0 || preferredHeight == 0 {
             let d = UserDefaults.standard
             let w = d.integer(forKey: "carmix.hu.screen.w"), h = d.integer(forKey: "carmix.hu.screen.h")
-            if (320...3840).contains(w), (240...2400).contains(h), w % 2 == 0, h % 2 == 0 {
+            // v2.0.5r18：iPhone 侧永远横屏，学到的竖条尺寸（914×1920 这种）一律不用。
+            if (320...3840).contains(w), (240...2400).contains(h), w % 2 == 0, h % 2 == 0, w > h {
                 preferredWidth = w
                 preferredHeight = h
-                onLog?("carplay_use_learned_size target=\(w)x\(h) \(h > w ? "竖屏" : "横屏")")
+                onLog?("carplay_use_learned_size target=\(w)x\(h) 横屏")
+            } else if w > 0 || h > 0 {
+                onLog?("carplay_learned_size_rejected target=\(w)x\(h) cause=portrait_or_invalid，iPhone 画布保持横屏")
             }
         }
         // A user start begins a new budget; only an automatic restart keeps counting.
@@ -347,6 +350,12 @@ final class LocalCarPlaySource: ObservableObject {
     func applyRenderSize(width: Int, height: Int) {
         // v2.0.5r11：车机画布可以是竖屏 1080×2264，高度上限从 2160 放宽到 2400，
         // 否则这条 guard 直接 return，CarPlay 还按旧的 1920×914 渲染 —— 竖屏就被拉偏。
+        // v2.0.5r18：拒绝竖屏渲染尺寸。用户要求 iPhone 画面框固定横屏，
+        // 车机报竖屏只影响「发给车机的尺寸」，不能回头改 iPhone 的 CarPlay 画布。
+        guard height < width else {
+            onLog?("carplay_render_size_rejected target=\(width)x\(height) cause=portrait，iPhone 画布保持横屏")
+            return
+        }
         guard width >= 240, width <= 3840, height >= 240, height <= 2400,
               width % 2 == 0, height % 2 == 0 else { return }
         guard width != preferredWidth || height != preferredHeight else { return }

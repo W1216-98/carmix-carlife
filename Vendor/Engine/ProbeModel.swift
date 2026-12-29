@@ -240,7 +240,9 @@ final class ProbeModel: NSObject, ObservableObject {
         get {
             let w = defaults.integer(forKey: "carmix.autoRender.width")
             let h = defaults.integer(forKey: "carmix.autoRender.height")
-            return (w > 0 && h > 0) ? (w, h) : nil
+            // v2.0.5r18：只认横屏。老版本存过 914×1920 这种竖条尺寸，
+            // 继续拿它去声明 CarPlay 就会把 iPhone 画面渲成竖条，必须丢掉。
+            return (w > 0 && h > 0 && w > h) ? (w, h) : nil
         }
         set {
             defaults.set(newValue?.0 ?? 0, forKey: "carmix.autoRender.width")
@@ -407,6 +409,31 @@ final class ProbeModel: NSObject, ObservableObject {
     var wifiProfileReady: Bool { hasSavedWiFiProfile }
     /// 「显示 → 屏幕方向」是不是竖屏。自动档靠它决定要不要把对端画布转 90°。
     /// 读设置页那份 JSON 而不是复制一份状态，避免两处不一致。
+    /// v2.0.5r18：iPhone 侧 CarPlay 渲染画布档位。
+    /// fixed720（默认）/ fixed1080 / follow（跟随车机横屏）。
+    @Published var renderCanvasMode: String = UserDefaults.standard.string(forKey: "carmix.receiver.canvas") ?? "follow" {
+        didSet {
+            UserDefaults.standard.set(renderCanvasMode, forKey: "carmix.receiver.canvas")
+            syncCarPlayGeometry()
+            log("render_canvas_mode \(renderCanvasMode) iphone=\(renderCanvasSize.0)x\(renderCanvasSize.1)（iPhone 侧永远横屏，车机按自己屏幕等比适配）")
+        }
+    }
+    /// 对应档位的固定画布尺寸，永远是横屏（宽 > 高）。
+    var renderCanvasSize: (Int, Int) {
+        switch renderCanvasMode {
+        case "fixed1080": return (1920, 1080)
+        case "follow": return lastAutoRenderSize ?? (1280, 720)
+        default: return (1280, 720)
+        }
+    }
+    var renderCanvasModeText: String {
+        switch renderCanvasMode {
+        case "fixed1080": return "1920 × 1080"
+        case "follow": return "跟随车机（横屏）"
+        default: return "1280 × 720"
+        }
+    }
+
     var displayOrientationIsPortrait: Bool {
         guard let data = defaults.data(forKey: "carmix.display.profile"),
               let profile = try? JSONDecoder().decode(DisplayProfile.self, from: data) else { return false }
@@ -1182,22 +1209,35 @@ final class ProbeModel: NSObject, ObservableObject {
             // 自动档：车机报上来的屏幕就是目标画布，让 iOS 立刻按它重渲染一次，
             // 这样画面是原生 1:1，不会先渲染 1280×720 再缩放。手动档不动。
             if outputWidthOverride == 0 && outputHeightOverride == 0 {
-                // v2.0.5r8：车机报上来的画布就是它的真实屏幕（竖屏车机会给 914×1920 这种）。
-                // 1) 按偶数对齐（H.264 只收偶数尺寸）；
-                // 2) 存进 UserDefaults，下次开机直接按这个尺寸向 iOS 声明，
-                //    不用先声明 1280×720 再重启一次 —— 竖屏车机不会再被横屏画布拉歪。
+                // v2.0.5r18：iPhone 侧渲染画布不再跟着车机走。
+                // 用户 2026-12-29：「我 iPhone 的画面框就在那个小界面横屏就行了，不要动我 iPhone 的分辨率」。
+                // 自动档下车机画布只用来决定**发给车机的尺寸**（Session 已按横屏算好），
+                // 本机 CarPlay 一律按 canvasMode 的固定横屏画布渲染，尺寸不匹配由视频桥等比补黑边。
                 let evenW = max(320, (frameWidth / 2) * 2)
                 let evenH = max(240, (frameHeight / 2) * 2)
-                lastAutoRenderSize = (evenW, evenH)
+                let landscape = evenW > evenH
+                if landscape { lastAutoRenderSize = (evenW, evenH) }
                 let d = UserDefaults.standard
-                let changed = (d.integer(forKey: "carmix.hu.screen.w") != evenW
-                               || d.integer(forKey: "carmix.hu.screen.h") != evenH)
-                d.set(evenW, forKey: "carmix.hu.screen.w")
-                d.set(evenH, forKey: "carmix.hu.screen.h")
-                if changed {
-                    log("hu_screen_learned \(evenW)x\(evenH) \(evenH > evenW ? "竖屏" : "横屏")，下次直接按这个尺寸声明")
+                if landscape {
+                    let changed = (d.integer(forKey: "carmix.hu.screen.w") != evenW
+                                   || d.integer(forKey: "carmix.hu.screen.h") != evenH)
+                    d.set(evenW, forKey: "carmix.hu.screen.w")
+                    d.set(evenH, forKey: "carmix.hu.screen.h")
+                    if changed {
+                        log("hu_screen_learned \(evenW)x\(evenH) 横屏，只在「跟随车机」画布档下用作 iPhone 画布")
+                    }
+                } else {
+                    // 老版本留下的竖条尺寸清掉，别让它下次又被拿来声明。
+                    d.set(0, forKey: "carmix.hu.screen.w")
+                    d.set(0, forKey: "carmix.hu.screen.h")
+                    log("hu_screen_portrait_dropped \(evenW)x\(evenH) iPhone 画布保持横屏")
                 }
-                carPlay.applyRenderSize(width: evenW, height: evenH)
+                if renderCanvasMode == "follow", landscape {
+                    carPlay.applyRenderSize(width: evenW, height: evenH)
+                } else if renderCanvasMode != "follow" {
+                    carPlay.applyRenderSize(width: renderCanvasSize.0, height: renderCanvasSize.1)
+                    log("render_canvas_fixed \(renderCanvasSize.0)x\(renderCanvasSize.1) 车机输出=\(evenW)x\(evenH)（等比补黑边，不拉伸）")
+                }
             }
             startEncoding()
         case .touch(let event):
@@ -1860,10 +1900,13 @@ final class ProbeModel: NSObject, ObservableObject {
     /// 「显示」里的分辨率 / 帧率上限，一半是给编码器的，另一半是给 iOS 的渲染尺寸。
     /// 渲染尺寸只在 CarPlay 会话启动时告诉系统，所以这里只是把值交给源，下次开始投屏生效。
     func syncCarPlayGeometry() {
-        // 自动档优先复用上一次按车机屏幕算出来的尺寸，这样第二次连接不用再黑一下重启。
-        let autoSize = outputWidthOverride == 0 && outputHeightOverride == 0 ? lastAutoRenderSize : nil
-        carPlay.preferredWidth = outputWidthOverride > 0 ? outputWidthOverride : (autoSize?.0 ?? 0)
-        carPlay.preferredHeight = outputHeightOverride > 0 ? outputHeightOverride : (autoSize?.1 ?? 0)
+        // v2.0.5r18：iPhone 侧画布和车机输出尺寸彻底分开。
+        // 手动设了分辨率就用它；否则按「iPhone 画面」档位：默认固定 1280×720，永远横屏。
+        let canvas = renderCanvasSize
+        let autoSize = outputWidthOverride == 0 && outputHeightOverride == 0 && renderCanvasMode == "follow"
+            ? lastAutoRenderSize : nil
+        carPlay.preferredWidth = outputWidthOverride > 0 ? outputWidthOverride : (autoSize?.0 ?? canvas.0)
+        carPlay.preferredHeight = outputHeightOverride > 0 ? outputHeightOverride : (autoSize?.1 ?? canvas.1)
         carPlay.preferredFPS = outputFrameCap
         // 车辆按钮、驾驶位：存储属性默认值不会触发 didSet，启动前先同步一次。
         carPlay.vehicleButtonVisible = showVehicleButton
