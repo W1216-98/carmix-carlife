@@ -48,7 +48,9 @@ enum CarLifeAutoScreen {
         let swapped = false
         let aspect = Double(w) / Double(h)
         // 小车机公告的 4:3（Honda CONNECT 3.0 报 1024×768，真实屏幕是 720p）按上游经验忽略。
-        if aspect < 1.4, w <= 1100 {
+        // v2.0.5r12：竖屏 1080×2264 的宽高比是 0.48，也会掉进这个 4:3 分支被退回横屏 fallback，
+        // 所以必须把竖屏排除在外，否则「竖屏偏的一批」还是修不掉。
+        if !portrait, aspect < 1.4, w <= 1100 {
             return Fit(width: fallback.width, height: fallback.height,
                        reason: "small_4_3_ignored raw=\(raw)")
         }

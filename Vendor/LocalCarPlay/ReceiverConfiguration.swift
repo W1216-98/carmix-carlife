@@ -34,7 +34,7 @@ struct ReceiverConfiguration {
         }
         // Validate actual UTF-8 bytes using the same iAP2 serializer used on the wire.
         _ = try AccessoryMessages.WiFi(ssid: ssid, password: password, channel: wifiChannel)
-        guard port > 0, (320...3840).contains(width), (320...2160).contains(height),
+        guard port > 0, (320...3840).contains(width), (320...2400).contains(height),
               width % 2 == 0, height % 2 == 0, (30...60).contains(maxFPS) else {
             throw ProtocolError.malformed("CarPlay 显示参数无效")
         }

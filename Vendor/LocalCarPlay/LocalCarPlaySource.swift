@@ -139,7 +139,7 @@ final class LocalCarPlaySource: ObservableObject {
         if preferredWidth == 0 || preferredHeight == 0 {
             let d = UserDefaults.standard
             let w = d.integer(forKey: "carmix.hu.screen.w"), h = d.integer(forKey: "carmix.hu.screen.h")
-            if (320...3840).contains(w), (240...2160).contains(h), w % 2 == 0, h % 2 == 0 {
+            if (320...3840).contains(w), (240...2400).contains(h), w % 2 == 0, h % 2 == 0 {
                 preferredWidth = w
                 preferredHeight = h
                 onLog?("carplay_use_learned_size target=\(w)x\(h) \(h > w ? "竖屏" : "横屏")")
@@ -158,7 +158,7 @@ final class LocalCarPlaySource: ObservableObject {
             var config = ReceiverConfiguration(address: address, ssid: ssid, password: password, deviceID: ReceiverConfiguration.persistentDeviceID())
             config.wifiChannel = channel
             if preferredWidth > 0, preferredHeight > 0,
-               (320...3840).contains(preferredWidth), (320...2160).contains(preferredHeight) {
+               (320...3840).contains(preferredWidth), (320...2400).contains(preferredHeight) {
                 config.width = preferredWidth
                 config.height = preferredHeight
             }

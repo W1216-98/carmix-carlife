@@ -181,7 +181,7 @@ struct ResolutionView: View {
     private let presets: [(Int, Int)] = [
         (0, 0),
         (1280, 720), (1920, 720), (1920, 1080),
-        (720, 1280), (914, 1920), (1080, 1920)
+        (720, 1280), (914, 1920), (1080, 1920), (1080, 2264)
     ]
 
     var body: some View {
@@ -369,7 +369,7 @@ struct VehicleModelView: View {
                 Toggle("跟随车机上报（自动）", isOn: $followCar)
                 if !followCar {
                     Stepper("宽 \(width)", value: $width, in: 640...3840, step: 16)
-                    Stepper("高 \(height)", value: $height, in: 360...2160, step: 16)
+                    Stepper("高 \(height)", value: $height, in: 360...2400, step: 16)
                     Picker("帧率", selection: $fps) {
                         ForEach([24, 25, 30, 60], id: \.self) { Text("\($0) fps").tag($0) }
                     }
