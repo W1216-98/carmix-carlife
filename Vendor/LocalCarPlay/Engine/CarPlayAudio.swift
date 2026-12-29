@@ -920,16 +920,9 @@ private final class NativeMicrophone: NSObject, AVCaptureAudioDataOutputSampleBu
             guard session.canAddInput(input) else { throw ProtocolError.malformed("采集输入被拒") }
             session.addInput(input)
             let output = AVCaptureAudioDataOutput()
-            // 直接要 48k 单声道线性 PCM，省一次重采样。
-            output.audioSettings = [
-                AVFormatIDKey: kAudioFormatLinearPCM,
-                AVSampleRateKey: 48000.0,
-                AVNumberOfChannelsKey: 1,
-                AVLinearPCMBitDepthKey: 16,
-                AVLinearPCMIsFloatKey: false,
-                AVLinearPCMIsBigEndianKey: false,
-                AVLinearPCMIsNonInterleaved: false
-            ]
+            // 不能设 audioSettings：那是 macOS 才有的接口，iOS 上直接编译报
+            // 「'audioSettings' is unavailable in iOS」。iOS 给的是设备原生格式，
+            // 统一交给 send() 里的 AVAudioConverter 转成 48k 单声道，多一次重采样但稳。
             output.setSampleBufferDelegate(self, queue: micQueue)
             guard session.canAddOutput(output) else { throw ProtocolError.malformed("采集输出被拒") }
             session.addOutput(output)
@@ -968,8 +961,9 @@ private final class NativeMicrophone: NSObject, AVCaptureAudioDataOutputSampleBu
     }
     /// CMSampleBuffer → AVAudioPCMBuffer。只处理单缓冲（AVCapture 音频就是单缓冲）。
     private static func pcmBuffer(from sampleBuffer: CMSampleBuffer) -> AVAudioPCMBuffer? {
-        guard let description = CMSampleBufferGetFormatDescription(sampleBuffer),
-              let format = AVAudioFormat(cmAudioFormatDescription: description) else { return nil }
+        // AVAudioFormat(cmAudioFormatDescription:) 不是 Optional，写成 guard let 会编译失败。
+        guard let description = CMSampleBufferGetFormatDescription(sampleBuffer) else { return nil }
+        let format = AVAudioFormat(cmAudioFormatDescription: description)
         let frames = AVAudioFrameCount(CMSampleBufferGetNumSamples(sampleBuffer))
         guard frames > 0, let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frames) else { return nil }
         buffer.frameLength = frames
