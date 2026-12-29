@@ -11,6 +11,8 @@ final class LocalNativeReceiver {
     /// A defunct listener is rebuilt in place; only an exhausted budget stops the run.
     private let queue = DispatchQueue(label: "xingge.carplay.receiver")
     private var listener: NWListener?
+    /// v2.0.6：额外通告的 `_tds-carkit._tcp` 服务（参考 CarMode 双服务广播）。
+    private var carKitService: NetService?
     private var sessions: [UUID: Session] = [:]
     private var credentials: AirPlayCredentials?
     /// The port iOS was told to use. A rebuild that keeps it needs no new accessory handshake.
@@ -112,6 +114,7 @@ final class LocalNativeReceiver {
                 let initial = self.listeningPort == nil
                 let changed = self.listeningPort != actual
                 self.listeningPort = actual
+                self.advertiseCarKitService(name: config.name, port: actual)
                 if changed {
                     self.log("carplay_listener_advertise initial=\(initial) port=\(actual)")
                     DispatchQueue.main.async { listening?(actual) }
@@ -429,11 +432,19 @@ final class LocalNativeReceiver {
     }
     private func stopOnQueue() {
         generation = UUID(); rebuildToken = UUID(); rejectedPeerCount = 0
+        carKitService?.stop(); carKitService = nil
         listener?.cancel(); listener = nil
         listeningPort = nil; listenerRecovery.reset()
         lastConfiguration = nil; lastIdentity = nil
         for session in sessions.values { session.media?.stop(); session.connection.cancel() }
         sessions.removeAll(); credentials = nil; touchSlots.reset()
+    }
+    private func advertiseCarKitService(name: String, port: UInt16) {
+        carKitService?.stop()
+        let service = NetService(domain: "local.", type: "_tds-carkit._tcp.", name: name, port: Int32(port))
+        carKitService = service
+        service.publish()
+        log("carplay_bonjour_carkit publish name=\(name) type=_tds-carkit._tcp port=\(port)")
     }
     private func report(_ reason: CarLifeSourceStopReason) {
         stopOnQueue()

@@ -6,16 +6,18 @@ on:
       marketing_version:
         description: "MARKETING_VERSION"
         required: false
-        default: "1.6.4"
+        default: "2.0.6"
       build_number:
         description: "CURRENT_PROJECT_VERSION"
         required: false
-        default: "46"
+        default: "106"
 
 jobs:
   build:
-    runs-on: macos-13
-    timeout-minutes: 45
+    # macos-13 已实质退役（排队 21 小时不调度）、macos-15(arm64) 容量不足会直接失败，
+    # 这里的稳定选择是 Intel 的 macos-15-intel。
+    runs-on: macos-15-intel
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
 

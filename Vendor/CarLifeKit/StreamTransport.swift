@@ -235,15 +235,22 @@ final class CarLifeOutputQueue {
     static var holdChunkBoundary = true
 }
 
-/// Keep at most two video submissions waiting on the socket worker. If a dependent frame
-/// is dropped, wait for an IDR rather than forwarding a broken prediction chain.
+/// v2.0.6：视频在飞帧上限从 2 放宽到 8。
+///
+/// 参考 CarMode 那份日志（2026-12-28 17:16）里，视频拥塞的处理是
+/// 「Video delivery queue overflow; waiting for a video keyframe」——
+/// 队列允许加深、溢出才丢，丢了立刻向 iPhone 要 IDR，画面「跳一下继续往前」。
+/// 我们原来只放 2 帧在飞：30fps 下平均每帧只有 66ms 写完的余量，Wi-Fi 一慢就每两帧丢一帧，
+/// 车机看到的画面是「一顿一顿」，而且丢帧频率高到关键帧来不及补。
+/// 现在放宽到 8 帧（约 266ms 余量），溢出仍按原策略丢到关键帧为止。
 final class CarLifeVideoGate {
+    static let maxPending = 8
     private let lock = NSLock()
     private var pending = 0
     private var needsKeyframe = false
     func submit(keyframe: Bool) -> (accepted: Bool, requestKeyframe: Bool) {
         lock.lock(); defer { lock.unlock() }
-        if pending >= 2 {
+        if pending >= Self.maxPending {
             let request = !needsKeyframe
             needsKeyframe = true
             return (false, request)

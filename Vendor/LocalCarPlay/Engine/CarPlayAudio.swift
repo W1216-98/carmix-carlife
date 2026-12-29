@@ -262,7 +262,11 @@ final class CarPlayAudio {
                     }
                 }
             }
-            let prebuffer = format.sampleRate * (format.isAAC ? 180 : 40) / 1000
+            // v2.0.6：垫子照 CarMode 实测值加厚。参考日志（2026-12-28 17:16 那份）里
+            // 「Audio 100/speechrecognition: queued=460ms, underruns=0」从头到尾一条都没欠载，
+            // 我们原来 Opus 只垫 40ms、AAC 180ms，Wi-Fi 一抖就 underrun —— 听感就是导航吞字、
+            // 音乐断续。这里 Opus 垫 460ms、AAC 垫 320ms，与参考的 460~480ms 同量级。
+            let prebuffer = format.sampleRate * (format.isAAC ? 320 : 460) / 1000
             if buffering, queuedFrames >= prebuffer {
                 player.play(); buffering = false
             }

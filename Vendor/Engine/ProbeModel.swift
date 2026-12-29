@@ -1893,9 +1893,25 @@ final class ProbeModel: NSObject, ObservableObject {
     func syncCarPlayGeometry() {
         // v2.0.5r18：iPhone 侧画布和车机输出尺寸彻底分开。
         // 手动设了分辨率就用它；否则按「iPhone 画面」档位：默认固定 1280×720，永远横屏。
+        //
+        // v2.0.6：follow 档优先用上一次车机报上来的真实屏（持久化在 carmix.hu.screen.*）。
+        // 参考 CarMode 那份日志是先定死画布再起接收（914×1920，之后再跟车机协商成同一个数），
+        // 所以它整个会话尺寸只出现一次、没有中途改画布。我们原来 App 冷启后 lastAutoRenderSize
+        // 是 nil，先按 1280×720 起会话，等车机协商回来再 applyRenderSize → scheduleRestart，
+        // 等于每轮第一次连车都要白白重启一次 CarPlay（用户看到的就是开头黑一下）。
+        // 现在冷启也直接按学到的车机尺寸起，协商回来同尺寸时 guard 命中，不再重启。
         let canvas = renderCanvasSize
-        let autoSize = outputWidthOverride == 0 && outputHeightOverride == 0 && renderCanvasMode == "follow"
+        var autoSize = outputWidthOverride == 0 && outputHeightOverride == 0 && renderCanvasMode == "follow"
             ? lastAutoRenderSize : nil
+        if autoSize == nil, renderCanvasMode == "follow" {
+            let d = UserDefaults.standard
+            let learnedW = d.integer(forKey: "carmix.hu.screen.w")
+            let learnedH = d.integer(forKey: "carmix.hu.screen.h")
+            if learnedW >= 240, learnedH >= 240, learnedW <= 3840, learnedH <= 2400 {
+                autoSize = (learnedW / 2 * 2, learnedH / 2 * 2)
+                log("carplay_canvas_learned \(learnedW)x\(learnedH)（按上次车机屏起画布，不先起 1280×720 再重启）")
+            }
+        }
         carPlay.preferredWidth = outputWidthOverride > 0 ? outputWidthOverride : (autoSize?.0 ?? canvas.0)
         carPlay.preferredHeight = outputHeightOverride > 0 ? outputHeightOverride : (autoSize?.1 ?? canvas.1)
         carPlay.preferredFPS = outputFrameCap

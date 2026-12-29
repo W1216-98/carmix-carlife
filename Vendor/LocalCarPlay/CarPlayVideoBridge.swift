@@ -25,10 +25,15 @@ final class CarPlayVideoBridge {
     private var lastErrorAt = -Double.infinity
     private var epoch = UUID()
     private var width = 0, height = 0, fps = 30
-    /// 编码码率（bit/s）。设置页可调；0 表示沿用当前值（初始 4 Mbps）。
-    private var bitrate = 4_000_000
+    /// 编码码率（bit/s）。设置页可调；0 表示沿用当前值（v2.0.6 起初始 8 Mbps：
+    /// 1080×2264 这种竖屏画布 4 Mbps 明显不够，缩放重编码那条路上会直接糊）。
+    private var bitrate = 8_000_000
     private var waitingIDR = true, timestamp: Int64 = 0
     private var lastOutput = -Double.infinity
+    /// v2.0.6：关键帧心跳。参考 CarMode 那份日志里，它全程大约每秒一次
+    /// 「Requested a new CarPlay video keyframe」，我们还只在溢出/复用时才要，
+    /// 于是车机-side 一旦丢帧要等到下一次溢出才补 IDR，画面就停在那儿。
+    private var keyframeHeartbeat: DispatchSourceTimer?
     var onLog: ((String) -> Void)?
     var onKeyframeNeeded: (() -> Void)?
 
@@ -48,9 +53,27 @@ final class CarPlayVideoBridge {
             guard self.admissionEpoch == ticket else { self.admission.unlock(); self.reset(); return }
             self.enabled = true; self.skipping = false; self.admission.unlock()
             self.onLog?("carplay_bridge_started size=\(width)x\(height) fps=\(self.fps) path=auto")
+            self.startHeartbeat()
             self.onKeyframeNeeded?()
         }
     }
+
+    /// 每秒向 iPhone 要一次关键帧，和参考日志「每秒一条 Requested a new CarPlay video keyframe」对齐。
+    /// 只在 enabled 期间跑；stop()/reset() 里取消。
+    private func startHeartbeat() {
+        keyframeHeartbeat?.cancel()
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now() + 1, repeating: 1, leeway: .milliseconds(200))
+        timer.setEventHandler { [weak self] in
+            guard let self else { return }
+            self.admission.lock(); let on = self.enabled; self.admission.unlock()
+            guard on else { return }
+            self.onKeyframeNeeded?()
+        }
+        keyframeHeartbeat = timer
+        timer.resume()
+    }
+    private func stopHeartbeat() { keyframeHeartbeat?.cancel(); keyframeHeartbeat = nil }
     func append(_ data: Data, codec: VideoCodec, parsedUnits: [Data]? = nil) {
         guard codec == .h264, data.count <= 8 * 1024 * 1024,
               let units = parsedUnits ?? (try? AnnexB.units(in: data)) else { return }
@@ -199,6 +222,7 @@ final class CarPlayVideoBridge {
     }
     private func invalidateDecoder() { decoder?.invalidate(); decoder = nil; decoderConfig = nil }
     private func reset() {
+        stopHeartbeat()
         epoch = UUID(); invalidateDecoder(); encoder?.invalidate(); encoder = nil; pool = nil
         sink = nil; sourceFormat = nil; directPathLogged = false; encoderGeneration = UUID()
         encoderRetryAt = -.infinity; lastErrorAt = -.infinity
