@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import Foundation
 import AVFoundation
+#if canImport(UIKit)
+import UIKit
+#endif
 import AudioToolbox
 import CryptoKit
 import Darwin
@@ -688,7 +691,14 @@ private final class NativeMicrophone: NSObject, AVCaptureAudioDataOutputSampleBu
         // v2.0.5r19：先走 AVCapture 采麦。不动 AVAudioSession、不切 playAndRecord、不停音乐，
         // 成功了就直接上行，走不到下面那套 AVAudioEngine（那套已经被 CarPlay 的播放 I/O 占死）。
         #if os(iOS)
-        if startAVCapture() {
+        // AVCapture 在后台（微信在前台、我们在后台）起不来：01:16 日志就是
+        // `mic_avcapture_failed 采集会话没跑起来`。所以只在 App 处于前台时试，
+        // 后台一律走 AVAudioEngine + 内置麦（已钉首选输入）。
+        let appActive = (UIApplication.shared.applicationState == .active)
+        if !appActive {
+            onLog?(CWL("mic_avcapture_skip 后台运行，AVCapture 起不来，走 AVAudioEngine 内置麦"))
+        }
+        if appActive, startAVCapture() {
             self.micRetries = 0
             onLog?(CWL("mic_avcapture_started 用 AVCaptureSession 采麦：不切 playAndRecord、音乐不中断"))
             onLog?(CWL("{1} 麦克风已启动：{2} Hz 单声道（采集栈=AVCapture）", [
@@ -796,7 +806,26 @@ private final class NativeMicrophone: NSObject, AVCaptureAudioDataOutputSampleBu
                 }
             }
             }
-            if categoryOK { CarPlayAudio.recordHeld = true }
+            if categoryOK {
+                CarPlayAudio.recordHeld = true
+                // v2.0.5r22（2026-12-30 01:11 日志根因）：mic_input_probe 显示
+                // in=24000 Hz/1 声道 route=CarAudio —— iOS 把输入设备指给了 CarPlay 配件，
+                // 也就是「等我们自己送麦进来」。这条路由下的 inputNode 起不来（2003329396 ×5），
+                // 而 iPhone 内置麦根本没被用上。
+                // 用户要的就是「像正常用 iPhone 一样录」，所以这里显式把首选输入钉在 iPhone 麦克风上。
+                if let inputs = session.availableInputs,
+                   let builtin = inputs.first(where: { $0.portType == .builtInMic }) ?? inputs.first {
+                    do {
+                        try session.setPreferredInput(builtin)
+                        onLog?(CWL("mic_preferred_input port={1} 输入钉到 iPhone 麦克风（不再等配件送麦）",
+                                   [builtin.portName]))
+                    } catch {
+                        onLog?(CWL("mic_preferred_input_failed {1}", [String(describing: error.localizedDescription)]))
+                    }
+                } else {
+                    onLog?(CWL("mic_preferred_input_none availableInputs 为空，继续用当前路由"))
+                }
+            }
             // 诊断：看 inputNode 到底有没有硬件格式。sampleRate=0 说明这条路由没有输入能力，
             // engine.start 必然报 'what'，重试再多次也没用。
             let probe = engine.inputNode.inputFormat(forBus: 0)

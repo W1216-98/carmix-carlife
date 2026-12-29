@@ -139,12 +139,17 @@ final class LocalCarPlaySource: ObservableObject {
         if preferredWidth == 0 || preferredHeight == 0 {
             let d = UserDefaults.standard
             let w = d.integer(forKey: "carmix.hu.screen.w"), h = d.integer(forKey: "carmix.hu.screen.h")
-            // v2.0.5r20：车机上报什么尺寸，iPhone 画布就用什么尺寸（含竖屏），
-            // 这样两边同比例、都是 1:1 铺满，不会出现「一半画面一半黑边」。
-            if (320...3840).contains(w), (240...2400).contains(h), w % 2 == 0, h % 2 == 0 {
-                preferredWidth = w
-                preferredHeight = h
-                onLog?("carplay_use_learned_size target=\(w)x\(h) \(h > w ? "竖屏" : "横屏")，与车机同尺寸铺满")
+            // v2.0.5r22（用户 2026-12-30 01:11）：「这次竖屏、下次横屏，你还用上次的竖屏画面？」
+            // 所以学到的尺寸只在本进程内有效，不再跨启动复用：App 一启动就清，
+            // 每次连上按本次对端上报的尺寸重渲染。会多一次 0.4 秒重启，但绝不会拿错方向。
+            if preferredWidth > 0, preferredHeight > 0 {
+                onLog?("carplay_use_learned_size target=\(preferredWidth)x\(preferredHeight)（仅本次运行内复用）")
+            } else {
+                UserDefaults.standard.set(0, forKey: "carmix.hu.screen.w")
+                UserDefaults.standard.set(0, forKey: "carmix.hu.screen.h")
+                UserDefaults.standard.set(0, forKey: "carmix.autoRender.width")
+                UserDefaults.standard.set(0, forKey: "carmix.autoRender.height")
+                onLog?("carplay_learned_size_cleared 本次启动重新按车机上报尺寸协商")
             }
         }
         // A user start begins a new budget; only an automatic restart keeps counting.

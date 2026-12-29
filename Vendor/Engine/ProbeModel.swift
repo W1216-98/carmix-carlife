@@ -238,16 +238,19 @@ final class ProbeModel: NSObject, ObservableObject {
     /// 自动档上一次按车机上报屏幕选定的渲染尺寸，持久化下来，下次连接直接按它渲染，不用再黑一下。
     private var lastAutoRenderSize: (Int, Int)? {
         get {
-            let w = defaults.integer(forKey: "carmix.autoRender.width")
-            let h = defaults.integer(forKey: "carmix.autoRender.height")
-            // v2.0.5r20：竖屏也认。车机竖屏上报时，iPhone 画布就该是同尺寸的竖屏，才铺满。
-            return (w > 0 && h > 0) ? (w, h) : nil
+            // v2.0.5r22：改成进程内记忆，不再落后到 UserDefaults。
+            // 用户实测「上次竖屏、这次横屏，App 还拿上次的尺寸」就是跨启动复用造成的。
+            // 现在每次冷启动都是 nil，连上后按本次车机上报的真实分辨率重渲染。
+            return memoryAutoRenderSize
         }
         set {
-            defaults.set(newValue?.0 ?? 0, forKey: "carmix.autoRender.width")
-            defaults.set(newValue?.1 ?? 0, forKey: "carmix.autoRender.height")
+            memoryAutoRenderSize = newValue
+            // 同步清掉老版本留下的持久化值，避免其它路径再读到。
+            defaults.set(0, forKey: "carmix.autoRender.width")
+            defaults.set(0, forKey: "carmix.autoRender.height")
         }
     }
+    private var memoryAutoRenderSize: (Int, Int)?
     private var projectionRetry: DispatchWorkItem?
     private var projectionRetryAttempt = 0
     private var lastProjectionTrigger = CarLifeProjectionTrigger.manual.rawValue

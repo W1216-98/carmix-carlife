@@ -68,8 +68,7 @@ final class CarLifeUSBAudioBridge {
     private var duckGain: Float = 1
     private var duckUntil: Double = 0
     private var ducking = false
-    /// 压低的最短保持时间（防句间抖动，20:52:26 一秒翻 7 次就是这个引起的）。
-    private var duckHoldUntil: Double = 0
+    // v2.0.5r22：duckHoldUntil 删除。用户要求「导航声音一过就不压低音乐」。
     private var loggedStreams: Set<String> = []
     /// 导航/提示音先攒在这里，由 pump 按输出时钟逐块混进去。
     /// 直接改队首块会被 pump 抢在前面发走，语音就断成一段一段——这正是"一卡一卡"的来源。
@@ -224,13 +223,10 @@ final class CarLifeUSBAudioBridge {
                     // v2.0.5r3：「更多声音与车机 → 分类音量 → 音乐」真的参与混音，
                     // 不是只存一个数。100% 是原样，50% 就是一半。
                     let userMusic = Self.userVolume("carmix.volume.music")
-                    // v2.0.5r14（2026-12-29 20:49 日志）：20:52:26 一秒里 audio_duck on/off 翻了 7 次，
-                    // 音乐跟着抽。压低至少压满 1.0 秒，抬起后再给 0.4 秒冷静期，避免句间抖动。
-                    if shouldDuck { self.duckHoldUntil = nowUp + 1.0 }
-                    let effectiveDuck: Bool
-                    if shouldDuck { effectiveDuck = true }
-                    else if self.ducking, nowUp < self.duckHoldUntil { effectiveDuck = true }
-                    else { effectiveDuck = false }
+                    // v2.0.5r22（用户 2026-12-30 01:11 明确要求）：
+                    // 「导航声音一过就不压低音乐声音了」，所以删掉 1 秒最短保持。
+                    // 抖动靠 alertUntil 的短续期解决，不再额外压一整秒。
+                    let effectiveDuck = shouldDuck
                     stream.targetGain = (effectiveDuck ? gain : 1.0) * userMusic
                     if effectiveDuck != self.ducking {
                         self.ducking = effectiveDuck
@@ -249,8 +245,9 @@ final class CarLifeUSBAudioBridge {
                     // 听感就是「音乐在导航里忽大忽小」。现在先续期，再决定要不要入队。
                     // 句内换气停顿也要继续压着，所以留一个短续期；
                     // 真正「说完就恢复」交给语音流关闭那一刻（见 endOnQueue），不再靠长计时兜。
-                    // v2.0.3r4：句间换气不抬起音乐（原来 0.35 秒），整段播报期间保持压低。
-                    self.alertUntil = nowUp + 1.2
+                    // v2.0.5r22：尾巴从 1.2 秒收到 0.3 秒。播报包本身每 20ms 一包会不断续期，
+                    // 所以句内不会抬起；真正说完 0.3 秒内就恢复音乐（用户嫌压太久）。
+                    self.alertUntil = nowUp + 0.3
                     if descriptor.type == 100 {
                         // v2.0.5r2（2026-12-29 02:37 日志）：微信一次语音 iOS 会连发十几条
                         // 100 SETUP，每条都只有 DTX 空帧。以前每条都进让位，于是 1 秒里

@@ -441,34 +441,17 @@ struct HomeView: View {
     // MARK: - 控制
 
     private var controlBar: some View {
-        VStack(spacing: 10) {
-            // 用户要求：这里不再是一个按钮，改成开关，避免反复点重复触发。
-            // 链接进度条也放在这一块里（开关下面），是滑块式的，跟着真实握手进度走。
-            VStack(alignment: .leading, spacing: 10) {
-                Toggle(isOn: Binding(get: { running || connecting }, set: { want in
-                    if want == (running || connecting) { return }
-                    connecting = want
-                    toggle()
-                })) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(store.target.isReady ? "连接" : "连接（该输出还没接通）")
-                            .font(.headline)
-                        Text(connectionHint)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                .tint(running ? .green : .accentColor)
-                .onChange(of: running) { _, _ in connecting = false }
-                // 只要开关是开的就一直显示（1…10 实时跑），不靠 0/1 判定，
-                // 否则进度刚好读到 0 就整条消失。
-                if running || connecting || linkStage10 > 0 {
-                    linkProgressBar
-                }
+        VStack(spacing: 14) {
+            // v2.0.5r22（用户 2026-12-30 01:11 + 参考图）：照 OpenXPlay 首页做——
+            // 中间一个大圆按钮，外圈一圈进度环，下面一行「正在启动 · 25%」/「已连接 · 100%」。
+            // 进度不是假动画：环的填充量 = linkStage10 × 10%，只有真正接上车机才是 100%。
+            startRingButton
+            Text(progressCaption)
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(running && linkStage10 >= 10 ? Color.green : Color.primary)
+            if running || connecting || linkStage10 > 0 {
+                linkProgressBar
             }
-            .padding(16)
-            // 用户要求：这块要透明，进度条在里面跑。用 ultraThinMaterial 而不是实色卡片。
-            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
             if !store.target.isReady {
                 Text("\(store.target.title) 输出还在接入中，当前版本请先用本机投屏或有线／无线 CarLife。")
                     .font(.caption)
@@ -476,7 +459,63 @@ struct HomeView: View {
                     .multilineTextAlignment(.center)
             }
         }
+        .padding(.vertical, 8)
     }
+
+    /// 大圆启动按钮：停止中是一个播放三角，运行中是方块「停止」，和参考图一致。
+    private var startRingButton: some View {
+        TimelineView(.animation(minimumInterval: 1.0 / 20.0)) { context in
+            let stage = linkStage10
+            let fraction = min(1.0, Double(stage) / 10.0)
+            ZStack {
+                Circle()
+                    .stroke(Color.secondary.opacity(0.18), lineWidth: 5)
+                    .frame(width: 208, height: 208)
+                Circle()
+                    .trim(from: 0, to: max(0.001, fraction))
+                    .stroke(stage >= 10 ? Color.green : Color.primary.opacity(0.85),
+                            style: StrokeStyle(lineWidth: 5, lineCap: .round))
+                    .rotationEffect(.degrees(-90))
+                    .frame(width: 208, height: 208)
+                    .animation(.easeInOut(duration: 0.35), value: stage)
+                Circle()
+                    .fill(Color.black)
+                    .frame(width: 188, height: 188)
+                    .overlay {
+                        VStack(spacing: 10) {
+                            if running || connecting {
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .fill(Color.white)
+                                    .frame(width: 34, height: 34)
+                                Text("停止")
+                                    .font(.headline)
+                                    .foregroundStyle(.white)
+                            } else {
+                                Image(systemName: "play.fill")
+                                    .font(.system(size: 34, weight: .semibold))
+                                    .foregroundStyle(.white)
+                                Text("启动")
+                                    .font(.headline)
+                                    .foregroundStyle(.white)
+                            }
+                        }
+                    }
+                    .onTapGesture { toggle() }
+            }
+            .frame(height: 224)
+        }
+    }
+
+    /// 「正在启动 · 25%」/「已连接 · 100%」/「未连接」。
+    private var progressCaption: String {
+        let stage = linkStage10
+        if stage <= 0 { return running || connecting ? "准备中 · 0%" : "未连接" }
+        let percent = stage * 10
+        if stage >= 10 { return "已连接 · 100%" }
+        if running || connecting { return "\(linkStageText) · \(percent)%" }
+        return "\(stage * 10)%"
+    }
+
 
     private func toggle() {
         guard store.target.isReady else {
