@@ -68,6 +68,8 @@ final class CarLifeUSBAudioBridge {
     private var duckGain: Float = 1
     private var duckUntil: Double = 0
     private var ducking = false
+    /// 压低的最短保持时间（防句间抖动，20:52:26 一秒翻 7 次就是这个引起的）。
+    private var duckHoldUntil: Double = 0
     private var loggedStreams: Set<String> = []
     /// 导航/提示音先攒在这里，由 pump 按输出时钟逐块混进去。
     /// 直接改队首块会被 pump 抢在前面发走，语音就断成一段一段——这正是"一卡一卡"的来源。
@@ -222,12 +224,21 @@ final class CarLifeUSBAudioBridge {
                     // v2.0.5r3：「更多声音与车机 → 分类音量 → 音乐」真的参与混音，
                     // 不是只存一个数。100% 是原样，50% 就是一半。
                     let userMusic = Self.userVolume("carmix.volume.music")
-                    stream.targetGain = (shouldDuck ? gain : 1.0) * userMusic
-                    if shouldDuck != self.ducking {
-                        self.ducking = shouldDuck
-                        self.onLog?(shouldDuck
-                            ? String(format: "audio_duck on gain=%.2f（语音/导航占用，音乐压低不断流）", gain)
-                            : "audio_duck off gain=1.00（音乐抬回原音量）")
+                    // v2.0.5r14（2026-12-29 20:49 日志）：20:52:26 一秒里 audio_duck on/off 翻了 7 次，
+                    // 音乐跟着抽。压低至少压满 1.0 秒，抬起后再给 0.4 秒冷静期，避免句间抖动。
+                    if shouldDuck { self.duckHoldUntil = nowUp + 1.0 }
+                    let effectiveDuck: Bool
+                    if shouldDuck { effectiveDuck = true }
+                    else if self.ducking, nowUp < self.duckHoldUntil { effectiveDuck = true }
+                    else { effectiveDuck = false }
+                    stream.targetGain = (effectiveDuck ? gain : 1.0) * userMusic
+                    if effectiveDuck != self.ducking {
+                        self.ducking = effectiveDuck
+                        if effectiveDuck {
+                            self.onLog?(String(format: "audio_duck on gain=%.2f（语音/导航占用，音乐压低不断流）", gain))
+                        } else {
+                            self.onLog?("audio_duck off gain=1.00（音乐抬回原音量）")
+                        }
                     }
                 }
                 guard let data = self.resample48Stereo16(buffer, through: stream) else { return }

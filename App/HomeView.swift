@@ -194,7 +194,9 @@ struct HomeView: View {
         case .listening: return 0.25
         case .connected: return 0.45
         case .authenticated: return 0.6
-        case .streaming: return engine.stats.frames > 0 ? 1.0 : 0.8
+        // 用会话累计帧数判定，不用每秒统计快照：快照常常正好读到 0，
+        // 画面上明明在播（截图里 60 帧）进度却卡在 80%。
+        case .streaming: return (engine.stats.frames > 0 || engine.carPlay.frames > 0) ? 1.0 : 0.8
         }
     }
 
@@ -204,7 +206,7 @@ struct HomeView: View {
         case .listening: return CWL("等待车机连回来")
         case .connected: return CWL("车机已连接，正在认证")
         case .authenticated: return CWL("认证通过，正在协商画面")
-        case .streaming: return engine.stats.frames > 0 ? CWL("画面已在车机播放") : CWL("等待第一帧画面")
+        case .streaming: return (engine.stats.frames > 0 || engine.carPlay.frames > 0) ? CWL("画面已在车机播放") : CWL("等待第一帧画面")
         }
     }
 

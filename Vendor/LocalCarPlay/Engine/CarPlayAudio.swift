@@ -613,6 +613,7 @@ private final class NativeMicrophone {
     /// v1.9.2：麦克风启动走一条自己的串行队列，避免主线程被 Thread.sleep 堵住，
     /// 也保证不会两条 100 流同时进来抢着起引擎。
     private let captureQueue = DispatchQueue(label: "carmix.mic.capture")
+    private var micRetries = 0
     private var installedTap = false
     private var pending = Data()
     private var failures = 0
@@ -691,17 +692,36 @@ private final class NativeMicrophone {
             // 正确顺序：先停自家播放引擎让出 I/O → setActive(false) 真停用 → setCategory → setActive(true)。
             // v2.0.5r2：先把后台投屏音轨让出去（02:37:17 就是它占着 AVAudioEngine，
             // 导致采集图五次 2003329396 起不来），再让出我们自己的播放引擎。
+            // v2.0.5r14（2026-12-29 20:49 日志根因）：这里的顺序是
+            //   standDown → setActive(false) → setCategory → setActive(true)
+            // 日志里每次发语音都是：`会话已停用（播放引擎已让出）` → `麦克风会话已切到
+            // playAndRecord 并激活` → `麦克风引擎启动失败 ×5 2003329396('what')`。
+            // 会话本来就是 playAndRecord 的时候再把整条会话拆掉重开，等于把 CarPlay 的
+            // 配件输出路由也一起拆了；重新激活回来的路由没有输入能力，inputNode 拿不到
+            // 硬件格式，engine.start 就报 'what'（100 流回来的包峰值全是 0.000，对方听不到）。
+            // 所以：类别已经是 playAndRecord 就绝不 deactivate，只让出播放引擎后直接开麦。
             BackgroundKeepAlive.standDownAllForCapture()
             Thread.sleep(forTimeInterval: 0.12)
             CarPlayAudio.standDownPlaybackForCapture(reason: "录音开始，音乐让出")
             Thread.sleep(forTimeInterval: 0.08)
+            var categoryOK = false
+            if session.category == .playAndRecord {
+                categoryOK = true
+                onLog?(CWL("mic_keep_session 会话本来就是 playAndRecord，不拆会话直接开麦（不再 setActive(false)）"))
+                do { try session.setActive(true) }
+                catch {
+                    onLog?(CWL("mic_keep_session 激活失败：{1}", [String(describing: error.localizedDescription)]))
+                    categoryOK = false
+                }
+            }
+            if !categoryOK {
             do {
                 try session.setActive(false, options: [])
                 onLog?(CWL("会话已停用（播放引擎已让出），准备切 playAndRecord"))
             } catch {
                 onLog?(CWL("会话停用失败：{1}（继续尝试切类别）", [String(describing: error.localizedDescription)]))
             }
-            var categoryOK = false
+            categoryOK = false
             do {
                 try session.setCategory(.playAndRecord, mode: .default,
                                         options: [.defaultToSpeaker, .mixWithOthers, .allowBluetooth])
@@ -745,12 +765,21 @@ private final class NativeMicrophone {
                     }
                 }
                 if activeOK {
-                    CarPlayAudio.recordHeld = true
                     onLog?(CWL("麦克风会话已切到 playAndRecord 并激活"))
                 } else {
+                    categoryOK = false
                     onLog?(CWL("麦克风会话最终未激活，本次语音上行不可用"))
                 }
             }
+            }
+            if categoryOK { CarPlayAudio.recordHeld = true }
+            // 诊断：看 inputNode 到底有没有硬件格式。sampleRate=0 说明这条路由没有输入能力，
+            // engine.start 必然报 'what'，重试再多次也没用。
+            let probe = engine.inputNode.inputFormat(forBus: 0)
+            onLog?(CWL("mic_input_probe in={1} Hz/{2} 声道 category={3} route={4}", [
+                String(describing: Int(probe.sampleRate)), String(describing: probe.channelCount),
+                String(describing: session.category.rawValue),
+                String(describing: session.currentRoute.inputs.first?.portType.rawValue ?? "-")]))
             #endif
             if format.isOpus { opusEncoder = try NativeOpusEncoder(rate: rate) }
             connection.start(queue: .main)
@@ -816,9 +845,24 @@ private final class NativeMicrophone {
                 }
             }
             guard started else {
-                onLog?(CWL("麦克风这次确实起不来，本次语音上行不可用（下次发语音会再试）"))
-                stop(); return
+                // v2.0.5r14：以前这里直接 stop()，一次失败整条语音就废了（日志里 20:58:31、
+                // 21:01:16 两次都是这样）。现在不放弃：隔 1.2 秒再试，最多 3 次，
+                // 期间不再拆会话、不再切类别，只重装 tap 再起引擎。
+                self.micRetries += 1
+                if self.micRetries <= 3 {
+                    onLog?(CWL("mic_start_later 第 {1} 次没起来，1.2 秒后再试（不结束本次语音）", [String(self.micRetries)]))
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
+                        guard let self, self.active else { return }
+                        self.captureQueue.async { self.beginCaptureOnWorker() }
+                    }
+                } else {
+                    onLog?(CWL("麦克风连续 4 次起不来，本次语音上行不可用（下次发语音会再试）"))
+                    self.micRetries = 0
+                    stop()
+                }
+                return
             }
+            self.micRetries = 0
             #if os(iOS)
             let live = engine.inputNode.inputFormat(forBus: 0)
             onLog?(CWL("麦克风环境：category={1} mode={2} 输入={3} Hz/{4} 声道", [

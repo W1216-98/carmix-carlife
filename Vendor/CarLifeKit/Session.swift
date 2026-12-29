@@ -552,6 +552,10 @@ final class CarLifeSession {
         authenticated = true
         stage("established")
         report(.authenticated)
+        // v2.0.5r14：重连后别等车机再发 video_requested 才开音频道。
+        // 车机回桌面时 peer_closed 会把会话整条断掉（20:59:38 → 20:59:51 空了 13 秒），
+        // 音乐要等这么久才回得来。认证一过就把音频序列播一遍，音频道提前开着。
+        if config.usbAudioEnabled { beginAudioSequence() }
         // CONNECT_TYPE tells the receiver which link carries the media: 2 for the USB accessory
         // stream, 5 for Wi-Fi. Sending 5 over USB makes the receiver wait for sockets that never
         // arrive and the pairing bar stalls.

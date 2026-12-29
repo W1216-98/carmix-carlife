@@ -1079,6 +1079,14 @@ final class ProbeModel: NSObject, ObservableObject {
             // not overwrite the state of the one that did.
             let reached = [.connected, .authenticated, .streaming].contains(status.state)
             let idle = [.listening, .failed, .closed].contains(status.state)
+            // v2.0.5r14：会话一结束（车机点回桌面那次 peer_closed 就是这里），
+            // 立刻推进 epoch，让上个会话缓存的关键帧作废，新会话第一帧必须等真的 IDR。
+            if idle, origin == videoTransport || videoTransport == nil {
+                videoEpoch += 1
+                cachedIDR = nil
+                cachedIDREpoch = -1
+                log("video_epoch_advanced epoch=\(videoEpoch) reason=\(status.state)")
+            }
             guard videoTransport == nil || videoTransport == origin else { return }
             // A still-listening transport has no session, so it must not replace the status of
             // the transport that already authenticated.
@@ -1248,9 +1256,10 @@ final class ProbeModel: NSObject, ObservableObject {
                 let now = ProcessInfo.processInfo.systemUptime
                 if now - lastIDRRetryAt > 1.0 {
                     lastIDRRetryAt = now
-                    if let idr = cachedIDR, cachedIDRKey == activeEncodeKey {
+                    if let idr = cachedIDR, cachedIDRKey == activeEncodeKey,
+                       cachedIDREpoch == videoEpoch {
                         send(idr, true)
-                        log("car_ui_instant_idr_retry 车机请求画面：补发缓存关键帧 bytes=\(idr.count)")
+                        log("car_ui_instant_idr_retry 车机请求画面：补发缓存关键帧 bytes=\(idr.count) epoch=\(videoEpoch)")
                     } else {
                         log("car_ui_instant_idr_stale 缓存关键帧尺寸和当前编码参数不一致，改要新关键帧")
                     }
@@ -1894,6 +1903,12 @@ final class ProbeModel: NSObject, ObservableObject {
     /// v2.0.5r11：缓存的关键帧属于哪一套编码参数。尺寸变了还发旧 IDR，
     /// 车机解码器对不上 SPS/PPS 会直接丢帧，用户看到的就是「回来一直黑」。
     private var cachedIDRKey: String?
+    /// v2.0.5r14（2026-12-29 20:49 日志）：只比尺寸不够。车机点回 CarLife 会 peer_closed，
+    /// 新会话第一帧补的仍是上一个会话缓存的那份 IDR（日志里 bytes=48884 从 20:59:38
+    /// 一直重复到 21:00:27，车机每 2 秒求一次关键帧还是黑）。缓存必须绑会话 epoch，
+    /// 会话一结束就作废。
+    private var videoEpoch = 0
+    private var cachedIDREpoch = -1
     /// v2.0.5r2：当前这条视频会话的发送闭包 + 已写帧数。
     /// 车机重新接入后要先等它发出 video_requested，再补缓存关键帧 ——
     /// 02:33:32 那次是在会话关闭前 0 秒发的，等于发进了一个已经死掉的管道，还是黑屏。
@@ -1924,6 +1939,7 @@ final class ProbeModel: NSObject, ObservableObject {
             DispatchQueue.main.async {
                 self?.cachedIDR = bytes
                 self?.cachedIDRKey = self?.activeEncodeKey
+                self?.cachedIDREpoch = self?.videoEpoch ?? -1
             }
         }
         var encWidth = outputWidthOverride > 0 ? outputWidthOverride : width
@@ -1957,9 +1973,12 @@ final class ProbeModel: NSObject, ObservableObject {
         let key = "\(String(describing: videoTransport))|\(encWidth)x\(encHeight)@\(encFPS)|\(encBitrate)"
         if activeEncodeKey == key {
             videoSend = send
-            if let idr = cachedIDR, cachedIDRKey == key {
+            if let idr = cachedIDR, cachedIDRKey == key, cachedIDREpoch == videoEpoch {
                 send(idr, true)
-                log("car_ui_instant_idr 回连立刻补发缓存关键帧 bytes=\(idr.count)（不用等编码器）")
+                log("car_ui_instant_idr 回连立刻补发缓存关键帧 bytes=\(idr.count) epoch=\(videoEpoch)（不用等编码器）")
+            } else if cachedIDR != nil {
+                cachedIDR = nil
+                log("car_ui_idr_epoch_drop 上个会话缓存的关键帧作废（epoch 变了），改等新关键帧")
             }
             carPlay.bridge.requestKeyFrame()
             log("carplay_encode_reused \(key) 编码器没重建，只请求关键帧")

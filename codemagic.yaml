@@ -7,7 +7,7 @@ workflows:
       xcode: latest
       vars:
         MARKETING_VERSION: "2.0.5"
-        CURRENT_PROJECT_VERSION: "100"
+        CURRENT_PROJECT_VERSION: "101"
     scripts:
       - name: 生成 Xcode 工程
         script: |
