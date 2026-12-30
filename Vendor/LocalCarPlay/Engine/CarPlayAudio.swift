@@ -650,14 +650,14 @@ private final class NativeMicrophone: NSObject, AVCaptureAudioDataOutputSampleBu
     /// 100 流每条语音都会重建、实例随流销毁，栈挂在静态上才能跨语音复用：
     /// 语音来时只把 sampleBuffer delegate 换成当前实例（0 空窗），语音收尾不拆。
     /// 只在 CarPlay 断开 / 会话结束 / 进后台被系统回收时由 releaseHotStack 释放。
-    private static var hotStack: AVCaptureSession?
-    private static var hotOutput: AVCaptureAudioDataOutput?
-    private static var hotQueue: DispatchQueue?
-    static var onHotLog: ((String) -> Void)?
-    static var hotStackRunning: Bool { hotStack?.isRunning == true }
+    fileprivate static var hotStack: AVCaptureSession?
+    fileprivate static var hotOutput: AVCaptureAudioDataOutput?
+    fileprivate static var hotQueue: DispatchQueue?
+    fileprivate static var onHotLog: ((String) -> Void)?
+    fileprivate static var hotStackRunning: Bool { hotStack?.isRunning == true }
     /// v2.2.9（P0-4 新 c）：本轮语音 SETUP 100 的时刻，用来量「首个真实 Opus 包」耗时。
-    private static var voiceSetupAt: TimeInterval?
-    private static var firstPacketLogged = false
+    fileprivate static var voiceSetupAt: TimeInterval?
+    fileprivate static var firstPacketLogged = false
     private var avOutput: AVCaptureAudioDataOutput?
     /// v2.2.5（用户 01:48 日志 P0-a）：语音收尾退回 playback 要躲开 iOS 的重排窗口。
     /// 原来一句说完立刻切 playback，下一句 1 秒内又切回 playAndRecord，两次类别切换就把
@@ -987,8 +987,8 @@ private final class NativeMicrophone: NSObject, AVCaptureAudioDataOutputSampleBu
     /// 以前 Playback ↔ PlayAndRecord 来回切：语音结束切回播放、下一句再切回来，
     /// 每切一次 iOS 重排输入端口（mic_category_switch_failed 560557684）和配件路由（-50）。
     /// 现在只允许切到常驻目标，同目标直接 noop。
-    private static let categoryLock = NSLock()
-    static func setCategorySerialized(_ target: AVAudioSession.Category,
+    fileprivate static let categoryLock = NSLock()
+    fileprivate static func setCategorySerialized(_ target: AVAudioSession.Category,
                                       options: AVAudioSession.CategoryOptions,
                                       log: ((String) -> Void)?) {
         categoryLock.lock()
@@ -1010,7 +1010,7 @@ private final class NativeMicrophone: NSObject, AVCaptureAudioDataOutputSampleBu
     /// 单一常驻类别 playAndRecord（可录可播），全程不再来回切；刻意不带 .defaultToSpeaker ——
     /// 带了音乐就全程打到手机扬声器（2.2.7 语音期间 outs=[Speaker] 就是它）。
     /// 内部有 startRunning 的同步等待，调用方需在后台队列。
-    static func armHotStack() {
+    fileprivate static func armHotStack() {
         let log = onHotLog
         if hotStackRunning, hotStack?.inputs.contains(where: {
             ($0 as? AVCaptureDeviceInput)?.device.deviceType == .builtInMicrophone
@@ -1070,7 +1070,7 @@ private final class NativeMicrophone: NSObject, AVCaptureAudioDataOutputSampleBu
     }
 
     /// 只在 CarPlay 断开 / 会话结束 / 进后台被系统回收时调用；语音收尾不调它。
-    static func releaseHotStack(reason: String) {
+    fileprivate static func releaseHotStack(reason: String) {
         guard let stack = hotStack else { return }
         hotOutput?.setSampleBufferDelegate(nil, queue: nil)
         if stack.isRunning { stack.stopRunning() }
