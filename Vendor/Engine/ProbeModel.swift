@@ -1387,16 +1387,24 @@ final class ProbeModel: NSObject, ObservableObject {
             // 车机不用等编码器再产一个 IDR（以前这里是 1~2 秒黑屏）。
             if framesThisSession == 0, let send = videoSend {
                 let now = ProcessInfo.processInfo.systemUptime
+                // v2.2.2（用户修改单 ③）：ageMs 原来在 lastIDRRetryAt = now 之后算，恒为 0，已修。
+                let ageMs = Int((now - lastIDRRetryAt) * 1000)
                 if now - lastIDRRetryAt > 1.0 {
                     lastIDRRetryAt = now
                     // v2.0.5r26：13:58 日志里这段补发变成死循环 —— 49 次 retry，车机一直要画面、
                     // 我们一直把缓存帧顶过去，画面始终不成立（黑屏），用户感受就是「退出去再进来又要重连」。
                     // 限两次，之后只等编码器出新 IDR。
+                    // v2.2.2（用户修改单 ③）：配额用尽不再只打日志干等（旧代码 forced=false，
+                    // 22 点日志里 giveup 滚了 31 次画面还是黑的）—— 主动重挂编码链路要新关键帧。
                     if idrRetriesThisSession >= 2 {
-                        log("car_ui_instant_idr_giveup 本会话已补发 \(idrRetriesThisSession) 次缓存帧，车机仍要画面，只等编码器出新关键帧")
+                        log("car_ui_instant_idr_giveup 补发配额用尽，主动重挂编码链路")
                         CarLifeDiag.shared.idrEvent(cachedSize: cachedIDRKey ?? "-",
                                                     currentSize: activeEncodeKey ?? "-",
-                                                    ageMs: Int((now - lastIDRRetryAt) * 1000), forced: false)
+                                                    ageMs: ageMs, forced: true)
+                        idrRetriesThisSession = 0
+                        server?.reannounceVideoInfo()
+                        startEncoding()
+                        carPlay.requestKeyFrame()
                     } else if let idr = cachedIDR, cachedIDRKey == activeEncodeKey,
                        cachedIDREpoch == videoEpoch {
                         idrRetriesThisSession += 1
@@ -1404,10 +1412,12 @@ final class ProbeModel: NSObject, ObservableObject {
                         log("car_ui_instant_idr_retry 车机请求画面：补发缓存关键帧 bytes=\(idr.count) epoch=\(videoEpoch) 第\(idrRetriesThisSession)次")
                     } else {
                         cachedIDR = nil
+                        idrRetriesThisSession = 0
                         log("car_ui_instant_idr_stale 缓存关键帧尺寸和当前编码参数不一致，作废缓存，改要新关键帧")
                         CarLifeDiag.shared.idrEvent(cachedSize: cachedIDRKey ?? "-",
                                                     currentSize: activeEncodeKey ?? "-",
-                                                    ageMs: Int((now - lastIDRRetryAt) * 1000), forced: true)
+                                                    ageMs: ageMs, forced: true)
+                        startEncoding()
                     }
                 }
             }
@@ -1440,6 +1450,8 @@ final class ProbeModel: NSObject, ObservableObject {
         connectWhenReady = true
         if isRunning {
             log("projection_start_ignored trigger=\(trigger.rawValue) reason=already_running")
+            // v2.2.2（用户修改单 ②）：同一个意图，已运行就恢复画面，不要静默 return。
+            resumeProjection()
             return
         }
         if phoneActsAsHotspot && !hasSavedWiFiProfile && !hotspotSSID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -1578,7 +1590,11 @@ final class ProbeModel: NSObject, ObservableObject {
         switch command {
         case .start:
             if isRunning {
-                shortcutTestNote = "已在运行，忽略这次开始请求"
+                // v2.2.2（用户修改单 ①）：车机点了 CarLife 图标就是「我要看画面」，
+                // 会话还在就直接重推，不能再当成无效请求忽略掉（旧行为 = 黑屏干等/整链重建）。
+                log("projection_request_resume_carui source=\(source) reason=already_running")
+                resumeProjection()
+                shortcutTestNote = "车机连接还在，已直接恢复画面"
                 return
             }
             guard hasSavedWiFiProfile else {
@@ -1755,6 +1771,8 @@ final class ProbeModel: NSObject, ObservableObject {
         if returnCarUIKeepsSession, isRunning, carPlay.isReady {
             // 会话没断：直接重推画面，车机那边是同一个连接，不用重连。
             returnedToCarUI = false
+            // v2.2.2（用户修改单 ④）：每次重新亮屏把补发配额清零，下一次点图标又是满额两次。
+            idrRetriesThisSession = 0
             server?.notifyCarForeground()
             wired?.notifyCarForeground()
             // 车机那边刚被 STOP 过视频通道，重播编码信息它才会重新按新码流解画面。
