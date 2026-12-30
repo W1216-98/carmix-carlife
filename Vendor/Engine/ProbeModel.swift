@@ -312,6 +312,11 @@ final class ProbeModel: NSObject, ObservableObject {
     private var lastSessionLiveKey = ""
     /// v2.2.5（用户 01:48 日志 P0-b）：心跳与存活证据，用来分辨 12 分钟空窗是 jetsam、看门狗还是断言到期。
     private var heartbeatTimer: Timer?
+    /// v2.2.7（用户追加单 P1）：listening 空窗看门狗。心跳 15 秒一次太粗，
+    /// peer 为空的空窗单独用 1 秒的轻量检查，超过 2 秒报一条，标明在等探测还是在等车机。
+    private var idleTimer: Timer?
+    private var idleSince: TimeInterval?
+    private var idleWarned = false
     private var memoryWarningCount = 0
     private var backgroundAssertionCount = 0
     var resolvedAudioRoute: CarLifeAudioRoute { audioRoute }
@@ -471,14 +476,30 @@ final class ProbeModel: NSObject, ObservableObject {
         // 于是每帧都要走 carplay_bridge_transcode reason=source_size_mismatch，
         // 缓存关键帧也老和车机认的尺寸对不上。现在默认档同样跟车机真实屏走，
         // 有学到值就直接按它起画布，源画布与车机输出同尺寸，不再转码。
-        default: return lastAutoRenderSize ?? (1280, 720)
+        default:
+            // v2.2.7（用户追加单 P1）：App 重启后 lastAutoRenderSize 是内存变量、会丢，
+            // 默认档就掉回 1280×720，02:52 重开实测 source_start 1280×720 就是这个。
+            // 现在先读「上次学到的车机屏」（carmix.hu.screen.w/h），有值就按它起画布，
+            // 画布与车机输出同尺寸，不再转码、也不再有尺寸不一致作废缓存帧的问题。
+            if let learned = lastAutoRenderSize { return learned }
+            let d = UserDefaults.standard
+            let w = d.integer(forKey: "carmix.hu.screen.w")
+            let h = d.integer(forKey: "carmix.hu.screen.h")
+            if w >= 320, h >= 240 { return (w, h) }
+            return (1280, 720)
         }
     }
     var renderCanvasModeText: String {
         switch renderCanvasMode {
         case "fixed1080": return "1920 × 1080"
         case "follow": return "跟随车机（横屏）"
-        default: return lastAutoRenderSize.map { "\($0.0) × \($0.1)" } ?? "1280 × 720"
+        default:
+            if let learned = lastAutoRenderSize { return "\(learned.0) × \(learned.1)" }
+            let d = UserDefaults.standard
+            let w = d.integer(forKey: "carmix.hu.screen.w")
+            let h = d.integer(forKey: "carmix.hu.screen.h")
+            if w >= 320, h >= 240 { return "\(w) × \(h)" }
+            return "1280 × 720"
         }
     }
 
@@ -657,10 +678,23 @@ final class ProbeModel: NSObject, ObservableObject {
         wifiPath.onGateway = { [weak self] gateway in
             Task { @MainActor in
                 guard let self else { return }
-                self.gatewayAddress = gateway ?? ""
-                self.server?.updateGateway(gateway)
+                var resolved = gateway
+                if resolved == nil {
+                    // v2.2.7（用户修正单 P0-3）：冷启动/刚重开时网关还没报告，
+                    // 用已存档案的 gateway 推导，别让目标池没有网段可扫（更不许退到回环）。
+                    let profiles = self.wifiStore.profiles
+                    let selected = self.selectedWiFiProfileID.flatMap { id in
+                        profiles.first { $0.id == id }?.gateway
+                    }
+                    resolved = selected ?? profiles.compactMap(\.gateway).first { !$0.isEmpty }
+                    if let value = resolved {
+                        self.log("gateway_derived_from_profile address=\(value) reason=gateway_unknown profiles=\(profiles.count)")
+                    }
+                }
+                self.gatewayAddress = resolved ?? ""
+                self.server?.updateGateway(resolved)
                 self.refreshNetwork()
-                self.log("wifi_gateway_updated address=\(gateway ?? "unknown") discovery=\(self.automaticDiscovery ? "automatic" : "manual")")
+                self.log("wifi_gateway_updated address=\(resolved ?? "unknown") discovery=\(self.automaticDiscovery ? "automatic" : "manual")")
             }
         }
         carPlay.onLog = { [weak self] in self?.log($0) }
@@ -800,6 +834,53 @@ final class ProbeModel: NSObject, ObservableObject {
         }
     }
 
+    private func startListeningWatch() {
+        guard idleTimer == nil else { return }
+        idleSince = nil
+        idleWarned = false
+        idleTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.checkListeningIdle() }
+        }
+    }
+
+    private func stopListeningWatch() {
+        idleTimer?.invalidate()
+        idleTimer = nil
+        idleSince = nil
+        idleWarned = false
+    }
+
+    /// v2.2.7（用户追加单 P1）：`peer=-` 持续 >2 秒就报一条，并说明到底卡在哪一侧。
+    private func checkListeningIdle() {
+        guard isRunning, status.state == .listening, (status.peer ?? "").isEmpty else {
+            idleSince = nil
+            idleWarned = false
+            return
+        }
+        let t = ProcessInfo.processInfo.systemUptime
+        if let since = idleSince {
+            let waited = t - since
+            if waited >= 2, !idleWarned {
+                idleWarned = true
+                let paused = server?.isDiscoveryPaused ?? false
+                let targets = server?.lastProbeTargetsPublic ?? []
+                let hasLoopback = targets.contains(where: CarLifeDiscoveryPlan.isLoopbackOrUnspecified)
+                let valid = !targets.isEmpty && !hasLoopback
+                let where_: String
+                if paused {
+                    where_ = "discovery 被暂停，未发探测包，在等我们自己恢复探测"
+                } else if valid {
+                    where_ = "探测已发出（\(targets.count) 个目标 \(targets.prefix(3).joined(separator: ","))），在等车机回连"
+                } else {
+                    where_ = "目标池无效 count=\(targets.count) has_loopback=\(hasLoopback)，没发出有效探测"
+                }
+                log("listening_idle peer=- seconds=\(String(format: "%.1f", waited)) still=\(where_)")
+            }
+        } else {
+            idleSince = t
+        }
+    }
+
     private func beat() {
         let uptime = Int(ProcessInfo.processInfo.systemUptime)
         let peer = status.peer ?? "-"
@@ -912,11 +993,37 @@ final class ProbeModel: NSObject, ObservableObject {
         return parts.prefix(3).joined(separator: ".")
     }
     /// 用「当前网关 + 本机网段」认网络，自动选中对应预设；选中后自动投屏那套逻辑接管。
+    /// v2.2.7（用户修正单 P0-3）：网关暂缺时用已存档案的 gateway 推导，
+    /// 目标池才有网段可扫；不许在网关缺失时退化成回环。
+    private var effectiveGatewayAddress: String {
+        let direct = gatewayAddress.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !direct.isEmpty { return direct }
+        let profiles = wifiStore.profiles
+        if let id = selectedWiFiProfileID,
+           let profile = profiles.first(where: { $0.id == id }),
+           let saved = profile.gateway, !saved.isEmpty { return saved }
+        return profiles.compactMap(\.gateway).first { !$0.isEmpty } ?? ""
+    }
+
     private func autoMatchWiFiProfile() {
         let gateway = gatewayAddress.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !gateway.isEmpty else { return }
-        guard let match = wifiStore.match(gateway: gateway, prefix: localPrefix) else {
-            log("wifi_profile_auto_match none gateway=\(gateway) prefix=\(localPrefix)")
+        // v2.2.7（用户追加单 P0-3）：冷启动 / 刚重开时 SSID 与指纹都还没齐，
+        // gateway+prefix 匹配不到就直接判 none，自动起永远不触发（02:53:34 就是这样）。
+        // 允许按「当前选中档案 → 上次 SSID 的档案 → 唯一档案」降级命中，同一条触发链。
+        var match = wifiStore.match(gateway: gateway, prefix: localPrefix)
+        if match == nil {
+            let profiles = wifiStore.profiles
+            let bySelected = selectedWiFiProfileID.flatMap { id in profiles.first { $0.id == id } }
+            let bySSID = hotspotSSID.isEmpty ? nil : profiles.first { $0.ssid == hotspotSSID }
+            let only = profiles.count == 1 ? profiles.first : nil
+            if let picked = bySelected ?? bySSID ?? only {
+                match = picked
+                log("wifi_profile_auto_match fallback_gateway ssid=\(picked.ssid) gateway=\(gateway) prefix=\(localPrefix) profiles=\(profiles.count) 按档案降级命中")
+            }
+        }
+        guard let match else {
+            log("wifi_profile_auto_match none gateway=\(gateway) prefix=\(localPrefix) profiles=\(wifiStore.profiles.count) 无可用降级档案")
             return
         }
         if selectedWiFiProfileID == match.id {
@@ -977,6 +1084,7 @@ final class ProbeModel: NSObject, ObservableObject {
 
     func start() {
         startAudioRouteGuard()
+        startListeningWatch()
         applyAudioBufferTarget()
         guard !isRunning else { return }
         returnedToCarUI = false
@@ -991,6 +1099,7 @@ final class ProbeModel: NSObject, ObservableObject {
         let mode = selectedMode
         let generation = selection.start()
         status = CarLifeStatus(state: .listening)
+        startListeningWatch()
         phaseTitle = mode == .wired ? "等待配件通信授权" : "等待车机回连"
         negotiated = "未协商"
         telemetry.start()
@@ -1100,7 +1209,7 @@ final class ProbeModel: NSObject, ObservableObject {
                 }
                 // 随画面传输要在无线下也出声：车机 7 条 TCP 通道的第 3 条就是音频道。
                 config.usbAudioEnabled = audioRoute.usesCarLifeAudio
-                config.configureDiscovery(automatic: automaticDiscovery, savedAddress: target, gateway: gatewayAddress)
+                config.configureDiscovery(automatic: automaticDiscovery, savedAddress: target, gateway: effectiveGatewayAddress)
                 let server = try CarLifeServer(config: config)
                 server.delegate = listenerObserver
                 self.server = server
@@ -1232,6 +1341,7 @@ final class ProbeModel: NSObject, ObservableObject {
 
     func stop() {
         stopAudioRouteGuard()
+        stopListeningWatch()
         cancelAutoReconnect()
         cancelProjectionRetry()
         // 用户主动「停止」= 退出保持推送状态。

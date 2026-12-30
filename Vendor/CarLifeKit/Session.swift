@@ -90,6 +90,10 @@ final class CarLifeSession {
     /// v2.2.5（用户 01:48 日志补充单）：点回 CarLife 的耗时观测点，98313 到达时打点，
     /// 首帧真正送达车机时落一条 `car_ui_reenter_first_frame ms=`。
     private var reenterMarkAt: Int64?
+    /// v2.2.7（用户追加单）：这条会话是否真的走过认证。
+    /// 只有它为真，Server 才允许把这一路 peer 记成下次的探测目标 ——
+    /// 否则一条乱连进来的 socket（invalidPayloadLength）就能把车机地址顶掉。
+    private(set) var reachedAuthenticated = false
     private let createdAt: Int64
     /// Three refused keepalives in a row mean the head unit is gone, so a link that only looks
     /// alive is closed instead of waiting for the kernel's default two-hour probe.
@@ -1124,6 +1128,10 @@ final class CarLifeSession {
 
     private func stage(_ next: String) {
         phase = next
+        // v2.2.7：认证这道门真过了才置位，供 Server 判断能不能把这个 peer 落盘。
+        if ["authenticated", "established", "video_negotiated", "video_requested", "streaming"].contains(next) {
+            reachedAuthenticated = true
+        }
         // v2.2.6（用户收口单）：每段握手的相对耗时。projection_start → 控制连接 → 首帧 →
         // 首个真实音频包 → 导航订阅，验收里的「分段耗时单条 ms」就靠这一列串起来。
         let ms = (clock() - createdAt) / 1_000_000

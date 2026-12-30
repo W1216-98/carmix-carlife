@@ -75,13 +75,33 @@ struct CarLifeDiscoveryPlan {
     private(set) var targets: [String] = []
     private(set) var preferredGateway: String?
     private(set) var round = 1
+    /// v2.2.7（用户修正单 P1）：targets 的来源与被过滤掉的地址，供 target_pool_validation 落盘。
+    private(set) var lastSource = "none"
+    private(set) var lastRejected: [String] = []
     private var cursor = 0
     private var key: [String] = []
     private var explicit: String?
 
+    /// v2.2.7（用户修正单 P0）：回环 / 未指定 / 非 IPv4 一律不能进目标池。
+    /// 2.2.6 实测 targets=["127.0.0.1"] 就是这条没把住 —— 探测「发了」，发给本机，
+    /// 车机收不到任何单播邀请，只能等它自己周期性来连，于是时好时坏。
+    static func isLoopbackOrUnspecified(_ address: String) -> Bool {
+        if address.isEmpty || address == "0.0.0.0" || address == "::1" { return true }
+        if address.hasPrefix("127.") { return true }
+        let parts = address.split(separator: ".")
+        guard parts.count == 4, parts.allSatisfy({ UInt8($0) != nil }) else { return true }
+        return false
+    }
+
     mutating func update(explicit: String?, gateway: String?, own: [String], networks: [CarLifeIPv4Network]) {
         let trimmed = explicit?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let manual = trimmed.flatMap { $0.isEmpty ? nil : $0 }
+        var rejected: [String] = []
+        var manual = trimmed.flatMap { $0.isEmpty ? nil : $0 }
+        if let value = manual, Self.isLoopbackOrUnspecified(value) {
+            // 脏的显式目标不静默兜底成 127，直接退回自动扫描（有 attached LAN 就扫网段）。
+            rejected.append(value)
+            manual = nil
+        }
         let actualGateway = gateway.flatMap { candidate in
             !own.contains(candidate) && networks.contains(where: { $0.contains(peer: candidate) }) ? candidate : nil
         }
@@ -92,15 +112,22 @@ struct CarLifeDiscoveryPlan {
         var seen = Set(own)
         var result: [String] = []
         func add(_ address: String) {
+            if Self.isLoopbackOrUnspecified(address) { rejected.append(address); return }
             if seen.insert(address).inserted { result.append(address) }
         }
-        if let manual { add(manual) }
-        else {
-            if let actualGateway { add(actualGateway) }
+        if let manual {
+            add(manual)
+            lastSource = "explicit"
+        } else {
+            if let actualGateway { add(actualGateway); lastSource = "gateway+subnet" }
+            else { lastSource = "subnet_scan" }
             // Wi-Fi is first on iOS; macOS test hosts may have several attached en* LANs.
             for network in networks { for host in network.discoveryHosts { add(host) } }
         }
         targets = result
+        // 最后一道硬断言：池里绝不允许残留回环，空了也宁可空着（下一轮重算），不拿 127 占位。
+        targets.removeAll { Self.isLoopbackOrUnspecified($0) }
+        lastRejected = Array(Set(rejected)).sorted()
     }
 
     mutating func nextBatch() -> [String] {

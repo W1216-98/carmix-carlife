@@ -55,6 +55,8 @@ final class CarLifeServer: CarLifeSessionHost {
     /// v2.2.4（用户修改单 P2）：上次握过手的车机地址。掉线后先只探它一个，
     /// 不要把 253 个地址从头扫一遍（20:04 日志里 peer_closed 后就扫了一整轮）。
     private var preferredProbePeer: String?
+    /// v2.2.7：本次 start 的时刻，用来打「启动 → 车机通道连上」的分段耗时。
+    private var startedAt = Date()
     /// v2.2.5（用户 01:48 日志 P2）：把上次握过手的车机地址持久化。
     /// 冷启动 auto_resume_last_session 时直接只探这一个，不再从 192.168.1.1 扫 253 个地址
     /// （02:02:26 那次冷启动又扫了 attempted=32/253）。pair-setup 是 iPhone 侧发起的，跳不了；
@@ -105,6 +107,7 @@ final class CarLifeServer: CarLifeSessionHost {
             probeFailures = 0; probeTicks = 0; lastProbeTargets = []
             running = true
             runID = UUID()
+            startedAt = Date()
             let id = runID
             localAddresses = CarLifeDiscovery.interfaceAddresses()
             publish(CarLifeStatus(state: .listening))
@@ -145,15 +148,45 @@ final class CarLifeServer: CarLifeSessionHost {
         log("discovery mode=unicast ports=\(CarLifeDiscovery.ports)")
     }
 
+    /// v2.2.7（用户追加单）：只认私有网段的 IPv4 才是车机。回环、0.0.0.0、公网、IPv6 一律不算。
+    static func isLoopbackOrNonLAN(_ address: String) -> Bool {
+        if address.isEmpty { return true }
+        if address == "0.0.0.0" || address.hasPrefix("127.") { return true }
+        let parts = address.split(separator: ".")
+        guard parts.count == 4, parts.allSatisfy({ UInt8($0) != nil }) else { return true }
+        let a = UInt8(parts[0]) ?? 0, b = UInt8(parts[1]) ?? 0
+        if a == 10 { return false }
+        if a == 192, b == 168 { return false }
+        if a == 172, b >= 16, b <= 31 { return false }
+        if a == 169, b == 254 { return false }
+        return true
+    }
+
+    /// 内存里的探测目标同样要过一遍，脏的不再参与。
+    static func viablePeerHint(_ value: String?) -> String? {
+        guard let value, !value.isEmpty, !isLoopbackOrNonLAN(value) else { return nil }
+        return value
+    }
+
     private func sendProbe() {
         guard running, !externalAccessoryActive, !discoveryPaused, let prober else { return }
         let own = CarLifeDiscovery.interfaceAddresses().map(\.address)
         // v2.2.5：车机一有会话就停探测（原来要等 authenticated，中间那几百毫秒还在扫 253 个地址）。
         if session == nil, peer == nil {
             // The build has no multicast entitlement. Do not send broadcasts or probe twice.
-            discoveryPlan.update(explicit: preferredProbePeer
-                                 ?? UserDefaults.standard.string(forKey: persistentPeerKey)
-                                 ?? config.targetAddress,
+            // v2.2.7（用户追加单）：持久化下来的 peer 必须是局域网地址。
+            // 2.2.6 实测 02:53:04 一条 channel=2、invalidPayloadLength 的本机回环连接
+            // 把 carmix.lastPeer 写成了 127.0.0.1，之后 12 轮探测全打自己的回环，
+            // 车机永远等不到探测包 —— 「直接连不上」就是这么来的。
+            let hint = Self.viablePeerHint(preferredProbePeer)
+            var stored = UserDefaults.standard.string(forKey: persistentPeerKey)
+            if let s = stored, Self.isLoopbackOrNonLAN(s) {
+                // v2.2.7 自愈：脏值就地清，否则装任何新包都还在探回环。
+                UserDefaults.standard.removeObject(forKey: persistentPeerKey)
+                log("peer_hint_purged value=\(s) 持久化的探测目标不是局域网地址，已清除")
+                stored = nil
+            }
+            discoveryPlan.update(explicit: hint ?? stored ?? config.targetAddress,
                                  gateway: gateway, own: own,
                                  networks: CarLifeDiscovery.attachedNetworkProvider())
             let targets = discoveryPlan.nextBatch()
@@ -162,6 +195,9 @@ final class CarLifeServer: CarLifeSessionHost {
             probeTicks += 1
             if probeTicks == 1 || targets != lastProbeTargets || probeTicks % 15 == 0 {
                 log("discovery_probe mode=\(progress.manual ? "manual" : "automatic") gateway=\(progress.gateway ?? "unknown") targets=\(targets) own=\(own) round=\(progress.round) attempted=\(progress.attempted)/\(progress.total)")
+                // v2.2.7（用户修正单 P1）：目标池的来源、过滤掉什么、最终几条、里面有没有回环，
+                // 必须落盘，否则下次还是靠猜（2.2.6 那 12 轮 127.0.0.1 就是这么瞎的）。
+                log("target_pool_validation source=\(discoveryPlan.lastSource) count=\(discoveryPlan.targets.count) rejected=\(discoveryPlan.lastRejected) has_loopback=\(discoveryPlan.targets.contains(where: CarLifeDiscoveryPlan.isLoopbackOrUnspecified)) gateway=\(progress.gateway ?? "unknown") own=\(own)")
                 lastProbeTargets = targets
             }
             let failed = prober.send(targets: targets)
@@ -264,6 +300,9 @@ final class CarLifeServer: CarLifeSessionHost {
 
     var isDiscoveryPaused: Bool { discoveryPaused }
 
+    /// v2.2.7（用户修正单 P1）：最近一轮实际发出去的目标，给空窗告警判断「目标池是否有效」。
+    var lastProbeTargetsPublic: [String] { lastProbeTargets }
+
     /// CarMix：车机掉线后立刻补一轮探测包，不等 2 秒的固定周期。
     /// CarMode 的实测日志里车机 1 秒内就把 7 条通道全连回来了，靠的就是对方不停探测；
     /// 我们这侧主动再补一发，能把回连窗口压到 1 秒级。
@@ -291,6 +330,13 @@ final class CarLifeServer: CarLifeSessionHost {
         discoveryTimer?.cancel(); discoveryTimer = nil
         prober?.close(); prober = nil
         responder?.close(); responder = nil
+        // v2.2.7（用户追加单 P0-1）：手动停止也要把上一台车机记住，
+        // 否则「停止 → 手动重开」这条路径没有单目标可探，只能被动等车机来找我们。
+        if let known = peer, !Self.isLoopbackOrNonLAN(known), session?.reachedAuthenticated == true {
+            preferredProbePeer = known
+            UserDefaults.standard.set(known, forKey: persistentPeerKey)
+            log("peer_hint_saved reason=user_stopped value=\(known)")
+        }
         session?.close(cause: "user_stopped"); session = nil
         peer = nil
         // A blocked accept() never observed the old shutdown+close: the loop only left on a
@@ -330,6 +376,14 @@ final class CarLifeServer: CarLifeSessionHost {
     }
 
     private func attach(client: Int32, channel: Int, peer: String, run: UUID) {
+        // v2.2.7（用户追加单）：非局域网来源一律关掉，不建会话、不写 peer。
+        // 2.2.6 实测 02:53:04 一条 channel=2、invalidPayloadLength 的本机回环连接被当成车机，
+        // 落盘成探测目标之后 12 轮探测全打 127.0.0.1，车机从此连不上。
+        if Self.isLoopbackOrNonLAN(peer) {
+            Darwin.close(client)
+            log("carlife_reject_nonlan channel=\(channel) peer=\(peer) 非局域网来源，不建会话、不写 peer")
+            return
+        }
         let transport = CarLifeTCPChannel(channel: channel, handle: client)
         if session != nil, self.peer != peer { transport.close(); return }
         if channel == 1, session?.ownsChannel(1) == true {
@@ -339,7 +393,13 @@ final class CarLifeServer: CarLifeSessionHost {
         let selected = session ?? makeSession(peer: peer)
         session = selected
         self.peer = peer
-        log("carlife_channel_connected channel=\(channel) peer=\(peer)")
+        // v2.2.7（用户追加单 P1 可观测）：projection_start → 车机通道连上的分段耗时。
+        if channel == 1 {
+            let cost = Int(Date().timeIntervalSince(startedAt) * 1000)
+            log("carlife_channel_connected channel=\(channel) peer=\(peer) since_server_start_ms=\(cost)")
+        } else {
+            log("carlife_channel_connected channel=\(channel) peer=\(peer)")
+        }
         selected.attach(transport)
         // The old implementation did this blocking read on `queue`, preventing channels 2..7,
         // tick() and sendVideo from ever running while channel 1 stayed open.
@@ -364,10 +424,13 @@ final class CarLifeServer: CarLifeSessionHost {
                 guard self.running, self.runID == run, self.session === selected,
                       selected.owns(transport) else { return }
                 selected.close(cause: cause)
-                if let known = self.peer {
+                if let known = self.peer, selected.reachedAuthenticated, !Self.isLoopbackOrNonLAN(known) {
                     self.preferredProbePeer = known
                     // v2.2.5：同时落盘，冷启动才有单目标可探。
+                    // v2.2.7（用户追加单）：只有真的走过认证的会话才配写盘。
                     UserDefaults.standard.set(known, forKey: self.persistentPeerKey)
+                } else if let known = self.peer {
+                    self.log("peer_hint_not_stored value=\(known) authenticated=\(selected.reachedAuthenticated) 未认证的会话不作为探测目标")
                 }
                 self.session = nil
                 self.peer = nil
