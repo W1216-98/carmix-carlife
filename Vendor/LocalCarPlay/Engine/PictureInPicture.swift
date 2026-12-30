@@ -31,6 +31,7 @@ final class PictureInPictureHost: NSObject, AVPictureInPictureControllerDelegate
     func start() -> Bool {
         guard AVPictureInPictureController.isPictureInPictureSupported() else {
             onLog?("pip_unsupported 这台设备不支持画中画")
+            CarLifeDiag.shared.pipEvent("unsupported", reason: "device_not_supported")
             return false
         }
         if controller == nil {
@@ -50,6 +51,7 @@ final class PictureInPictureHost: NSObject, AVPictureInPictureControllerDelegate
             starting = true
             controller.startPictureInPicture()
             onLog?("pip_start 请求画中画（帧已就绪）")
+            CarLifeDiag.shared.pipEvent("start", reason: "frame_ready")
             return true
         }
         // 还有帧没进层时系统会说“现在不行”，等半秒再试，最多 8 次。

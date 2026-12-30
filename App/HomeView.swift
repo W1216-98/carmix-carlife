@@ -66,6 +66,9 @@ struct HomeView: View {
                 // v2.0.1：把后台断言的日志接到引擎里，不然切后台到底有没有拿到任务票在日志里看不到。
                 #if os(iOS)
                 BackgroundAssertion.shared.onLog = { line in engine.note(line) }
+                // v2.1.4：诊断埋点的日志出口接到同一个落盘通道，[diag] 行才会进日志文件。
+                CarLifeDiag.sink = { line in engine.note(line) }
+                CarLifeDiag.shared.start()
                 #endif
                 // 日志里打上版本和这一版的关键开关，下次看日志能直接对上号。
                 #if os(iOS)

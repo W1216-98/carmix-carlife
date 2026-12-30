@@ -87,9 +87,6 @@ final class CarPlayAudio {
     private var overflowPackets = 0
     private var underruns = 0
     private var nextStatistics = 0.0
-    /// v2.1.3：路由变化监听 token（用户要求把每次 routeChange 的 reason 和输出端口打进日志，
-    /// 用来判断「音乐到底被路由到配件还是留在 iPhone」）。
-    private var routeObserver: NSObjectProtocol?
     private var retryPlaybackAt = 0.0
     private let feedbackLock = NSLock()
     private var renderedSampleTime: UInt32?
@@ -156,31 +153,6 @@ final class CarPlayAudio {
         Self.liveInstances.removeAll { $0.value == nil || $0.value === self }
         Self.liveInstances.append(WeakAudio(self))
         Self.registryLock.unlock()
-        #if os(iOS)
-        // v2.1.3：每条音频流注册一次路由变化监听。日志里同时带真实音频包计数，
-        // 一眼能看出「路由变了」和「还有没有真实音频进来」是不是同一步发生的。
-        routeObserver = NotificationCenter.default.addObserver(
-            forName: AVAudioSession.routeChangeNotification, object: nil, queue: nil) { [weak self] note in
-                guard let self else { return }
-                let reason = (note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt)
-                    .flatMap { AVAudioSession.RouteChangeReason(rawValue: $0) }
-                let session = AVAudioSession.sharedInstance()
-                let outputs = session.currentRoute.outputs
-                let names = outputs.map { "\($0.portType.rawValue):\($0.portName)" }.joined(separator: "|")
-                self.queue.async {
-                    self.onLog?(CWL("[audio] routeChange reason={1} outputs=[{2}] realAudioPackets={3} decoded={4} category={5}",
-                        [reason.map { String($0.rawValue) } ?? "?",
-                         names,
-                         String(describing: self.realPackets),
-                         String(describing: self.decoded),
-                         session.category.rawValue]))
-                }
-        }
-        #endif
-    }
-
-    deinit {
-        if let routeObserver { NotificationCenter.default.removeObserver(routeObserver) }
     }
     /// v2.0.3r7：开麦前把所有正在出音的引擎停下来，让 setActive(false) 真能成功。
     /// 音乐本来就要让出（用户要求录音时先停），所以这不是新增副作用。
@@ -251,12 +223,16 @@ final class CarPlayAudio {
                 // 实测 04:13:58→04:15:04：数据包 3259、解码 1916，缺的 1343 包全是静音填充，
                 // 等于 26.9 秒一块都没交给车机；车机那边 PCM 时钟照跑 → 断粮 →「一个字卡成三半」。
                 // 静音包必须补一块等长静音，输出才会恒定 48000 帧/秒。
+                CarLifeDiag.shared.audioPacketArrived(streamType: 102, bytes: packet.samples.count,
+                                                     isSilentFill: true, peak: 0)
                 silentFill(packet: packet, arrival: arrival)
                 return
             }
             decoded += 1
             sampledFrames = buffer.frameLength
             let peak = Self.peak(of: buffer)
+            CarLifeDiag.shared.audioPacketArrived(streamType: 102, bytes: packet.samples.count,
+                                                 isSilentFill: peak < 0.0005, peak: peak)
             if peak < 0.0005 { silentDecoded += 1 }
             if decoded <= 3 || decoded % 100 == 0 {
                 onLog?(CWL("音频解码 #{1}：{2} 帧，峰值 {3}", [String(describing: decoded), String(describing: buffer.frameLength), String(format: "%.3f", peak)]))
@@ -762,6 +738,7 @@ private final class NativeMicrophone: NSObject, AVCaptureAudioDataOutputSampleBu
         try session.setActive(true, options: [])
         micModeActive = true
         logSessionSnapshot(stage: "session_ready", error: nil)
+        CarLifeDiag.shared.sessionStage("session_ready", error: nil)
         try prepareUplink()
         // 刚切完类别，配件输入路由要 200~400ms 才稳定；不等的话第一条语音必然
         // 「采集会话没跑起来」（20:08:42 两条 attempt 都失败就是这么来的）。
@@ -859,12 +836,16 @@ private final class NativeMicrophone: NSObject, AVCaptureAudioDataOutputSampleBu
             let dev = session.inputs.compactMap { ($0 as? AVCaptureDeviceInput)?.device.localizedName }.first ?? "-"
             onLog?(CWL("mic_avcapture_running device={1} attempt={2} waited={3}ms format=48k/1ch/16bit", [
                 dev, String(attempt), String(waited)]))
+            CarLifeDiag.shared.micStage("running", error: nil, device: dev,
+                                        format: "48k/1ch/16bit waited=\(waited)ms attempt=\(attempt)")
             return true
         } catch {
             if !committed { session.commitConfiguration() }
             if session.isRunning { session.stopRunning() }
             onLog?(CWL("mic_avcapture_failed attempt={1} {2}", [
                 String(attempt), String(describing: error.localizedDescription)]))
+            CarLifeDiag.shared.micStage("failed", error: error, device: "-",
+                                        format: "attempt=\(attempt)")
             return nil
         }
         #else

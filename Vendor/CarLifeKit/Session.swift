@@ -670,6 +670,9 @@ final class CarLifeSession {
         }
         encoderChannel = message.channel
         diagnostic("video_negotiated requested=\(requestedWidth)x\(requestedHeight) selected=\(width)x\(height) fps=\(fps)")
+        CarLifeDiag.shared.sizeEvent(screen: "\(width)x\(height)",
+                                     declared: "\(requestedWidth)x\(requestedHeight)",
+                                     render: "\(width)x\(height) fps=\(fps)", scale: 1, offset: .zero)
         stage("video_negotiated")
         host?.sessionDidNegotiateVideo(
             width: width, height: height, fps: fps, frameWidth: frameWidth, frameHeight: frameHeight

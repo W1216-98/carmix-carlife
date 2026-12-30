@@ -210,6 +210,10 @@ final class SameDeviceProbe {
             guard nowPlayingEnabled else { break }
             try nowPlayingState.apply(message.parameters)
             onLog?("now_playing_update count=\(nowPlayingState.updates) title=\(nowPlayingState.title) artist=\(nowPlayingState.artist) duration_ms=\(nowPlayingState.durationMS) elapsed_ms=\(nowPlayingState.elapsedMS) status=\(nowPlayingState.playbackState.map(String.init) ?? "unknown") timed_lyrics=not_declared")
+            CarLifeDiag.shared.nowPlaying(title: nowPlayingState.title, artist: nowPlayingState.artist,
+                                          durationMs: Int(nowPlayingState.durationMS),
+                                          elapsedMs: Int(nowPlayingState.elapsedMS),
+                                          status: nowPlayingState.playbackState ?? -1)
             onNowPlaying?(nowPlayingState)
         case IAP2RouteGuidance.update:
             let route = try IAP2RouteGuidanceParser.parseRouteUpdate(message.parameters.reduce(into: Data()) { $0.append(try $1.encoded()) })

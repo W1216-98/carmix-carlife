@@ -83,6 +83,8 @@ final class CarPlayMediaSession {
             for stream in streams {
                 guard let type = stream["type"] as? NSNumber else { throw ProtocolError.malformed(CWL("媒体流类型")) }
                 onLog?(CWL("已请求媒体流 {1}，音频格式 {2}", [String(describing: type), String(describing: (stream["audioFormat"] as? NSNumber)?.stringValue ?? CWL("无"))]))
+                CarLifeDiag.shared.stream102Setup(streamType: type.intValue,
+                    format: (stream["audioFormat"] as? NSNumber)?.stringValue ?? "none")
                 if [100, 101, 102].contains(type.intValue), audioEnabled {
                     guard eventListener != nil, let connectionID = stream["streamConnectionID"] as? NSNumber,
                           let bits = stream["audioFormat"] as? NSNumber else { throw ProtocolError.malformed(CWL("音频 SETUP 字段")) }
@@ -422,6 +424,7 @@ final class CarPlayMediaSession {
                 stopAudio(type.intValue)
             }
         }
+        CarLifeDiag.shared.stream102Teardown(types: types)
         onLog?(CWL("carplay_teardown_hold 收到 TEARDOWN types={1}：画面保留，等 iPhone 重新 SETUP 复用解码器", [String(describing: types)]))
         return false
     }

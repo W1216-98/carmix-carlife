@@ -258,6 +258,8 @@ final class H264Surface: UIView {
                     return
                 }
                 onLog?("preview_decoder_reset idr_ready=1 held_frame=\(heldPixelBuffer != nil)")
+                CarLifeDiag.shared.idrEvent(cachedSize: "held=\(heldPixelBuffer != nil)", currentSize: "screen-reset",
+                                            ageMs: -1, forced: true)
             }
             awaitingKeyframe = false
         }

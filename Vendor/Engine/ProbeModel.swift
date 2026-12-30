@@ -1374,6 +1374,9 @@ final class ProbeModel: NSObject, ObservableObject {
                     // 限两次，之后只等编码器出新 IDR。
                     if idrRetriesThisSession >= 2 {
                         log("car_ui_instant_idr_giveup 本会话已补发 \(idrRetriesThisSession) 次缓存帧，车机仍要画面，只等编码器出新关键帧")
+                        CarLifeDiag.shared.idrEvent(cachedSize: cachedIDRKey ?? "-",
+                                                    currentSize: activeEncodeKey ?? "-",
+                                                    ageMs: Int((now - lastIDRRetryAt) * 1000), forced: false)
                     } else if let idr = cachedIDR, cachedIDRKey == activeEncodeKey,
                        cachedIDREpoch == videoEpoch {
                         idrRetriesThisSession += 1
@@ -1382,6 +1385,9 @@ final class ProbeModel: NSObject, ObservableObject {
                     } else {
                         cachedIDR = nil
                         log("car_ui_instant_idr_stale 缓存关键帧尺寸和当前编码参数不一致，作废缓存，改要新关键帧")
+                        CarLifeDiag.shared.idrEvent(cachedSize: cachedIDRKey ?? "-",
+                                                    currentSize: activeEncodeKey ?? "-",
+                                                    ageMs: Int((now - lastIDRRetryAt) * 1000), forced: true)
                     }
                 }
             }
