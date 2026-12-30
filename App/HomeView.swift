@@ -30,12 +30,15 @@ struct HomeView: View {
             // 现在是：预览卡占满宽度 16:9 且永远优先，按钮缩到小尺寸放到最下面。
             ScrollView {
                 VStack(spacing: 14) {
-                    statusCard
+                    // v2.2.1（用户 2026-12-30 23:06 截图）：把「正在发送 / 本机地址 / 网关 /
+                    // 请加入车机热点 / 手机同时显示画面」这张状态卡挪到最下面，其余卡片整体上移，
+                    // 启动大圆放在页面中段居中。
                     linkCard
                     outputRow
+                    controlBar
                     previewCard
                     touchHint
-                    controlBar
+                    statusCard
                 }
                 .padding(.horizontal, 16)
                 .padding(.top, 8)
@@ -213,12 +216,12 @@ struct HomeView: View {
             return engine.negotiated.contains("x") ? 4 : 3
         case .streaming:
             let frames = engine.carPlay.frames
-            if frames == 0 { return 5 }                     // 编码器起了，首帧还没送到
-            if engine.stats.frames == 0 { return 6 }        // 有帧了，车机还在解
-            if engine.stats.bitrateKbps <= 0 { return 7 }   // 画在走，码率还没统计出来
-            if engine.status.peer == nil { return 8 }
-            if engine.carPlay.isReady == false { return 9 } // 兜底：还差最后一步
-            return 10
+            // v2.2.1（用户 23:06 截图）：连上了还卡在 ⑥ 60%，因为后面几段在等
+            // 码率统计 / peer 字段 / isReady 这些内部标记，它们经常一直不置位。
+            // 用户的要求很明确：只要真的连上车机、画面在走，就显示 100%。
+            // 判定就一条 —— 车机会话已建立且已经有画面帧送出去。
+            if frames > 0 { return 10 }
+            return 5
         }
     }
 
@@ -541,7 +544,7 @@ struct HomeView: View {
         let stage = linkStage10
         if stage <= 0 { return running || connecting ? "准备中 · 0%" : "未连接" }
         let percent = stage * 10
-        if stage >= 10 { return "已连接 · 100%" }
+        if stage >= 10 { return running ? "已连接 · 100%" : "连接就绪 · 100%" }
         if running || connecting { return "\(linkStageText) · \(percent)%" }
         return "\(stage * 10)%"
     }
