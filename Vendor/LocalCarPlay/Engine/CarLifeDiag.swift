@@ -91,7 +91,7 @@ final class CarLifeDiag: NSObject {
     @objc private func onRouteChange(_ n: Notification) {
         guard enabled else { return }
         let r = (n.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt)
-            .flatMap { AVAudioSessionRouteChangeReason(rawValue: $0) }
+            .flatMap { AVAudioSession.RouteChangeReason(rawValue: $0) }
         let tag: String
         switch r {
         case .some(.routeConfigurationChange): tag = "routeConfigurationChange"
@@ -112,7 +112,7 @@ final class CarLifeDiag: NSObject {
     @objc private func onInterruption(_ n: Notification) {
         guard enabled else { return }
         let type = (n.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt)
-            .flatMap { AVAudioSessionInterruptionType(rawValue: $0) }
+            .flatMap { AVAudioSession.InterruptionType(rawValue: $0) }
         let opt = (n.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt) ?? 0
         dlog("audio", "interruption type=\(type?.rawValue ?? UInt.max) options=\(opt) \(sessionDesc())")
     }
