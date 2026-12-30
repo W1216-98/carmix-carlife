@@ -44,6 +44,10 @@ final class CarLifeDiag: NSObject {
     // 音频包 1 秒聚合
     private var aggReal = 0
     private var aggSilent = 0
+    /// 累计真实音频包（跨秒不清零），给看门狗做基线对照。
+    private var realTotal = 0
+    /// 首个音频包只打一次，SETUP 102 时复位。
+    private var firstPacketLogged = false
     private var aggPeak: Float = 0
     private var aggMaxBytes = 0
     private var lastRealAudioDate: Date?
@@ -150,13 +154,22 @@ final class CarLifeDiag: NSObject {
                             isSilentFill: Bool, peak: Float) {
         guard enabled else { return }
         lock.lock()
+        var firstGap = -1
         if isSilentFill { aggSilent += 1 } else {
             aggReal += 1
+            realTotal += 1
             lastRealAudioDate = Date()
+            if !firstPacketLogged {
+                firstPacketLogged = true
+                firstGap = stream102SetupAt.map { Int(Date().timeIntervalSince($0) * 1000) } ?? -1
+            }
         }
         aggPeak = max(aggPeak, peak)
         aggMaxBytes = max(aggMaxBytes, bytes)
         lock.unlock()
+        if firstGap >= 0 {
+            dlog("audio", "首个音频包到达 gapFromSetup=\(firstGap)ms bytes=\(bytes) stream=\(streamType)")
+        }
     }
 
     // MARK: 流102 生命周期 + 看门狗
@@ -178,28 +191,52 @@ final class CarLifeDiag: NSObject {
         stream102SetupAt = Date()
         lock.unlock()
         dlog("stream", "SETUP type=\(streamType) format=\(format) gapFromTeardownMs=\(gap)")
-        if streamType == 102 { cancelStream102Watchdog() }
+        if streamType == 102 {
+            cancelStream102Watchdog()
+            lock.lock(); firstPacketLogged = false; lock.unlock()
+        }
     }
 
     private func armStream102Watchdog() {
         stream102Timer?.cancel()
         let t = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
-        t.schedule(deadline: .now() + 2.5)
+        // v2.1.7（用户要求）：阈值 2500ms → 1200ms。
+        t.schedule(deadline: .now() + 1.2)
         t.setEventHandler { [weak self] in
             guard let self = self, self.enabled else { return }
             self.lock.lock()
             let stillDown = self.stream102SetupAt == nil
             self.lock.unlock()
             guard stillDown else { return }
-            self.lock.lock()
-            self.stream102RebuildCount += 1
-            let k = self.stream102RebuildCount
-            self.lock.unlock()
-            dlog("stream", "102 超时未重建 attempt=\(k) reason=no_resetup_2500ms → 触发主动重建")
-            self.onStream102Rebuild?()
+            self.triggerStream102Rebuild(reason: "no_resetup_1200ms")
         }
         t.resume()
         stream102Timer = t
+    }
+
+    /// 重建一次，然后等 1.5 秒看真实音频包有没有回来；没有就再来一次，最多 2 次。
+    private func triggerStream102Rebuild(reason: String) {
+        lock.lock()
+        guard stream102RebuildCount < 2 else { lock.unlock(); return }
+        stream102RebuildCount += 1
+        let attempt = stream102RebuildCount
+        let baseline = realTotal
+        lock.unlock()
+        dlog("stream", "102 重建 attempt=\(attempt) reason=\(reason) realTotal=\(baseline)")
+        onStream102Rebuild?()
+        // 重建后 1.5 秒校验：真实音频包必须比基线多。
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 1.5) { [weak self] in
+            guard let self = self, self.enabled else { return }
+            self.lock.lock()
+            let now = self.realTotal
+            let done = self.stream102RebuildCount
+            self.lock.unlock()
+            let grew = now > baseline
+            dlog("stream", "102 重建后校验 attempt=\(attempt) realTotal=\(now) 基线=\(baseline) "
+                 + (grew ? "已恢复" : "仍未恢复"))
+            guard !grew, done < 2 else { return }
+            self.triggerStream102Rebuild(reason: "rebuild_verify_failed_\(attempt)")
+        }
     }
 
     private func cancelStream102Watchdog() {

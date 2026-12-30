@@ -645,17 +645,19 @@ final class CarLifeSession {
             // v2.0.5r28（用户给定）：只认 1920x1080 / 1280x720 两档标准画布。
             // 车机上报的 1080x2264 这类多半是它自己的设备屏幕（测试机当车机用时就是这样），
             // 直接当画布发出去，车机再铺一次就变形，所以一律回落 1280x720。
-            let clamped = Self.clampSourceSize(auto.width, auto.height)
-            width = clamped.width
-            height = clamped.height
-            if clamped.clamped {
-                diagnostic("[size] illegal \(auto.width)x\(auto.height) -> fallback 1280x720 (raw likely device screen)")
+            // v2.1.7（用户 2026-12-30 明确要求）：车机那边固定 1920x720。
+            // 这是 CarLife 协商后发给车机的流尺寸，跟 iPhone 自己的 CarPlay 画布（1920x1080）无关，
+            // 不要混在一起改。对端上报值只写进日志，不再参与选择。
+            width = 1920
+            height = 720
+            if auto.width != 1920 || auto.height != 720 {
+                diagnostic("[size] fixed 1920x720 head-unit output (raw=\(auto.width)x\(auto.height) reason=\(auto.reason))")
             }
             if config.preferPortrait {
                 diagnostic("screen_portrait_request_ignored 输出保持横屏 \(width)x\(height)，竖屏车机由车机等比显示")
             }
             // 有线（EA / USB 共享网络）和无线都走这里；reason 说明这次为什么选这个尺寸。
-            diagnostic("video_size auto=\(width)x\(height) reason=\(auto.reason) fitted=\(fittedWidth)x\(fittedHeight) transport=\(accessorySession ? "usb_accessory" : "network")")
+            diagnostic("video_size fixed=\(width)x\(height) reason=head_unit_fixed fitted=\(fittedWidth)x\(fittedHeight) transport=\(accessorySession ? "usb_accessory" : "network")")
         }
         frameWidth = width
         frameHeight = height

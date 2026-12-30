@@ -518,6 +518,10 @@ final class ProbeModel: NSObject, ObservableObject {
         }
         hotspotBand = defaults.string(forKey: "hotspotBand").flatMap(CarLifeHotspot.Band.init(rawValue:)) ?? .any
         if defaults.object(forKey: "keepAwake") != nil { keepAwake = defaults.bool(forKey: "keepAwake") }
+        // v2.1.7：把 CarLifeDiag 的 102 流重建回调接到真正的重建入口。
+        CarLifeDiag.shared.onStream102Rebuild = { [weak self] in
+            Task { @MainActor in self?.rebuildMediaStreamFromDiag() }
+        }
         autoStart = defaults.bool(forKey: "autoStart")
         autoReconnect = defaults.object(forKey: "carmix.autoReconnect") == nil
             ? true : defaults.bool(forKey: "carmix.autoReconnect")
@@ -1116,6 +1120,16 @@ final class ProbeModel: NSObject, ObservableObject {
         stop()
         connectWhenReady = keepConnecting
         start()
+    }
+
+    /// v2.1.7：给 CarLifeDiag 的 102 看门狗用。只重建车机链路，不动本机 CarPlay 源。
+    func rebuildMediaStreamFromDiag() {
+        guard !userStopped else {
+            log("diag_rebuild_skipped user_stopped=true")
+            return
+        }
+        log("diag_rebuild 102 看门狗触发：重建车机链路（保 CarPlay 源）")
+        rebuildTransportKeepingSource()
     }
 
     func stop() {
