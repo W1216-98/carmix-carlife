@@ -389,7 +389,13 @@ final class CarPlayAudio {
                 var ports = session.currentRoute.outputs
                 onLog?(CWL("音频输出路由：{1}", [ports.map { $0.portType.rawValue }.joined(separator: ", ")]))
                 // carAudio 是本机这个接收端自己的虚拟路由，喂回去只有静音；这时退回扬声器并说明。
-                if !ports.contains(where: { $0.portType == .bluetoothA2DP || $0.portType == .bluetoothLE }) {
+                // v2.1.6（21:03 日志）：这一支是「声音又回 iPhone」的真凶。
+                // 21:04:40 routeChange reason=override outs=[扬声器|Speaker]，就是这里调了
+                // overrideOutputAudioPort(.speaker)。CarPlay 互联时输出是 CarAudio（不是蓝牙），
+                // 于是每次 startPlayback 都把音乐抢到手机扬声器上。CarAudio 在就直接用，绝不 override。
+                if ports.contains(where: { $0.portType == .carAudio }) {
+                    onLog?(CWL("音频输出走 CarPlay 配件（CarAudio），不做扬声器 override"))
+                } else if !ports.contains(where: { $0.portType == .bluetoothA2DP || $0.portType == .bluetoothLE }) {
                     onLog?(CWL("车机蓝牙还没接上，声音先由 iPhone 扬声器出"))
                     step = "退回扬声器"
                     var fallback: AVAudioSession.CategoryOptions = [.defaultToSpeaker]
@@ -737,6 +743,19 @@ private final class NativeMicrophone: NSObject, AVCaptureAudioDataOutputSampleBu
         try session.setPreferredSampleRate(48000)
         try session.setActive(true, options: [])
         micModeActive = true
+        // v2.1.6：会话输入端口原来一直是 CarAudio（配件），日志 ins=[CarPlay车载|CarAudio]。
+        // 显式把首选输入钉到 iPhone 内置麦，采集才是「iPhone 自己录」。
+        if let port = session.availableInputs?.first(where: { $0.portType == .builtInMic }) {
+            do {
+                try session.setPreferredInput(port)
+                onLog?(CWL("mic_preferred_input 首选输入=内置麦 {1}", [port.portName]))
+            } catch {
+                onLog?(CWL("mic_preferred_input_failed {1}", [String(describing: error.localizedDescription)]))
+            }
+        } else {
+            onLog?(CWL("mic_preferred_input_missing 可用输入里没有内置麦（inputs={1}）",
+                [String(describing: session.availableInputs?.map { $0.portType.rawValue } ?? [])]))
+        }
         logSessionSnapshot(stage: "session_ready", error: nil)
         CarLifeDiag.shared.sessionStage("session_ready", error: nil)
         try prepareUplink()
@@ -808,8 +827,17 @@ private final class NativeMicrophone: NSObject, AVCaptureAudioDataOutputSampleBu
         session.beginConfiguration()
         session.sessionPreset = .medium
         do {
-            guard let device = AVCaptureDevice.default(for: .audio) else { throw ProtocolError.malformed("无麦克风") }
-            let input = try AVCaptureDeviceInput(device: device)
+            guard let device = Self.preferredBuiltInMic() ?? AVCaptureDevice.default(for: .audio) else {
+                throw ProtocolError.malformed("无麦克风")
+            }
+            // v2.1.6（21:03 日志）：这里原来直接 AVCaptureDeviceInput(device:)，第二条语音必崩。
+            // 它抛的是 Objective-C 异常，Swift 的 throws 拦不住，进程直接被杀。
+            var reason: NSString?
+            guard let input = CarMixSafeCaptureInput(device, &reason) else {
+                onLog?(CWL("mic_input_exception device={1} reason={2}", [
+                    device.localizedName, (reason as String?) ?? "-"]))
+                throw ProtocolError.malformed("采集输入初始化异常")
+            }
             guard session.canAddInput(input) else { throw ProtocolError.malformed("采集输入被拒") }
             session.addInput(input)
             let output = AVCaptureAudioDataOutput()
@@ -822,8 +850,11 @@ private final class NativeMicrophone: NSObject, AVCaptureAudioDataOutputSampleBu
             session.startRunning()
             // startRunning 是异步生效的：刚调用完 isRunning 常常还是 false，
             // 原来这里立刻判断就判死（第一条语音就是这么失败的）。轮询等它真跑起来。
+            // v2.1.6：第一次 startRunning 在配件音频路由刚建立时基本不跑起来，
+            // 原来等满 1500ms 才判死 —— 首条语音的开头就这样被吞掉 1.5 秒。
+            // 现在只等 500ms，不跑立刻拆栈重建（第二次实测 0ms 就 running）。
             var waited = 0
-            while !session.isRunning && waited < 1500 {
+            while !session.isRunning && waited < 500 {
                 Thread.sleep(forTimeInterval: 0.05); waited += 50
             }
             guard session.isRunning else {
@@ -851,6 +882,19 @@ private final class NativeMicrophone: NSObject, AVCaptureAudioDataOutputSampleBu
         #else
         return nil
         #endif
+    }
+
+    /// v2.1.6：只认 iPhone 内置麦克风。原来 AVCaptureDevice.default(for: .audio) 会拿到
+    /// CarPlay 配件的 CarAudio 输入（日志里 ins=[CarPlay车载|CarAudio]），这种虚拟输入
+    /// 既采不到人声，还会让 AVCaptureSession 起不来。用户要求「微信语音让 iPhone 自己录」。
+    static func preferredBuiltInMic() -> AVCaptureDevice? {
+        if let device = AVCaptureDevice.default(.builtInMicrophone, for: .audio, position: .unspecified) {
+            return device
+        }
+        let discovery = AVCaptureDevice.DiscoverySession(deviceTypes: [.builtInMicrophone],
+                                                         mediaType: .audio,
+                                                         position: .unspecified)
+        return discovery.devices.first
     }
 
     /// 拆掉当前采集栈。AVCapture 的 start/stop 必须在同一条串行队列上，否则会直接抛
@@ -1017,7 +1061,20 @@ private final class NativeMicrophone: NSObject, AVCaptureAudioDataOutputSampleBu
         // v2.0.5r19：采集路径收尾。AVCapture 只停自己的会话，不动 AVAudioSession，
         // 音乐该继续继续（以前一停麦就切类别，音乐必断）。
         // v2.1.1：AVCapture 的拆栈必须回到起它的那条串行队列上，不能在主线程 stop。
-        if avSession != nil || avOutput != nil { captureQueue.async { [weak self] in self?.teardownAVCapture() } }
+        #if os(iOS)
+        if avSession != nil || avOutput != nil {
+            // v2.1.6：拆栈和「切回播放类别」必须串在同一个 captureQueue 上。
+            // 原来 stop 在主线程立刻 setCategory(.playback)，而 AVCaptureSession 还占着 I/O，
+            // 结果 status=560557684（!act）被拒，音乐一直留在 iPhone。
+            captureQueue.async { [weak self] in
+                guard let self else { return }
+                self.teardownAVCapture()
+                self.restorePlaybackCategoryAfterCapture()
+            }
+        } else {
+            restorePlaybackCategoryAfterCapture()
+        }
+        #endif
         micModeActive = false
         if installedTap { engine.inputNode.removeTap(onBus: 0); installedTap = false }
         engine.stop(); connection.cancel(); converter = nil; pending.removeAll()
@@ -1028,20 +1085,28 @@ private final class NativeMicrophone: NSObject, AVCaptureAudioDataOutputSampleBu
         // 车机 7 条通道掉线重连 —— 用户看到的就是「微信发语音就断连接」。
         // CarMode 同场景不断，因为它 100 流常驻、麦克风一直开着，类别从不来回切。
         // 类别只允许单向走到 playAndRecord（带 mixWithOthers + mode default，不会被当成通话）。
-        onLog?(CWL("麦克风已停止（保留 playAndRecord 类别，不再切回播放）"))
+        onLog?(CWL("麦克风已停止（采集栈已拆，类别交给收尾逻辑退回播放）"))
         BackgroundKeepAlive.restoreAllAfterCapture()
-        // v2.1.2：录音一结束就把类别退回 playback 并重新激活 —— 这一下 iOS 才会把音乐
-        // 重新仲裁回 CarPlay 配件路由。以前一直挂在 playAndRecord，音乐就永远留在手机上。
+        #endif
+    }
+
+    #if os(iOS)
+    /// v2.1.6：录音收尾把类别退回 playback 并重新激活，音乐才会被 iOS 重新仲裁回配件路由。
+    /// 必须在 AVCaptureSession 真正拆完之后调用（captureQueue 上串行），否则必被 560557684 拒。
+    private func restorePlaybackCategoryAfterCapture() {
         let session = AVAudioSession.sharedInstance()
         do {
             try session.setCategory(.playback, mode: .default, options: [.mixWithOthers, .allowBluetoothA2DP])
+            // 会话采样率被 100 流的 24k 带偏过（日志 rate=24000），这里按 102 流真实采样率恢复。
+            try session.setPreferredSampleRate(Double(format.sampleRate))
             try session.setActive(true)
-            onLog?(CWL("mic_stop_restore_playback 类别退回播放并激活，音乐回配件路由"))
+            onLog?(CWL("mic_stop_restore_playback 类别退回播放并激活（{1} Hz），音乐回配件路由",
+                [String(describing: format.sampleRate)]))
         } catch {
             onLog?(CWL("mic_stop_restore_playback_failed {1}", [String(describing: error.localizedDescription)]))
         }
-        #endif
     }
+    #endif
 }
 
 /// One 20-ms mono voice packet. Uses Apple's codec, with no Ogg/container header.
