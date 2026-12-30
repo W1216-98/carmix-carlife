@@ -1403,6 +1403,11 @@ final class ProbeModel: NSObject, ObservableObject {
                                                     ageMs: ageMs, forced: true)
                         idrRetriesThisSession = 0
                         server?.reannounceVideoInfo()
+                        // v2.2.3：不清 activeEncodeKey 的话 startEncoding 会走「编码器没重建，
+                        // 只请求关键帧」那条复用分支（日志 carplay_encode_reused），新 IDR 根本不产，
+                        // 车机继续等、继续关会话。清掉再起，才是真的重挂。
+                        carPlay.bridge.stop()
+                        activeEncodeKey = nil
                         startEncoding()
                         carPlay.requestKeyFrame()
                     } else if let idr = cachedIDR, cachedIDRKey == activeEncodeKey,
@@ -2340,6 +2345,11 @@ private final class ProbeTransportObserver: CarLifeServerDelegate {
     }
     func serverDidKey(_ key: CarLifeKey) { receive(.key(key)) }
     func serverRequestsKeyframe() { receive(.keyframe) }
+    // v2.2.3（00:25 日志）：Server/WiredLink 明明回调了 serverDidSendVideo，
+    // 这里没接 → .videoWritten 永远发不出去 → framesThisSession 恒为 0 →
+    // 「本会话还没发过帧」永远成立 → 车机每要一次就补发一次缓存帧，
+    // 8 秒后车机判黑屏直接 peer_closed，七通道整段重连。这就是每 20 秒重连一次的根。
+    func serverDidSendVideo(bytes: Int) { receive(.videoWritten(bytes)) }
     func serverDidResumeVideo() { receive(.videoResumed) }
 
 
