@@ -1043,9 +1043,10 @@ final class CarLifeSession {
         host?.sessionDidTouch(CarLifeTouchEvent(contacts: []))
     }
 
-    @discardableResult
+    // v2.2.4：tx_refused 限流用的累计计数（P1）。
     private var txRefusedCount = 0
 
+    @discardableResult
     private func send(_ channel: Int, _ id: Int, _ payload: Data = Data()) -> Bool {
         write(CarLifeMessage(channel: channel, id: id, payload: payload))
     }
