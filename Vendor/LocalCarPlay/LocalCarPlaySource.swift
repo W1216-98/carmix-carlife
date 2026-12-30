@@ -67,6 +67,8 @@ final class LocalCarPlaySource: ObservableObject {
     /// CarPlay 首页那个车辆按钮被点了：车机要回自己的界面。
     var onRequestCarUI: (() -> Void)?
     var onDuckAudio: ((Float, Int) -> Void)?
+    /// v2.2.9（P0-3 新 b）：播放键请求统一交给 ProbeModel 的状态机，不再各处语义盲发。
+    var onAutoPlayRequest: ((String) -> Void)?
     private let receiver = LocalNativeReceiver()
     private let probe = SameDeviceProbe()
     private let keepAlive = BackgroundKeepAlive()
@@ -118,13 +120,14 @@ final class LocalCarPlaySource: ObservableObject {
         audioBridge.onVoiceEnded = { [weak self] in
             guard let self else { return }
             self.audioBridge.resumeMusicNow(reason: "录音结束")
-            self.receiver.resumeMediaPlayback()
+            // v2.2.9（P0-3 新 b）：录音结束不再直发播放键，统一交给状态机按 status / real 门控。
+            self.onAutoPlayRequest?("voice_end")
         }
         // 麦克风静音判定「这句录完了」：结束让位 + 给 iPhone 补播放键，两条路都兜住。
         receiver.onVoiceFinished = { [weak self] in
             guard let self else { return }
             self.audioBridge.resumeMusicNow(reason: "麦克风静音判定录完")
-            self.receiver.resumeMediaPlayback()
+            self.onAutoPlayRequest?("voice_end_silence")
         }
         receiver.onDuckAudio = { [weak self] gain, ms in
             self?.audioBridge.applyDuck(gain: gain, milliseconds: ms)
@@ -627,8 +630,9 @@ final class LocalCarPlaySource: ObservableObject {
     /// CarPlay 会话一直没断，缺的只是「谁把播放键按回去」——补一个标准播放键，
     /// 音乐继续、导航播报由 RouteGuidance 自己恢复订阅。
     func resumeAfterHeadUnitReconnect() {
-        receiver.resumeMediaPlayback()
-        onLog?("resume_after_reconnect 车机重连：补播放键，音乐与导航按原状态继续")
+        // v2.2.9（P0-3 新 b）：点回重连也不直发，并入播放键状态机。
+        onAutoPlayRequest?("car_ui_reenter")
+        onLog?("resume_after_reconnect 车机重连：播放键按状态机补，音乐与导航按原状态继续")
     }
 }
 

@@ -646,6 +646,18 @@ private final class NativeMicrophone: NSObject, AVCaptureAudioDataOutputSampleBu
     private var avSession: AVCaptureSession?
     /// v2.2.6：每次 startMicCapture 自增，用来作废上一条语音留下的延时拆栈/退回动作。
     private var hotToken = 0
+    /// v2.2.9（语音补丁 P0-4 新 a：会话级常驻热栈）。
+    /// 100 流每条语音都会重建、实例随流销毁，栈挂在静态上才能跨语音复用：
+    /// 语音来时只把 sampleBuffer delegate 换成当前实例（0 空窗），语音收尾不拆。
+    /// 只在 CarPlay 断开 / 会话结束 / 进后台被系统回收时由 releaseHotStack 释放。
+    private static var hotStack: AVCaptureSession?
+    private static var hotOutput: AVCaptureAudioDataOutput?
+    private static var hotQueue: DispatchQueue?
+    static var onHotLog: ((String) -> Void)?
+    static var hotStackRunning: Bool { hotStack?.isRunning == true }
+    /// v2.2.9（P0-4 新 c）：本轮语音 SETUP 100 的时刻，用来量「首个真实 Opus 包」耗时。
+    private static var voiceSetupAt: TimeInterval?
+    private static var firstPacketLogged = false
     private var avOutput: AVCaptureAudioDataOutput?
     /// v2.2.5（用户 01:48 日志 P0-a）：语音收尾退回 playback 要躲开 iOS 的重排窗口。
     /// 原来一句说完立刻切 playback，下一句 1 秒内又切回 playAndRecord，两次类别切换就把
@@ -755,6 +767,23 @@ private final class NativeMicrophone: NSObject, AVCaptureAudioDataOutputSampleBu
         // （02:36:52 就是 mic_category_switch_failed 与 background_yield 同秒）。
         NativeMicrophone.voiceCapturingNow = true
         hotToken &+= 1
+        NativeMicrophone.voiceSetupAt = startedAt
+        NativeMicrophone.firstPacketLogged = false
+        // v2.2.9（语音补丁 P0-4 新 a）：会话级热栈还在跑 → 只换 delegate 放行上行。
+        // 不切类别、不起栈、不等 100ms，SETUP 100 之后第一帧就是真实包（不再有 45 字节空窗）。
+        if let stack = NativeMicrophone.hotStack, stack.isRunning,
+           let out = NativeMicrophone.hotOutput, let q = NativeMicrophone.hotQueue {
+            active = true
+            micModeActive = true
+            avSession = stack
+            avOutput = out
+            out.setSampleBufferDelegate(self, queue: q)
+            try prepareUplink()
+            onLog?(CWL("mic_hot_reuse 会话级热栈在跑，只放行上行：0 空窗、不切类别"))
+            CarLifeDiag.shared.micStage("hot_reuse", error: nil, device: "内置麦",
+                                        format: "attempt=1 waited=0ms")
+            return
+        }
         // v2.2.6（P0-3 空闲保热）：上一句留下的采集栈还在跑就直接复用：
         // attempt=1、不切音频类别、不动音乐路由 —— 「隔一会儿再开口又没声」就是冷启动造成的。
         if let warm = avSession, warm.isRunning, hasBuiltInMicrophoneInput(warm) {
@@ -768,12 +797,10 @@ private final class NativeMicrophone: NSObject, AVCaptureAudioDataOutputSampleBu
         // 日志里就是「类别切完 ins=[] → AVCapture 起不来」的那一串 560557684（!act）。
         try? session.setActive(true)
         if session.category != .playAndRecord {
-            do {
-                try session.setCategory(.playAndRecord, mode: .default,
-                                        options: [.mixWithOthers, .allowBluetoothA2DP, .defaultToSpeaker])
-            } catch {
-                onLog?(CWL("mic_category_switch_failed {1}", [String(describing: error.localizedDescription)]))
-            }
+            // v2.2.9（P0-4 新 b）：统一走串行化+去重入口；刻意不带 .defaultToSpeaker ——
+            // 带了音乐就全程打手机扬声器（2.2.7 语音期间 outs=[Speaker]）。
+            NativeMicrophone.setCategorySerialized(.playAndRecord,
+                options: [.mixWithOthers, .allowBluetoothA2DP], log: onLog)
             CarLifeDiag.shared.sessionStage("mic_category_switch", error: nil)
         }
         // 串行：类别切完再激活，激活后等 100ms 让输入端口真的挂上内置麦。
@@ -955,6 +982,109 @@ private final class NativeMicrophone: NSObject, AVCaptureAudioDataOutputSampleBu
         #endif
     }
 
+    #if os(iOS)
+    /// v2.2.9（P0-4 新 b）：setCategory 全局串行化 + 同目标去重。
+    /// 以前 Playback ↔ PlayAndRecord 来回切：语音结束切回播放、下一句再切回来，
+    /// 每切一次 iOS 重排输入端口（mic_category_switch_failed 560557684）和配件路由（-50）。
+    /// 现在只允许切到常驻目标，同目标直接 noop。
+    private static let categoryLock = NSLock()
+    static func setCategorySerialized(_ target: AVAudioSession.Category,
+                                      options: AVAudioSession.CategoryOptions,
+                                      log: ((String) -> Void)?) {
+        categoryLock.lock()
+        defer { categoryLock.unlock() }
+        let session = AVAudioSession.sharedInstance()
+        if session.category == target {
+            log?("audio_category_noop 已是 \(target.rawValue)，同目标去重不切")
+            return
+        }
+        do {
+            try session.setCategory(target, mode: .default, options: options)
+            log?("audio_category_set \(target.rawValue)")
+        } catch {
+            log?("audio_category_failed \(target.rawValue) \(error.localizedDescription)")
+        }
+    }
+
+    /// v2.2.9（语音补丁 P0-4 新 a）：会话建立后一次把音频会话＋采集栈备好并挂起。
+    /// 单一常驻类别 playAndRecord（可录可播），全程不再来回切；刻意不带 .defaultToSpeaker ——
+    /// 带了音乐就全程打到手机扬声器（2.2.7 语音期间 outs=[Speaker] 就是它）。
+    /// 内部有 startRunning 的同步等待，调用方需在后台队列。
+    static func armHotStack() {
+        let log = onHotLog
+        if hotStackRunning, hotStack?.inputs.contains(where: {
+            ($0 as? AVCaptureDeviceInput)?.device.deviceType == .builtInMicrophone
+        }) == true {
+            log?("voice_hotstack_ready already_running 采集栈已在跑，直接复用")
+            return
+        }
+        releaseHotStack(reason: "arm_reset")
+        let session = AVAudioSession.sharedInstance()
+        try? session.setActive(true)
+        if session.category != .playAndRecord {
+            setCategorySerialized(.playAndRecord,
+                                  options: [.mixWithOthers, .allowBluetoothA2DP], log: log)
+        }
+        try? session.setActive(true)
+        if let port = session.availableInputs?.first(where: { $0.portType == .builtInMic }) {
+            try? session.setPreferredInput(port)
+        }
+        guard let device = preferredBuiltInMic() else {
+            log?("voice_hotstack_no_mic 找不到内置麦，语音来时再按旧路径起")
+            return
+        }
+        guard let input = try? AVCaptureDeviceInput(device: device) else {
+            log?("voice_hotstack_input_failed 内置麦装不进去")
+            return
+        }
+        let stack = AVCaptureSession()
+        stack.beginConfiguration()
+        guard stack.canAddInput(input) else {
+            log?("voice_hotstack_input_rejected 采集会话拒收内置麦")
+            return
+        }
+        stack.addInput(input)
+        let out = AVCaptureAudioDataOutput()
+        guard stack.canAddOutput(out) else {
+            log?("voice_hotstack_output_rejected 采集会话拒收音频输出")
+            return
+        }
+        stack.addOutput(out)
+        stack.commitConfiguration()
+        stack.startRunning()
+        var waited = 0
+        while !stack.isRunning, waited < 400 {
+            Thread.sleep(forTimeInterval: 0.02)
+            waited += 20
+        }
+        guard stack.isRunning else {
+            log?("voice_hotstack_start_failed 400ms 内采集栈没跑起来")
+            return
+        }
+        hotStack = stack
+        hotOutput = out
+        hotQueue = DispatchQueue(label: "carmix.mic.hotstack")
+        let route = session.currentRoute.outputs.map { $0.portType.rawValue }.joined(separator: "/")
+        let inputs = session.availableInputs?.count ?? -1
+        log?("voice_hotstack_armed category=\(session.category.rawValue) route=\(route) ins=\(inputs) 常驻可采音，等 100 到来")
+    }
+
+    /// 只在 CarPlay 断开 / 会话结束 / 进后台被系统回收时调用；语音收尾不调它。
+    static func releaseHotStack(reason: String) {
+        guard let stack = hotStack else { return }
+        hotOutput?.setSampleBufferDelegate(nil, queue: nil)
+        if stack.isRunning { stack.stopRunning() }
+        stack.beginConfiguration()
+        for input in stack.inputs { stack.removeInput(input) }
+        for output in stack.outputs { stack.removeOutput(output) }
+        stack.commitConfiguration()
+        hotStack = nil
+        hotOutput = nil
+        hotQueue = nil
+        onHotLog?("voice_hotstack_released reason=\(reason)")
+    }
+    #endif
+
     /// 上行准备：Opus 编码器 + UDP 起连接。两条采集路径共用。
     private func prepareUplink() throws {
         if format.isOpus, opusEncoder == nil { opusEncoder = try NativeOpusEncoder(rate: rate) }
@@ -1067,6 +1197,14 @@ private final class NativeMicrophone: NSObject, AVCaptureAudioDataOutputSampleBu
                 } else { payload = pcm }
                 let wire = try packetizer.seal(payload, frames: UInt32(frames))
                 micPackets += 1; micBytes += wire.count
+                // v2.2.9（P0-4 新 c）：首句必须是真实 Opus 包，3/45 字节静音包不算。
+                if !NativeMicrophone.firstPacketLogged, payload.count > 12,
+                   let setup = NativeMicrophone.voiceSetupAt {
+                    NativeMicrophone.firstPacketLogged = true
+                    let ms = Int((ProcessInfo.processInfo.systemUptime - setup) * 1000)
+                    onLog?(CWL("mic_first_packet SETUP100→首个真实 Opus 包 {1} ms（{2} 字节，验收 ≤200）",
+                               [String(ms), String(payload.count)]))
+                }
                 if micPackets == 50 || micPackets % 250 == 0 {
                     onLog?(CWL("mic_udp 已上行 {1} 包 / {2} 字节", [String(micPackets), String(micBytes)]))
                 }
@@ -1095,85 +1233,43 @@ private final class NativeMicrophone: NSObject, AVCaptureAudioDataOutputSampleBu
         // 后半句直接被吞。现在只在日志里记「安静」，不再停麦；停麦只由 iOS 关流决定。
     }
     func stop() {
-        guard active else { return }; active = false        // v2.0.5r19：采集路径收尾。AVCapture 只停自己的会话，不动 AVAudioSession，
-        // 音乐该继续继续（以前一停麦就切类别，音乐必断）。
-        // v2.1.1：AVCapture 的拆栈必须回到起它的那条串行队列上，不能在主线程 stop。
-        #if os(iOS)
-        if avSession != nil || avOutput != nil {
-            // v2.1.6：拆栈和「切回播放类别」必须串在同一个 captureQueue 上。
-            // 原来 stop 在主线程立刻 setCategory(.playback)，而 AVCaptureSession 还占着 I/O，
-            // 结果 status=560557684（!act）被拒，音乐一直留在 iPhone。
-            captureQueue.async { [weak self] in
-                guard let self else { return }
-                self.teardownAVCapture()
-                // v2.2.5：不再立刻切 playback，延后 350ms 并允许被下一句语音取消。
-                self.schedulePlaybackRestore()
-            }
-        } else {
-            restorePlaybackCategoryAfterCapture()
-        }
-        #endif
+        guard active else { return }
+        active = false
+        // v2.2.9（语音补丁 P0-4 新 a）：收尾只停上行编码。
+        // 旧逻辑在这里 teardownAVCapture + 350ms 后退回 .playback，正是每轮 SETUP 100 前
+        // 1~2 秒空窗、mic_category_switch_failed 560557684 ×4、-50 ×3 的来源。
+        // 现在采集栈与类别会话级常驻，收尾不 setCategory、不拆 AVCapture、不退回播放。
         micModeActive = false
-        NativeMicrophone.voiceCapturingNow = false
         if installedTap { engine.inputNode.removeTap(onBus: 0); installedTap = false }
         engine.stop(); connection.cancel(); converter = nil; pending.removeAll()
+        NativeMicrophone.voiceCapturingNow = false
         #if os(iOS)
-        // v1.8.8：这里不再把类别从 playAndRecord 切回 playback。
-        // 实测（1.8.4 日志）四次微信语音，每一次「音频会话恢复为播放」后面 0~2 秒都紧跟
-        // 「后台保持恢复失败（音频路由变化 / 后台音频维护）」，CarPlay 102 音频流随即整条重建，
-        // 车机 7 条通道掉线重连 —— 用户看到的就是「微信发语音就断连接」。
-        // CarMode 同场景不断，因为它 100 流常驻、麦克风一直开着，类别从不来回切。
-        // 类别只允许单向走到 playAndRecord（带 mixWithOthers + mode default，不会被当成通话）。
-        onLog?(CWL("麦克风已停止（采集栈已拆，类别交给收尾逻辑退回播放）"))
+        onLog?(CWL("mic_uplink_paused 收尾只停上行，采集栈与类别保持（会话级常驻）"))
         BackgroundKeepAlive.restoreAllAfterCapture()
         #endif
     }
 
     #if os(iOS)
-    /// v2.1.6：录音收尾把类别退回 playback 并重新激活，音乐才会被 iOS 重新仲裁回配件路由。
-    /// 必须在 AVCaptureSession 真正拆完之后调用（captureQueue 上串行），否则必被 560557684 拒。
-    /// v2.2.5：延后 350ms 退回 playback。期间若又来了新的 100 流（startMicCapture 会取消防退回），
-    /// 就不做这次类别切换，少一次 iOS 重排、少拆一次 102。
-    private func schedulePlaybackRestore() {
-        pendingPlaybackRestore?.cancel()
-        let item = DispatchWorkItem { [weak self] in
-            guard let self else { return }
-            self.pendingPlaybackRestore = nil
-            self.restorePlaybackCategoryAfterCapture()
-        }
-        pendingPlaybackRestore = item
-        captureQueue.asyncAfter(deadline: .now() + 0.35, execute: item)
+    /// v2.2.9（P0-4 新 a）：会话建立后就把音频会话与采集栈备好并挂起，整个投屏会话常驻。
+    /// 内部有 startRunning 的同步等待，所以放到后台队列，不卡主线程。
+    static func armVoiceHotStack() {
+        DispatchQueue.global(qos: .userInitiated).async { NativeMicrophone.armHotStack() }
     }
-
-    private func restorePlaybackCategoryAfterCapture() {        let session = AVAudioSession.sharedInstance()
-        // v2.2.0：采集全程不再改类别，这里绝大多数情况无事可做。
-        // 只有老版本残留的 playAndRecord 才需要退回 playback，否则不动会话（动一下就拆路由）。
-        guard session.category == .playAndRecord else {
-            onLog?(CWL("mic_stop_keep_category 类别一直是 {1}，收尾不动会话",
-                [session.category.rawValue]))
-            return
-        }
-        // v2.2.5（用户 01:48 日志：-50 ×16）：-50 是 paramErr，来源是「会话正在被 iOS 重排时
-        // 又去 setPreferredSampleRate / 带 A2DP 选项 setCategory」。这里不再碰采样率，
-        // 先 setActive(true) 再一次性切 playback；第一把被拒才去掉 A2DP 选项重试一次，
-        // 两次都失败只报一条，不再反复刷 -50。
-        try? session.setActive(true)
-        do {
-            try session.setCategory(.playback, mode: .default, options: [.mixWithOthers, .allowBluetoothA2DP])
-            onLog?(CWL("mic_stop_restore_playback 类别退回播放（{1} Hz），音乐回配件路由",
-                [String(describing: format.sampleRate)]))
-            return
-        } catch {
-            onLog?(CWL("mic_stop_restore_playback_retry {1}", [String(describing: error.localizedDescription)]))
-        }
-        do {
-            try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
-            onLog?(CWL("mic_stop_restore_playback 二次退回播放成功（无 A2DP 选项）"))
-        } catch {
-            onLog?(CWL("mic_stop_restore_playback_failed {1}", [String(describing: error.localizedDescription)]))
-        }
+    static func releaseVoiceHotStack(reason: String) {
+        NativeMicrophone.releaseHotStack(reason: reason)
     }
+    static var hotLog: ((String) -> Void)? {
+        get { NativeMicrophone.onHotLog }
+        set { NativeMicrophone.onHotLog = newValue }
+    }
+    static var voiceHotStackRunning: Bool { NativeMicrophone.hotStackRunning }
     #endif
+
+    func schedulePlaybackRestore() {
+        // v2.2.9：语音收尾不再退回 playAndRecord → playback，本函数保留只为兼容调用点，
+        // 实际不再做任何类别切换（常驻类别由热栈负责）。
+        onLog?(CWL("mic_stop_keep_category 收尾不动会话（会话级常驻类别）"))
+    }
 }
 
 /// One 20-ms mono voice packet. Uses Apple's codec, with no Ogg/container header.

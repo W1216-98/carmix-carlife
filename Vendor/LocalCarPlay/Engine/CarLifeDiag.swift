@@ -149,6 +149,12 @@ final class CarLifeDiag: NSObject {
              + "maxBytes=\(maxB) sinceRealMs=\(sinceReal)")
     }
 
+    /// v2.2.9（P0-3 新 a）：给播放键状态机读「真实音频包累计数」，用于判定有效/无效触发。
+    var realPacketCount: Int {
+        lock.lock(); defer { lock.unlock() }
+        return realTotal
+    }
+
     /// 每个音频包到达时调用（含静音填充包）。音频线程高频调用，内部只做计数，不做 IO。
     func audioPacketArrived(streamType: Int, bytes: Int,
                             isSilentFill: Bool, peak: Float) {

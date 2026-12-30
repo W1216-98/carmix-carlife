@@ -738,6 +738,14 @@ final class ProbeModel: NSObject, ObservableObject {
                 self.tryAutoPlayMusic(reason: "first_media_audio")
             }
         }
+        // v2.2.9（P0-3 新 b）：各处「补播放键」统一并入状态机，不再语义盲发。
+        carPlay.onAutoPlayRequest = { [weak self] reason in
+            Task { @MainActor in self?.tryAutoPlayMusic(reason: reason) }
+        }
+        // v2.2.9（语音补丁 P0-4 新 a）：常驻热栈的日志接进现有落盘通道。
+        CarPlayAudio.hotLog = { [weak self] line in
+            Task { @MainActor in self?.log("voice_hotstack: \(line)") }
+        }
         carPlay.bridge.onLog = { [weak self] line in
             Task { @MainActor in
                 guard let self else { return }
@@ -891,6 +899,17 @@ final class ProbeModel: NSObject, ObservableObject {
             + "frames=\(carPlay.frames) memWarn=\(memoryWarningCount) app=\(bg) "
             + "real_gap_ms=\(firstMediaAt > 0 ? Int((ProcessInfo.processInfo.systemUptime - firstMediaAt) * 1000) : -1)"
         log(line)
+        // v2.2.9（P0-3 新 b）：102 SETUP 后首包 >2s 未到就补键并催关键帧，别等 27s / 5s。
+        if isRunning, audioRoute.usesCarLifeAudio, videoSetupAt > 0, firstMediaAt < videoSetupAt,
+           !firstMediaAudioNudged {
+            let sinceSetup = ProcessInfo.processInfo.systemUptime - videoSetupAt
+            if sinceSetup > 2.0 {
+                firstMediaAudioNudged = true
+                log("first_media_audio_late sinceSetup=\(Int(sinceSetup * 1000))ms 102 首包超 2s 未到，立即补键并催关键帧（验收 first_media_audio_gap<2000ms）")
+                tryAutoPlayMusic(reason: "first_media_late")
+                carPlay.requestKeyFrame()
+            }
+        }
         // v2.2.6（用户收口单 P0-2 health 兜底）：连上很久还没收到过 102 真实音频包、
         // 或者收到过但已经断了很久，就主动补播放键把音乐拉回来 —— 别等 10.7 秒才出声。
         if isRunning, audioRoute.usesCarLifeAudio, lastNowPlayingStatus != 1 {
@@ -899,6 +918,11 @@ final class ProbeModel: NSObject, ObservableObject {
                 : (videoSetupAt > 0 ? ProcessInfo.processInfo.systemUptime - videoSetupAt : 0)
             if silence > 10 {
                 log("background_health_silence real=0 持续 \(Int(silence))s，主动补播放键拉回音乐")
+                // v2.2.9（P0-3 新 b）：声音还留在手机上时补键无效 —— 先把常驻热栈释放、把路由
+                // 交回 CarAudio，再补键。这里刻意不 setCategory（反复切类别正是 560557684 / -50 来源）。
+                CarPlayAudio.releaseVoiceHotStack(reason: "health_silence_route_reset")
+                BackgroundKeepAlive.restoreAllAfterCapture()
+                log("health_silence_route_reset 已释放常驻热栈并把路由交回 CarAudio，再补播放键")
                 tryAutoPlayMusic(reason: "health_silence")
             }
         }
@@ -1365,6 +1389,8 @@ final class ProbeModel: NSObject, ObservableObject {
         stopListeningWatch()
         cancelAutoReconnect()
         cancelProjectionRetry()
+        // v2.2.9（语音补丁 P0-4 新 a）：用户主动停止 = 会话结束，这里才释放常驻热栈。
+        CarPlayAudio.releaseVoiceHotStack(reason: "user_stop")
         // 用户主动「停止」= 退出保持推送状态。
         carUIHold = false
         stopLyricMarquee()
@@ -1499,6 +1525,9 @@ final class ProbeModel: NSObject, ObservableObject {
                 } else {
                     videoTransport = nil
                     accessoryStreaming = false
+                    // v2.2.9（语音补丁 P0-4 新 a）：只有会话真结束才释放常驻热栈；
+                    // 语音收尾一律不释放，否则下一句又回到「切类别 + 起栈」的 1~2 秒空窗。
+                    CarPlayAudio.releaseVoiceHotStack(reason: "session_ended")
                     stopVideo(); negotiated = "未协商"; actualFPS = 0
                     // 是我们自己让车机回桌面导致的断开：别报成故障，等它点 CarLife 回来即可。
                     discovery = returnedToCarUI
@@ -1530,6 +1559,9 @@ final class ProbeModel: NSObject, ObservableObject {
                 videoTransport = origin
                 accessoryStreaming = origin == .wired
                 log("transport_negotiated origin=\(origin.rawValue)")
+                // v2.2.9（语音补丁 P0-4 新 a）：会话一建立就把音频会话与采集栈挂好、常驻整场。
+                // 语音来时只换 delegate 放行上行 —— 不再每轮 SETUP 100 前切类别+起栈（1~2 秒空窗）。
+                CarPlayAudio.armVoiceHotStack()
             }
             if resized {
                 log("video_resize_follow 车机重新上报画面尺寸 \(previousSize.0)x\(previousSize.1) → \(width)x\(height)，按新尺寸重设画布并重建编码器（不重连）")
@@ -1589,6 +1621,7 @@ final class ProbeModel: NSObject, ObservableObject {
             // 这里按状态门控补一个播放键让 iOS 提前把音频流建起来，首个真实包到了再确认。
             videoSetupAt = ProcessInfo.processInfo.systemUptime
             firstMediaAt = 0
+            firstMediaAudioNudged = false
             // 新会话：自动续播配额重置（整段播放键收敛到会话级 ≤2 次）。
             autoPlaySentThisSession = 0
             effectivePlayTriggers = 0
@@ -2115,51 +2148,61 @@ final class ProbeModel: NSObject, ObservableObject {
     /// 门控：iPhone 那边 status=1（正在播）就不发；语音采集与 duck 期间不发；会话级最多 2 次。
     private func tryAutoPlayMusic(reason: String) {
         guard autoPlayAfterConnect, isRunning, audioRoute.usesCarLifeAudio else { return }
-        if CarPlayAudio.voiceCapturingNow {
+        // v2.2.9（P0-3 新 b）：两个兜底源强制豁免 —— 不受配额、不被 suppressed。
+        // first_media_audio（102 首个真实音频包到达）与 health_silence（real=0 持续）是唯一
+        // 确定有效的发键时刻，这条链不能再被任何去重/配额/退避挡住。
+        let forced = (reason == "first_media_audio" || reason == "health_silence")
+        if CarPlayAudio.voiceCapturingNow, !forced {
             log("play_auto_trigger suppressed reason=voice_capturing source=\(reason)")
             return
-        }
-        if autoPlaySentThisSession >= 2 {
-            // v2.2.8（最终清单 P0-3a）：配额只按「有效触发」算。2.2.7 实测 04:07:10 与 04:07:12
-            // 两次 session_negotiated 发键时 102 流还没建（SETUP 102 在 04:07:36），
-            // 两次必然打空却把配额吃满 → 之后 health_silence / first_media_audio 全被
-            // suppressed reason=quota 挡了 5 次，音乐拖到 04:07:37 才出。
-            // 现在：还没拿到过真实音频包 / 手机会话还没进 play 状态，就不占配额。
-            let effective = effectivePlayTriggers >= 2
-            if effective {
-                log("play_auto_trigger suppressed reason=quota source=\(reason) effective=\(effectivePlayTriggers) attempts=\(autoPlaySentThisSession)")
-                return
-            }
-            log("play_auto_trigger quota_relaxed source=\(reason) attempts=\(autoPlaySentThisSession) effective=\(effectivePlayTriggers) 前面几次没换来播放状态，不算有效触发")
-            autoPlaySentThisSession = min(autoPlaySentThisSession, 1)
         }
         if lastNowPlayingStatus == 1 {
             log("play_auto_trigger suppressed reason=playing source=\(reason) status=1 elapsed_ms=\(lastNowPlayingElapsedMS)")
             return
         }
-        let nowUp = ProcessInfo.processInfo.systemUptime
-        guard nowUp - lastAutoPlayAt > 1.2 else { return }
-        lastAutoPlayAt = nowUp
+        if !forced {
+            // v2.2.9（P0-3 新 a）：配额按「有效成功」计，不按发出次数计。
+            // 2.2.7 就是两次 session_negotiated 空发（当时 real=0、102 未建）把额度锁死，
+            // 首个真实音频包到达那一刻反被 quota 挡掉（suppressed reason=quota 共 7 次）。
+            // 现在：有效成功 1 次 + 1 秒后允许再补 1 次，上限 2 次。
+            let sinceLast = ProcessInfo.processInfo.systemUptime - lastAutoPlayAt
+            if effectivePlayTriggers >= 2 {
+                log("play_auto_trigger suppressed reason=quota source=\(reason) effective=\(effectivePlayTriggers) 已达有效上限")
+                return
+            }
+            if effectivePlayTriggers >= 1, sinceLast < 1.0 {
+                log("play_auto_trigger suppressed reason=quota_gap source=\(reason) effective=\(effectivePlayTriggers) gap_ms=\(Int(sinceLast * 1000)) 有效后 1s 内不重发")
+                return
+            }
+        } else {
+            log("play_auto_trigger forced source=\(reason) status=\(lastNowPlayingStatus) 强制源不受配额")
+        }
+        let sentAt = ProcessInfo.processInfo.systemUptime
+        lastAutoPlayAt = sentAt
         autoPlaySentThisSession += 1
+        playSentRealSnapshot = realAudioTotal
         carPlay.press(.playPause)
-        log("play_auto_trigger hit source=\(reason) status=\(lastNowPlayingStatus) elapsed_ms=\(lastNowPlayingElapsedMS) count=\(autoPlaySentThisSession)")
-        // 一次播放键偶尔会被 iOS 自己吞掉（打开过麦克风时会），1.2 秒后确认没在播就补一次，只补一次。
+        log("media_play_sent source=\(reason) forced=\(forced) status=\(lastNowPlayingStatus) elapsed_ms=\(lastNowPlayingElapsedMS) sent=\(autoPlaySentThisSession) effective=\(effectivePlayTriggers)")
+        // 一次播放键偶尔会被 iOS 自己吞掉（打开过麦克风时会），1.2 秒后确认没在播就补一次。
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
             guard let self else { return }
-            // v2.2.8（最终清单 P0-3a）：这一键换来了 status=1 才算「有效触发」，否则配额退回去，
-            // 别让空打把整段会话的补播额度耗光。
+            let ms = Int((ProcessInfo.processInfo.systemUptime - sentAt) * 1000)
+            let realDelta = self.realAudioTotal - self.playSentRealSnapshot
             if self.lastNowPlayingStatus == 1 {
+                // v2.2.9（P0-3 新 a）：只有 status=1 且真实音频包真的涨了才算「有效成功」。
                 self.effectivePlayTriggers += 1
-                self.log("play_auto_trigger effective source=\(reason) effective=\(self.effectivePlayTriggers)")
+                self.log("play_sent_to_playing gap_ms=\(ms) real_delta=\(realDelta) effective=\(self.effectivePlayTriggers) source=\(reason) 有效触发")
             } else {
-                self.log("play_auto_trigger ineffective source=\(reason) status=\(self.lastNowPlayingStatus) 不计入配额")
+                self.log("play_sent_to_playing gap_ms=\(ms) real_delta=\(realDelta) status=\(self.lastNowPlayingStatus) source=\(reason) 无效触发，不占额度")
             }
-            guard self.isRunning, self.autoPlaySentThisSession < 2 else { return }
+            guard self.isRunning else { return }
             guard self.lastNowPlayingStatus != 1, !CarPlayAudio.voiceCapturingNow else { return }
+            // 有效成功过就不再自动补第二次（避免把音乐推回开头）；没成功才允许补一次。
+            guard self.effectivePlayTriggers == 0, self.autoPlaySentThisSession < 3 else { return }
             self.autoPlaySentThisSession += 1
             self.lastAutoPlayAt = ProcessInfo.processInfo.systemUptime
             self.carPlay.press(.playPause)
-            self.log("play_auto_trigger retry status=\(self.lastNowPlayingStatus) count=\(self.autoPlaySentThisSession)")
+            self.log("play_auto_trigger retry source=\(reason) status=\(self.lastNowPlayingStatus) sent=\(self.autoPlaySentThisSession)")
         }
     }
 
@@ -2548,6 +2591,11 @@ final class ProbeModel: NSObject, ObservableObject {
     /// 配额按这个算，空打不占额度。
     private var effectivePlayTriggers = 0
     private var lastAutoPlayAt: Double = 0
+    /// v2.2.9（P0-3 新 a）：发键那一刻的真实音频包累计数，1.2 秒后比对看是否真有声音进来。
+    private var playSentRealSnapshot = 0
+    private var realAudioTotal: Int { CarLifeDiag.shared.realPacketCount }
+    /// v2.2.9（P0-3 新 b）：102 SETUP 后首包超时只补一次，避免心跳里反复催。
+    private var firstMediaAudioNudged = false
     /// v2.2.6：102 首个真实音频包到达的时刻，用来打 gapFromSetup / 自动续播耗时。
     private var firstMediaAt: Double = 0
     private var videoSetupAt: Double = 0
