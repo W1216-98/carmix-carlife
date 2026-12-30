@@ -695,6 +695,11 @@ private final class NativeMicrophone: NSObject, AVCaptureAudioDataOutputSampleBu
         // `mic_avcapture_failed 采集会话没跑起来`。所以只在 App 处于前台时试，
         // 后台一律走 AVAudioEngine + 内置麦（已钉首选输入）。
         let appActive = (UIApplication.shared.applicationState == .active)
+        // 前台 App（微信）正在用麦克风时不要去抢：抢了它录不进去，我们也起不来。
+        if BackgroundKeepAlive.isYielding {
+            onLog?(CWL("mic_skip_yield 前台 App 正占着音频会话（微信录音），这次不抢麦克风"))
+            return
+        }
         if !appActive {
             onLog?(CWL("mic_avcapture_skip 后台运行，AVCapture 起不来，走 AVAudioEngine 内置麦"))
         }

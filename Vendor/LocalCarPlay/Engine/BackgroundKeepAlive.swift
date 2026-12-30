@@ -56,6 +56,21 @@ final class BackgroundKeepAlive {
     }
     private static func setHolding(_ value: Bool) { lock.lock(); holding = value; lock.unlock() }
 
+    /// 是否正在「让出」音频会话给前台 App（微信录音、电话、其它播放器）。
+    private static var yieldLock = NSLock()
+    private static var yielding = false
+    static var isYielding: Bool {
+        yieldLock.lock(); defer { yieldLock.unlock() }
+        return yielding
+    }
+    private static func setYielding(_ value: Bool) {
+        yieldLock.lock(); yielding = value; yieldLock.unlock()
+    }
+    private func pauseForYield() {
+        // 只是停下我们自己的静音播放器，不动会话、不 setActive(false)。
+        player?.pause()
+    }
+
     // v2.0.5r2：录音时把这条静音音轨让出去。
     // 2026-12-29 02:37:17 日志：车机回桌面后后台音轨一直在跑，紧接着微信发语音，
     // playAndRecord 切成功了，但麦克风引擎五次全报 2003329396 —— 同一条会话里已有
@@ -93,9 +108,21 @@ final class BackgroundKeepAlive {
         observers = [
             center.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: nil) { [weak self] note in
                 guard let raw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
-                      AVAudioSession.InterruptionType(rawValue: raw) == .ended else { return }
-                // Resume whether or not iOS sets shouldResume: staying silent means being suspended.
-                self?.queue.async { [weak self] in self?.revive(reason: CWL("音频中断结束")) }
+                      let type = AVAudioSession.InterruptionType(rawValue: raw) else { return }
+                if type == .began {
+                    // v2.0.5r25（用户 2026-12-30：微信语音还是不行，要「像正常用 iPhone 一样」）：
+                    // 微信一录音就会把音频会话抢走。以前这里的 0.5 秒巡检会立刻把类别抢回来
+                    // 并 setActive(true)，等于在微信录音中途把麦克风拆掉 —— 对方就听不到，
+                    // 我们也顺带把 CarPlay 的播放路由搅乱。被打断时先让出，等中断结束再接回。
+                    Self.setYielding(true)
+                    self?.queue.async { [weak self] in
+                        self?.onLog?("background_yield 前台 App 抢了音频会话（微信录音这类），暂停抢回，等中断结束")
+                        self?.pauseForYield()
+                    }
+                } else {
+                    Self.setYielding(false)
+                    self?.queue.async { [weak self] in self?.revive(reason: CWL("音频中断结束")) }
+                }
             },
             center.addObserver(forName: AVAudioSession.mediaServicesWereResetNotification, object: nil, queue: nil) { [weak self] _ in
                 // Every player is invalid after a media services reset; build a new one.
@@ -118,7 +145,10 @@ final class BackgroundKeepAlive {
         timer.schedule(deadline: .now() + 0.5, repeating: 0.5, leeway: .milliseconds(80))
         timer.setEventHandler { [weak self] in
             guard let self, self.active, !self.paused else { return }
+            // 让出期间（前台 App 正在录音/放音）不抢会话，也不要 setCategory。
+            if Self.isYielding { return }
             let session = AVAudioSession.sharedInstance()
+            if session.isOtherAudioPlaying || session.secondaryAudioShouldBeSilencedHint { return }
             if !self.silentIsPlaying || (session.category != .playback && session.category != .playAndRecord) {
                 self.revive(reason: CWL("后台音频维护"))
             }

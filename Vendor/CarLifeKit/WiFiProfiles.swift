@@ -5,6 +5,11 @@ struct CarLifeWiFiProfile: Codable, Equatable, Identifiable {
     let id: UUID
     var ssid: String
     var channel: UInt8
+    /// v2.0.5r25：网络指纹。iOS 不给第三方 App 读当前 SSID（要 wifi-info entitlement，
+    /// 未签名侧载带不上），所以用「上次连这条 Wi-Fi 时的网关 + 自己 IP 的前三段」认网络：
+    /// 一打开 App 看到 iPhone 在哪个网里，就自动选中对应的预设并自动连 CarLife。
+    var gateway: String?
+    var localPrefix: String?
 }
 
 enum CarLifeWiFiProfileError: Error, LocalizedError {
@@ -52,6 +57,20 @@ final class CarLifeWiFiProfileStore {
         if let index = profiles.firstIndex(where: { $0.id == profile.id }) { profiles[index] = profile }
         else { profiles.append(profile) }
         selectedID = profile.id; persist()
+    }
+    /// 记下这条预设对应的网络指纹（网关 + 本机 IP 前三段）。
+    func learnNetwork(id: UUID, gateway: String, prefix: String) {
+        guard let index = profiles.firstIndex(where: { $0.id == id }) else { return }
+        profiles[index].gateway = gateway
+        profiles[index].localPrefix = prefix
+        persist()
+    }
+    /// 按网关 / IP 网段找对应预设；找不到返回 nil。
+    func match(gateway: String, prefix: String) -> CarLifeWiFiProfile? {
+        guard !gateway.isEmpty else { return nil }
+        if let exact = profiles.first(where: { $0.gateway == gateway }) { return exact }
+        if !prefix.isEmpty, let byPrefix = profiles.first(where: { $0.localPrefix == prefix }) { return byPrefix }
+        return nil
     }
     @discardableResult func select(_ id: UUID) -> Bool {
         guard profiles.contains(where: { $0.id == id }) else { return false }

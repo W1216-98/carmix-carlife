@@ -766,6 +766,9 @@ final class ProbeModel: NSObject, ObservableObject {
             handleProjectionRequest(pending, source: "intent")
         }
         refreshNetwork()
+        // v2.0.5r25：按当前网络自动选中预设（用户要「打开软件看连的是哪个预设 wifi 就自动接上」）。
+        // 读不到 SSID，就用网关 + 本机 IP 前三段当指纹认网。
+        autoMatchWiFiProfile()
         wifiPath.start()
         carPlay.resume()
         // v2.0.6r3：回前台、车机不在桌面时，把进后台起的那条静音音轨收掉（画面里只留一套音频对象）。
@@ -808,6 +811,44 @@ final class ProbeModel: NSObject, ObservableObject {
             log("auto_projection_accessory_scan matched=true")
             startProjection(trigger: .accessory)
         }
+    }
+
+    /// 本机 IP 的前三段，例如 192.168.1。
+    private var localPrefix: String {
+        let parts = localAddress.split(separator: ".")
+        guard parts.count == 4 else { return "" }
+        return parts.prefix(3).joined(separator: ".")
+    }
+    /// 用「当前网关 + 本机网段」认网络，自动选中对应预设；选中后自动投屏那套逻辑接管。
+    private func autoMatchWiFiProfile() {
+        let gateway = gatewayAddress.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !gateway.isEmpty else { return }
+        guard let match = wifiStore.match(gateway: gateway, prefix: localPrefix) else {
+            log("wifi_profile_auto_match none gateway=\(gateway) prefix=\(localPrefix)")
+            return
+        }
+        if selectedWiFiProfileID == match.id {
+            log("wifi_profile_auto_match hit_current ssid=\(match.ssid) gateway=\(gateway)")
+            return
+        }
+        let password = (try? WiFiCredentials.password(for: match.ssid)) ?? ""
+        guard wifiStore.select(match.id) else { return }
+        selectedWiFiProfileID = match.id
+        hotspotSSID = match.ssid
+        hotspotPassword = password
+        sourceChannel = String(match.channel)
+        wifiProfileError = false
+        wifiProfileStatus = "已按当前网络自动选中「\(match.ssid)」"
+        log("wifi_profile_auto_match selected ssid=\(match.ssid) gateway=\(gateway) prefix=\(localPrefix) has_password=\(!password.isEmpty)")
+    }
+    /// 记下当前选中预设对应的网络指纹，下次靠它认网。
+    private func rememberNetworkFingerprint() {
+        guard let id = selectedWiFiProfileID else { return }
+        let gateway = gatewayAddress.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !gateway.isEmpty else { return }
+        wifiStore.learnNetwork(id: id, gateway: gateway, prefix: localPrefix)
+        wifiProfiles = wifiStore.profiles
+        log("wifi_profile_fingerprint saved ssid=\(hotspotSSID) gateway=\(gateway) prefix=\(localPrefix)")
     }
 
     func refreshNetwork() {
@@ -1542,6 +1583,7 @@ final class ProbeModel: NSObject, ObservableObject {
             try WiFiCredentials.save(hotspotPassword, for: draft.ssid)
             wifiStore.commit(draft)
             wifiProfiles = wifiStore.profiles; selectedWiFiProfileID = draft.id
+            rememberNetworkFingerprint()
             hotspotSSID = draft.ssid
             if let previousName, previousName != draft.ssid { try? WiFiCredentials.forget(previousName) }
             wifiProfileError = WiFiCredentials.isTemporary(for: draft.ssid)
@@ -1558,6 +1600,7 @@ final class ProbeModel: NSObject, ObservableObject {
             let password = try WiFiCredentials.password(for: profile.ssid)
             guard wifiStore.select(id) else { return }
             selectedWiFiProfileID = id; hotspotSSID = profile.ssid; hotspotPassword = password ?? ""
+            rememberNetworkFingerprint()
             sourceChannel = String(profile.channel); wifiProfileError = false
             wifiProfileStatus = password == nil ? "已选择配置，请确认密码后保存。" : (carPlay.isActive ? "已选择配置，重新启动投屏后生效；当前连接保持。" : "已选择配置，可直接开始投屏。")
         } catch { wifiProfileError = true; wifiProfileStatus = "读取密码失败，请解锁手机后重试。" }

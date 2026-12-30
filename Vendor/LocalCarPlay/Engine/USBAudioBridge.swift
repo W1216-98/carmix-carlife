@@ -365,8 +365,24 @@ final class CarLifeUSBAudioBridge {
         // 语音还整段排在这块后面：这一块不动它。
         if alertCursor >= blockEnd { return block }
         if alertCursor + queued <= frame {
-            // 语音整段都落在已经播过的位置（队列被饿死了），丢掉重新预垫，
-            // 否则游标永远卡在过去，后面每一包都对不上。
+            // v2.0.5r25（用户 2026-12-30：导航还是有一两个字卡顿）：这里原来不管落后多少，
+            // 只要整段落在已播位置就 alertBuf.removeAll —— 语音包晚到 20~40ms 就整段被扔掉，
+            // 听感正是「一句话中间缺一两个字」。改成：落后不多（≤ 0.35 秒）就只把过期的
+            // 一小段丢掉、游标追到当前帧继续播；只有真落后一大截才整段重来。
+            let behindFrames = frame - alertCursor
+            let tolerance = Int64(Double(CarLifePCMAccumulator.sampleRate) * 0.35)
+            if behindFrames > 0 && behindFrames <= tolerance {
+                let dropFrames = min(queued, behindFrames)
+                alertBuf.removeFirst(Int(dropFrames) * ch)
+                alertCursor += dropFrames
+                if alertBuf.isEmpty {
+                    alertBuf.removeAll(keepingCapacity: true)
+                    alertCursor = -1
+                    alertClockStart = nil
+                }
+                onLog?("audio_alert_catchup 落后 \(behindFrames) 帧，丢掉 \(dropFrames) 帧继续播（不整句丢）")
+                return block
+            }
             alertBuf.removeAll(keepingCapacity: true)
             alertCursor = -1
             alertClockStart = nil
@@ -543,7 +559,7 @@ final class CarLifeUSBAudioBridge {
         let now = ProcessInfo.processInfo.systemUptime
         if clockStart == nil { clockStart = now; emittedFrames = 0 }
         // 语音播完、缓冲也空了，过 0.6 秒复位，下次开口重新预垫。
-        if alertCursor >= 0, alertBuf.isEmpty, now - lastAlertAt > 0.6 {
+        if alertCursor >= 0, alertBuf.isEmpty, now - lastAlertAt > 0.25 {
             alertPrimed = false
             alertCursor = -1
             alertClockStart = nil
@@ -559,9 +575,15 @@ final class CarLifeUSBAudioBridge {
         // 到点由 mixAlert 按绝对帧位置叠进来，预垫完整保留。
         // v2.0.3r4：整段导航说完、缓冲空了、且过了 1.2 秒，才把音乐抬回原音量。
         // 以前是 101 流一结束就立刻 unduck，句尾会突然一冲，听起来忽大忽小。
-        if ducking, !voiceHold, now > alertUntil, alertBuf.isEmpty, alertCursor < 0 {
+        // v2.0.5r25：用户明确要求「导航声音一过就不压低音乐」。
+        // 以前要等 alertCursor 复位（空档 0.6 秒）才抬回，听感是导航说完音乐还闷着半秒多。
+        // 现在只要这一句的缓冲读空、且过了 alertUntil 的 0.3 秒尾巴，就立刻抬回。
+        if ducking, !voiceHold, now > alertUntil, alertBuf.isEmpty {
             ducking = false
-            onLog?("audio_duck off gain=1.00（导航整段说完 1.2 秒，音乐抬回）")
+            alertCursor = -1
+            alertPrimed = false
+            alertClockStart = nil
+            onLog?("audio_duck off gain=1.00（导航声音一过立刻抬回音乐）")
         }
         if voiceHold {
             // v2.0.3r7：0.5 秒太短。微信录完后 100 流还会继续开合几轮，
