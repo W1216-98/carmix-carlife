@@ -1402,18 +1402,19 @@ final class ProbeModel: NSObject, ObservableObject {
                                                     currentSize: activeEncodeKey ?? "-",
                                                     ageMs: ageMs, forced: true)
                         idrRetriesThisSession = 0
-                        server?.reannounceVideoInfo()
-                        // v2.2.3：不清 activeEncodeKey 的话 startEncoding 会走「编码器没重建，
-                        // 只请求关键帧」那条复用分支（日志 carplay_encode_reused），新 IDR 根本不产，
-                        // 车机继续等、继续关会话。清掉再起，才是真的重挂。
-                        carPlay.bridge.stop()
-                        activeEncodeKey = nil
-                        startEncoding()
-                        carPlay.requestKeyFrame()
+                        // v2.2.4（用户最终修改单 P0-1）：这里原来还跟着 reannounceVideoInfo /
+                        // startEncoding / requestKeyFrame 三连，属于重复发送 —— startEncoding 会命中
+                        // carplay_encode_reused 复用分支，只再顶一个缓存帧，持续推流没重启。
+                        // 全部删掉，新关键帧交给编码器自己出；块外原本就有 requestKeyFrame。
                     } else if let idr = cachedIDR, cachedIDRKey == activeEncodeKey,
                        cachedIDREpoch == videoEpoch {
                         idrRetriesThisSession += 1
                         send(idr, true)
+                        // v2.2.4（用户最终修改单 P0-2）：补发走 send(idr,true)，不经过编码器回调的
+                        // moreVideo()，framesThisSession 一直停在 0，于是车机每要一次就又进这个分支。
+                        // 这里显式记一次「本会话已有帧送出去」，配合 2.2.3 接通的 serverDidSendVideo，
+                        // 判据才是真的「还没送达过任何帧」。
+                        framesThisSession += 1
                         log("car_ui_instant_idr_retry 车机请求画面：补发缓存关键帧 bytes=\(idr.count) epoch=\(videoEpoch) 第\(idrRetriesThisSession)次")
                     } else {
                         cachedIDR = nil
@@ -2178,7 +2179,10 @@ final class ProbeModel: NSObject, ObservableObject {
                 log("car_ui_idr_epoch_drop 上个会话缓存的关键帧作废（epoch 变了），改等新关键帧")
             }
             carPlay.bridge.requestKeyFrame()
-            log("carplay_encode_reused \(key) 编码器没重建，只请求关键帧")
+            // v2.2.4（用户最终修改单 P0-3）：这条分支里编码器没重建、但桥还在跑，
+            // videoSend 已重新绑到当前会话的 send，编码器每帧都会再进来 → Server.write 成功
+            // → serverDidSendVideo → .videoWritten → moreVideo()，是持续推流，不是只顶一帧。
+            log("carplay_encode_reused \(key) 编码器没重建，只请求关键帧（桥仍在持续推流）")
             return
         }
         activeEncodeKey = key

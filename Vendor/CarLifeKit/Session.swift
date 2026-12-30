@@ -1044,6 +1044,8 @@ final class CarLifeSession {
     }
 
     @discardableResult
+    private var txRefusedCount = 0
+
     private func send(_ channel: Int, _ id: Int, _ payload: Data = Data()) -> Bool {
         write(CarLifeMessage(channel: channel, id: id, payload: payload))
     }
@@ -1065,9 +1067,15 @@ final class CarLifeSession {
         writeLock.lock()
         defer { writeLock.unlock() }
         guard transport.write(message) else {
-            diagnostic("tx_refused channel=\(source.channel) id=\(source.id)")
+            // v2.2.4（用户修改单 P1）：00:27:19 同一秒刷了几百行 tx_refused，
+            // 现在只记首次和每 200 次一条，并带上累计次数，日志能看趋势但不刷屏。
+            txRefusedCount += 1
+            if txRefusedCount == 1 || txRefusedCount % 200 == 0 {
+                diagnostic("tx_refused channel=\(source.channel) id=\(source.id) count=\(txRefusedCount)")
+            }
             return false
         }
+        txRefusedCount = 0
         lastSent = clock()
         if !CarLifeSession.quietTxIds.contains(source.id) {
             diagnostic("tx channel=\(source.channel) id=\(source.id) bytes=\(message.payload.count) delivery=\(transport.isUsb ? "queued" : "written")")

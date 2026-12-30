@@ -52,6 +52,9 @@ final class CarLifeServer: CarLifeSessionHost {
     private var gateway: String?
     private var probeTicks = 0
     private var lastProbeTargets: [String] = []
+    /// v2.2.4（用户修改单 P2）：上次握过手的车机地址。掉线后先只探它一个，
+    /// 不要把 253 个地址从头扫一遍（20:04 日志里 peer_closed 后就扫了一整轮）。
+    private var preferredProbePeer: String?
     private var wasAuthenticated = false
     private var externalAccessoryActive = false
     private let videoGate = CarLifeVideoGate()
@@ -135,7 +138,8 @@ final class CarLifeServer: CarLifeSessionHost {
         let own = CarLifeDiscovery.interfaceAddresses().map(\.address)
         if session?.authenticated != true {
             // The build has no multicast entitlement. Do not send broadcasts or probe twice.
-            discoveryPlan.update(explicit: config.targetAddress, gateway: gateway, own: own,
+            discoveryPlan.update(explicit: preferredProbePeer ?? config.targetAddress,
+                                 gateway: gateway, own: own,
                                  networks: CarLifeDiscovery.attachedNetworkProvider())
             let targets = discoveryPlan.nextBatch()
             let progress = discoveryPlan.progress
@@ -254,7 +258,8 @@ final class CarLifeServer: CarLifeSessionHost {
                 self.log("discovery_unpaused reason=\(reason)")
             }
             self.probeTicks = 0
-            self.lastProbeTargets = []
+            // v2.2.4（P2）：这里原来会清 lastProbeTargets，等于每次掉线都从头扫；
+            // 有了 preferredProbePeer 就只补一轮，别重扫全网。
             self.sendProbe()
             self.log("discovery_poked reason=\(reason) peer=\(self.peer ?? "none")")
         }
@@ -342,6 +347,7 @@ final class CarLifeServer: CarLifeSessionHost {
                 guard self.running, self.runID == run, self.session === selected,
                       selected.owns(transport) else { return }
                 selected.close(cause: cause)
+                if let known = self.peer { self.preferredProbePeer = known }
                 self.session = nil
                 self.peer = nil
                 // A head unit that dropped one channel keeps probing and reconnecting by
