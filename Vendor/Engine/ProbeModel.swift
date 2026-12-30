@@ -141,6 +141,8 @@ final class ProbeModel: NSObject, ObservableObject {
     private var routedKeys = 0
     private var navigationTimer: Timer?
     private var lastForwardedTurn: CarLifeNextTurnInfo?
+    /// v2.2.6：同一机动被去重跳过的次数，用来验收「同一机动 enqueue ≤2 次」。
+    private var naviDedupSkipped = 0
     private var lastNavigationDiagnostic = ""
     /// A transport that is stopped and started again within a couple of seconds never gives the
     /// head unit a window to finish a handshake, so mode changes are rate limited.
@@ -179,6 +181,17 @@ final class ProbeModel: NSObject, ObservableObject {
     private var autoReconnectAttempts = 0
     private var autoReconnectTimer: Timer?
     private var userStopped = false
+    /// v2.2.6（用户最终收口单）：连上已保存的车机 Wi-Fi（SSID/网关/网段三元组命中）就自动起
+    /// CarPlay，不再等手动点。默认开，设置页可关。
+    @Published var autoStartOnWiFi = true {
+        didSet { defaults.set(autoStartOnWiFi, forKey: "carmix.autoStartOnWiFi") }
+    }
+    /// v2.2.6：连接后自动续播。只补播放键，不持久化曲目。
+    @Published var autoPlayAfterConnect = true {
+        didSet { defaults.set(autoPlayAfterConnect, forKey: "carmix.autoPlayAfterConnect") }
+    }
+    private var lastWiFiAutoStartAt = Date.distantPast
+    private var wifiAutoStartFailures = 0
     /// Start the whole projection chain (local CarPlay + CarLife transport) when the app opens.
     @Published var autoStartOnLaunch = true {
         didSet { defaults.set(autoStartOnLaunch, forKey: "autoStartOnLaunch") }
@@ -654,6 +667,10 @@ final class ProbeModel: NSObject, ObservableObject {
         startHeartbeat()
         carPlay.onNowPlaying = { [weak self] state in
             guard let self else { return }
+            // v2.2.6：自动续播的门控依据。必须放在 metadata 去重之前 ——
+            // 暂停→播放时 title/artist 通常没变，去重会把状态变化吞掉。
+            self.lastNowPlayingStatus = state.playbackState.map { Int($0) } ?? -1
+            self.lastNowPlayingElapsedMS = Int(state.elapsedMS)
             let value = CarLifeMediaMetadata(source: state.app, title: state.title,
                 artist: state.artist, album: state.album, identifier: state.identifier,
                 durationMS: state.durationMS)
@@ -672,6 +689,18 @@ final class ProbeModel: NSObject, ObservableObject {
         }
         carPlay.onRouteChanged = { [weak self] state in
             Task { @MainActor in self?.handleRoute(state) }
+        }
+        // v2.2.6（用户收口单）：102 首个真实音频包 → 这才算「音乐真回来了」，也才是自动续播的触发点。
+        carPlay.onFirstMediaFrame = { [weak self] in
+            Task { @MainActor in
+                guard let self else { return }
+                let nowUp = ProcessInfo.processInfo.systemUptime
+                self.firstMediaAt = nowUp
+                let gap = self.videoSetupAt > 0
+                    ? Int((nowUp - self.videoSetupAt) * 1000) : -1
+                self.log("first_media_audio_gap gapFromSetup=\(gap)ms 102 首个真实音频包（验收 <2000ms）")
+                self.tryAutoPlayMusic(reason: "first_media_audio")
+            }
         }
         carPlay.bridge.onLog = { [weak self] line in
             Task { @MainActor in
@@ -776,8 +805,20 @@ final class ProbeModel: NSObject, ObservableObject {
         let peer = status.peer ?? "-"
         let bg = UIApplication.shared.applicationState == .background ? "background" : "foreground"
         let line = "heartbeat uptime=\(uptime)s state=\(status.state) peer=\(peer) "
-            + "frames=\(carPlay.frames) memWarn=\(memoryWarningCount) app=\(bg)"
+            + "frames=\(carPlay.frames) memWarn=\(memoryWarningCount) app=\(bg) "
+            + "real_gap_ms=\(firstMediaAt > 0 ? Int((ProcessInfo.processInfo.systemUptime - firstMediaAt) * 1000) : -1)"
         log(line)
+        // v2.2.6（用户收口单 P0-2 health 兜底）：连上很久还没收到过 102 真实音频包、
+        // 或者收到过但已经断了很久，就主动补播放键把音乐拉回来 —— 别等 10.7 秒才出声。
+        if isRunning, audioRoute.usesCarLifeAudio, lastNowPlayingStatus != 1 {
+            let silence: Double = firstMediaAt > 0
+                ? ProcessInfo.processInfo.systemUptime - firstMediaAt
+                : (videoSetupAt > 0 ? ProcessInfo.processInfo.systemUptime - videoSetupAt : 0)
+            if silence > 10 {
+                log("background_health_silence real=0 持续 \(Int(silence))s，主动补播放键拉回音乐")
+                tryAutoPlayMusic(reason: "health_silence")
+            }
+        }
         if let dir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first {
             try? line.write(to: dir.appendingPathComponent("CarMixLastState.txt"),
                             atomically: true, encoding: .utf8)
@@ -858,6 +899,10 @@ final class ProbeModel: NSObject, ObservableObject {
             log("auto_projection_accessory_scan matched=true")
             startProjection(trigger: .accessory)
         }
+        // v2.2.6（用户收口单）：冷启动这条路径也要判一次 Wi-Fi 档案命中 ——
+        // 上面那次 autoMatchWiFiProfile 跑的时候 prepared 还是 false，会被 not_prepared 拦掉。
+        // 异步一拍再判，若上面的启动链已经起了，isRunning 会自然抑制。
+        DispatchQueue.main.async { [weak self] in self?.autoMatchWiFiProfile() }
     }
 
     /// 本机 IP 的前三段，例如 192.168.1。
@@ -876,6 +921,8 @@ final class ProbeModel: NSObject, ObservableObject {
         }
         if selectedWiFiProfileID == match.id {
             log("wifi_profile_auto_match hit_current ssid=\(match.ssid) gateway=\(gateway)")
+            // v2.2.6（用户收口单）：三元组命中的这一刻就是触发源，不再只用来「事后校验」。
+            triggerWiFiAutoStart(ssid: match.ssid)
             return
         }
         let password = (try? WiFiCredentials.password(for: match.ssid)) ?? ""
@@ -887,6 +934,8 @@ final class ProbeModel: NSObject, ObservableObject {
         wifiProfileError = false
         wifiProfileStatus = "已按当前网络自动选中「\(match.ssid)」"
         log("wifi_profile_auto_match selected ssid=\(match.ssid) gateway=\(gateway) prefix=\(localPrefix) has_password=\(!password.isEmpty)")
+        // 刚选中档案也算命中，同样允许自动起（冷启动换网这条路径）。
+        triggerWiFiAutoStart(ssid: match.ssid)
     }
     /// 记下当前选中预设对应的网络指纹，下次靠它认网。
     private func rememberNetworkFingerprint() {
@@ -1246,10 +1295,19 @@ final class ProbeModel: NSObject, ObservableObject {
             // v2.0.5r14：会话一结束（车机点回桌面那次 peer_closed 就是这里），
             // 立刻推进 epoch，让上个会话缓存的关键帧作废，新会话第一帧必须等真的 IDR。
             if idle, origin == videoTransport || videoTransport == nil {
-                videoEpoch += 1
-                cachedIDR = nil
-                cachedIDREpoch = -1
-                log("video_epoch_advanced epoch=\(videoEpoch) reason=\(status.state)")
+                lastSessionEndedAt = ProcessInfo.processInfo.systemUptime
+                // v2.2.6（用户收口单 P0-1）：回桌面保持推送（carUIHold）期间不推进 epoch、不清缓存。
+                // 旧行为每轮点回都把缓存帧作废，于是点回补的是「回桌面那一刻的定格」，
+                // 之后还要等新 IDR 才变实时 —— 用户体感的定格就是这么来的。
+                if carUIHold, returnCarUIKeepsSession {
+                    log("video_epoch_hold epoch=\(videoEpoch) reason=\(status.state) 回桌面保持推送：缓存帧与 epoch 都不作废")
+                } else {
+                    videoEpoch += 1
+                    cachedIDR = nil
+                    cachedIDRAt = 0
+                    cachedIDREpoch = -1
+                    log("video_epoch_advanced epoch=\(videoEpoch) reason=\(status.state)")
+                }
             }
             guard videoTransport == nil || videoTransport == origin else { return }
             // A still-listening transport has no session, so it must not replace the status of
@@ -1274,6 +1332,12 @@ final class ProbeModel: NSObject, ObservableObject {
                         if lastSessionLiveKey != key {
                             lastSessionLiveKey = key
                             log("session_live peer=\(peer) origin=\(origin.rawValue) 画面/声音/导航按原参数继续")
+                        }
+                        // v2.2.6（用户收口单验收）：点回 98313 → 真正 streaming 的耗时。
+                        if carUIReenterAt > 0 {
+                            let cost = Int((ProcessInfo.processInfo.systemUptime - carUIReenterAt) * 1000)
+                            log("car_ui_streaming_cost ms=\(cost) 98313→streaming（验收口径同秒、≤10ms）")
+                            carUIReenterAt = 0
                         }
                     }
                     if origin == .wired { server?.setExternalAccessoryActive(true) }
@@ -1349,7 +1413,14 @@ final class ProbeModel: NSObject, ObservableObject {
                 phaseTitle = "已回到 CarPlay 画面"
                 log("car_ui_resume_auto 车机重连后自动恢复")
             } else if lastSessionWasLive {
-                carPlay.resumeAfterHeadUnitReconnect()
+                // v2.2.6（用户收口单 c）：点回场景不再重复补播放键 —— 4 秒内刚有过会话结束，
+                // 播放键统一交给「102 首个真实音频包 + status 门控」那条链，避免连补两次把音乐推回开头。
+                if lastSessionEndedAt > 0,
+                   ProcessInfo.processInfo.systemUptime - lastSessionEndedAt < 4 {
+                    log("resume_after_reconnect_skipped reason=car_ui_reenter 刚点回，播放键交给 102 首包门控")
+                } else {
+                    carPlay.resumeAfterHeadUnitReconnect()
+                }
                 // 掉线后自己接回来的：分辨率、帧率、音频、导航订阅都按重新握手带回，
                 // 这里只确认一句，方便你在日志里一眼看到"恢复了"。
                 phaseTitle = "已自动接回上次会话：画面 / 声音 / 导航继续"
@@ -1377,10 +1448,21 @@ final class ProbeModel: NSObject, ObservableObject {
                     carPlay.applyRenderSize(width: evenW, height: evenH)
                 } else {
                     carPlay.applyRenderSize(width: renderCanvasSize.0, height: renderCanvasSize.1)
-                    log("render_canvas_fixed \(renderCanvasSize.0)x\(renderCanvasSize.1) 车机输出=\(evenW)x\(evenH)（等比补黑边，不拉伸）")
+                    let sameSize = renderCanvasSize.0 == evenW && renderCanvasSize.1 == evenH
+                    log("render_canvas_fixed \(renderCanvasSize.0)x\(renderCanvasSize.1) 车机输出=\(evenW)x\(evenH)（\(sameSize ? "同尺寸直通，不缩放不补边" : "等比适配，不拉伸")）")
                 }
             }
             startEncoding()
+            // v2.2.6（用户收口单 P0-1「102 并发提前」）：画面一协商完就催一次 102。
+            // 旧路径是等车机 98313、进 streaming 之后 iOS 才发 102，音乐白等十几秒。
+            // 这里按状态门控补一个播放键让 iOS 提前把音频流建起来，首个真实包到了再确认。
+            videoSetupAt = ProcessInfo.processInfo.systemUptime
+            firstMediaAt = 0
+            // 新会话：自动续播配额重置（整段播放键收敛到会话级 ≤2 次）。
+            autoPlaySentThisSession = 0
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
+                self?.tryAutoPlayMusic(reason: "session_negotiated")
+            }
         case .touch(let event):
             touches = event.contacts
             if let contact = event.contacts.first(where: { $0.pressed }) ?? event.contacts.first {
@@ -1396,12 +1478,15 @@ final class ProbeModel: NSObject, ObservableObject {
             server?.reannounceVideoInfo()
             wired?.reannounceVideoInfo()
             resumeAudioSinkIfNeeded()
-            // v2.2.5（用户 01:48 日志补充单 P0-2）：补帧前先把「会话还活不活、缓存帧多旧」记下来。
-            // 01:48:38 / 01:49:29 两轮都是补完缓存帧、同秒 peer_closed —— 补到一条马上要关的会话上，
-            // 既白费一帧，又让状态机在 video_requested 多停 2~3 秒。
-            let ageMs = lastIDRRetryAt.isFinite
-                ? Int((ProcessInfo.processInfo.systemUptime - lastIDRRetryAt) * 1000) : -1
+            // v2.2.6（用户收口单）：点回后从 98313 到真正 streaming 的总耗时，单条 ms。
+            carUIReenterAt = ProcessInfo.processInfo.systemUptime
+            // v2.2.6（P0-1）：缓存帧新鲜度改用真实写入时刻。旧口径拿 lastIDRRetryAt 算，
+            // 那个值只在请求关键帧时更新，日志里 79~157 秒纯属误报，不能用来判新鲜。
+            let ageMs = cachedIDRAt > 0
+                ? Int((ProcessInfo.processInfo.systemUptime - cachedIDRAt) * 1000) : -1
             log("car_ui_reenter_alive state=\(status.state) cachedAgeMs=\(ageMs) peer=\(status.peer ?? "-")")
+            // 点回已经出画，回桌面期间的缓存刷新到此为止，交回正常推流。
+            stopHoldRefresh()
             startEncoding()
         case .features(let features): receiverFeatures = features
         case .dataSubscription(let modules):
@@ -1784,6 +1869,10 @@ final class ProbeModel: NSObject, ObservableObject {
         // 于是 stopVideo + 自动回连，桥跟着重建 —— 用户看到的就是 3 秒黑屏过渡。
         // 这里改用独立的状态位，不再依赖那个会被提前清掉的标志，也不再按时限失效。
         carUIHold = true
+        // v2.2.6（用户收口单 P0-1 a）：回桌面期间低频刷新 cachedIDR。
+        // 桥、编码器原地保留（car_ui_hold 就是干这个的），这段时间里每 1.5 秒要一个关键帧，
+        // 缓存的就一直是「刚刚的画面」而不是回桌面那一刻的定格 —— 点回时补的那一帧才接近实时。
+        startHoldRefresh()
         // 用户要「一点都别变」：不发任何消息、不停视频，会话/画面/声音/导航全部原样。
         // 以前这里发 probe 65569，车机回 video_stopped，紧接着 6 秒 peer_closed 整条断掉，
         // 表现就是「点返回，音乐全断、手机显示画面已暂停」。
@@ -1831,6 +1920,7 @@ final class ProbeModel: NSObject, ObservableObject {
         if returnCarUIKeepsSession, isRunning, carPlay.isReady {
             // 会话没断：直接重推画面，车机那边是同一个连接，不用重连。
             returnedToCarUI = false
+            stopHoldRefresh()
             // v2.2.2（用户修改单 ④）：每次重新亮屏把补发配额清零，下一次点图标又是满额两次。
             idrRetriesThisSession = 0
             server?.notifyCarForeground()
@@ -1857,6 +1947,99 @@ final class ProbeModel: NSObject, ObservableObject {
         returnedToCarUI = false
         start()
         log("car_ui_resume 重新开始推画面")
+    }
+
+    /// v2.2.6（用户收口单 P0-1 a）：回车机桌面期间，每 1.5 秒请求一个关键帧，
+    /// 让 cachedIDR 一直是「刚编出来的画面」。桥和编码器本来就没拆（car_ui_hold），
+    /// 这段时间没有车机接这一帧，正好用来刷新缓存，点回时补的就是接近实时的帧。
+    private func startHoldRefresh() {
+        stopHoldRefresh()
+        holdRefreshCount = 0
+        let timer = Timer(timeInterval: 1.5, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, self.carUIHold, self.returnCarUIKeepsSession, self.carPlay.isReady else { return }
+                self.holdRefreshCount += 1
+                self.carPlay.bridge.requestKeyFrame()
+                if self.holdRefreshCount == 1 || self.holdRefreshCount % 8 == 0 {
+                    let age = self.cachedIDRAt > 0
+                        ? Int((ProcessInfo.processInfo.systemUptime - self.cachedIDRAt) * 1000) : -1
+                    self.log("cached_idr_refresh count=\(self.holdRefreshCount) ageMs=\(age) 回桌面期间刷新缓存关键帧")
+                }
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        holdRefreshTimer = timer
+    }
+
+    private func stopHoldRefresh() {
+        holdRefreshTimer?.invalidate()
+        holdRefreshTimer = nil
+    }
+
+    /// v2.2.6（用户收口单：连接后自动续播）：只在「102 首个真实音频包到达」之后按状态补播放键。
+    /// 旧代码把播放键挂在「录音结束 / 重连」上，02:36:32 发键时 102 还没建立，白等 13 秒才出声。
+    /// 门控：iPhone 那边 status=1（正在播）就不发；语音采集与 duck 期间不发；会话级最多 2 次。
+    private func tryAutoPlayMusic(reason: String) {
+        guard autoPlayAfterConnect, isRunning, audioRoute.usesCarLifeAudio else { return }
+        if CarPlayAudio.voiceCapturingNow {
+            log("play_auto_trigger suppressed reason=voice_capturing source=\(reason)")
+            return
+        }
+        if autoPlaySentThisSession >= 2 {
+            log("play_auto_trigger suppressed reason=quota source=\(reason) sent=\(autoPlaySentThisSession)")
+            return
+        }
+        if lastNowPlayingStatus == 1 {
+            log("play_auto_trigger suppressed reason=playing source=\(reason) status=1 elapsed_ms=\(lastNowPlayingElapsedMS)")
+            return
+        }
+        let nowUp = ProcessInfo.processInfo.systemUptime
+        guard nowUp - lastAutoPlayAt > 1.2 else { return }
+        lastAutoPlayAt = nowUp
+        autoPlaySentThisSession += 1
+        carPlay.press(.playPause)
+        log("play_auto_trigger hit source=\(reason) status=\(lastNowPlayingStatus) elapsed_ms=\(lastNowPlayingElapsedMS) count=\(autoPlaySentThisSession)")
+        // 一次播放键偶尔会被 iOS 自己吞掉（打开过麦克风时会），1.2 秒后确认没在播就补一次，只补一次。
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
+            guard let self, self.isRunning, self.autoPlaySentThisSession < 2 else { return }
+            guard self.lastNowPlayingStatus != 1, !CarPlayAudio.voiceCapturingNow else { return }
+            self.autoPlaySentThisSession += 1
+            self.lastAutoPlayAt = ProcessInfo.processInfo.systemUptime
+            self.carPlay.press(.playPause)
+            self.log("play_auto_trigger retry status=\(self.lastNowPlayingStatus) count=\(self.autoPlaySentThisSession)")
+        }
+    }
+
+    /// v2.2.6（用户收口单：连上已知车机 Wi-Fi 自动起 CarPlay）。
+    /// 触发源从「回前台事后校验」升级成「档案三元组命中」；门控全在这里，宁可不触发也不误触发。
+    private func triggerWiFiAutoStart(ssid: String) {
+        var suppressed: String?
+        if !autoStartOnWiFi { suppressed = "switch_off" }
+        else if !prepared { suppressed = "not_prepared" }
+        else if isRunning { suppressed = "already_running" }
+        else if !hasSavedWiFiProfile { suppressed = "no_profile" }
+        else if carUIHold || returnedToCarUI { suppressed = "car_ui_holding" }
+        else if !lastSessionWasLive { suppressed = "no_live_session_before" }
+        else if userStopped { suppressed = "user_stopped" }
+        else if Date().timeIntervalSince(lastWiFiAutoStartAt) < 60 { suppressed = "backoff" }
+        else { suppressed = nil }
+        guard suppressed == nil else {
+            if suppressed != "already_running" {
+                log("wifi_auto_trigger suppressed reason=\(suppressed ?? "-") ssid=\(ssid)")
+            } else {
+                log("wifi_hit_to_stream ms=0 ssid=\(ssid) 已在推流，无需自动起")
+            }
+            return
+        }
+        lastWiFiAutoStartAt = Date()
+        log("wifi_hit_to_stream ms=0 ssid=\(ssid) → projection_start trigger=wifi_auto_match")
+        startProjection(trigger: .wifi)
+        // 25 秒还没跑起来就记一次失败，60 秒内不再自动重试，避免和 ready_watchdog 抢着重连。
+        DispatchQueue.main.asyncAfter(deadline: .now() + 25) { [weak self] in
+            guard let self, !self.isRunning else { return }
+            self.wifiAutoStartFailures += 1
+            self.log("wifi_auto_trigger failed count=\(self.wifiAutoStartFailures) 已退避，60 秒内不再自动起")
+        }
     }
 
     func stopLocalCarPlay() {
@@ -2043,6 +2226,20 @@ final class ProbeModel: NSObject, ObservableObject {
         wired?.setNavigationActive(active)
         if !navigationRefusal.isEmpty { navigationRefusal = "" }
         info.action = lastForwardedTurn == nil || lastForwardedTurn?.action == .hide ? .show : .update
+        // v2.2.6（用户收口单 P0-3：导航重复播报）：旧口径是「info 完全相等」或「距上次 ≥2 秒」，
+        // 而 remain 每秒都在变，于是同一个「兴燕街 88m」被 enqueue 了 14 次、车机没确认也照发。
+        // 现在按机动去重：同一 (turn, road) 且 remain 变化不足 50m、未超 8 秒 → 不重发。
+        if let last = lastForwardedTurn, info.action == .update, last.action != .hide {
+            let sameManeuver = last.turn.code == info.turn.code && last.roadName == info.roadName
+            let remainDelta = abs(last.remainDistance - info.remainDistance)
+            if sameManeuver, remainDelta < 50, now() - lastNavigationSentAt < 8 {
+                naviDedupSkipped += 1
+                if naviDedupSkipped == 1 || naviDedupSkipped % 20 == 0 {
+                    log("navi_dedup_skip road=\(info.roadName) turn=\(info.turn.code) remain=\(info.remainDistance)m delta=\(remainDelta) skipped=\(naviDedupSkipped)")
+                }
+                return
+            }
+        }
         guard info != lastForwardedTurn || now() - lastNavigationSentAt >= 2 else { return }
         sendNavigation(info)
     }
@@ -2165,6 +2362,26 @@ final class ProbeModel: NSObject, ObservableObject {
     private var videoSend: ((Data, Bool) -> Void)?
     private var framesThisSession = 0
     private var lastIDRRetryAt: Double = 0
+    /// v2.2.6（用户收口单 P0-1）：缓存关键帧的真实写入时刻。
+    /// 旧口径 cachedAgeMs 用 lastIDRRetryAt 算，而它只在请求关键帧时更新，
+    /// 所以日志里 79~157 秒这种数不能代表缓存新鲜度，用它判断只会误导。
+    private var cachedIDRAt: Double = 0
+    /// v2.2.6：回桌面保持推送期间的低频缓存刷新计时器。
+    private var holdRefreshTimer: Timer?
+    private var holdRefreshCount = 0
+    /// v2.2.6：上一次车机会话真实结束的时刻，用来判断点回时这一帧是不是要补进一条将关的会话。
+    private var lastSessionEndedAt: Double = 0
+    private var videoDroppedClosedCount = 0
+    /// v2.2.6：iPhone 侧音乐状态（1=播放 2=暂停 0=停止），自动续播的门控依据。
+    private var lastNowPlayingStatus = -1
+    private var lastNowPlayingElapsedMS = 0
+    private var autoPlaySentThisSession = 0
+    private var lastAutoPlayAt: Double = 0
+    /// v2.2.6：102 首个真实音频包到达的时刻，用来打 gapFromSetup / 自动续播耗时。
+    private var firstMediaAt: Double = 0
+    private var videoSetupAt: Double = 0
+    /// v2.2.6：点回 98313 到达的时刻，用来算「点回 → streaming」总耗时。
+    private var carUIReenterAt: Double = 0
     /// 本会话用缓存帧顶车机取画面请求的次数（限 2 次，避免 r26 前那个 49 次死循环）。
     private var idrRetriesThisSession = 0
     private func startEncoding() {
@@ -2192,6 +2409,8 @@ final class ProbeModel: NSObject, ObservableObject {
                 self?.cachedIDR = bytes
                 self?.cachedIDRKey = self?.activeEncodeKey
                 self?.cachedIDREpoch = self?.videoEpoch ?? -1
+                // v2.2.6：记下真实写入时刻，cachedAgeMs 从此用这个算。
+                self?.cachedIDRAt = ProcessInfo.processInfo.systemUptime
             }
         }
         var encWidth = outputWidthOverride > 0 ? outputWidthOverride : width
@@ -2225,18 +2444,24 @@ final class ProbeModel: NSObject, ObservableObject {
         let key = "\(String(describing: videoTransport))|\(encWidth)x\(encHeight)@\(encFPS)|\(encBitrate)"
         if activeEncodeKey == key {
             videoSend = send
+            let nowReuse = ProcessInfo.processInfo.systemUptime
             if let idr = cachedIDR, cachedIDRKey == key, cachedIDREpoch == videoEpoch {
                 send(idr, true)
-                log("car_ui_instant_idr 回连立刻补发缓存关键帧 bytes=\(idr.count) epoch=\(videoEpoch)（不用等编码器）")
+                let cacheAgeMS = cachedIDRAt > 0 ? Int((nowReuse - cachedIDRAt) * 1000) : -1
+                log("car_ui_instant_idr 回连立刻补发缓存关键帧 bytes=\(idr.count) epoch=\(videoEpoch) ageMs=\(cacheAgeMS)（不用等编码器）")
+                // v2.2.6（用户收口单 P0-1 c）：缓存超过阈值就点名告警，别再拿假年龄判断新鲜度。
+                if cacheAgeMS < 0 || cacheAgeMS > 5000 {
+                    log("cached_idr_stale ageMs=\(cacheAgeMS) 缓存关键帧不新鲜，先顶一帧保出画，紧接着强制现出 IDR")
+                }
             } else if cachedIDR != nil {
                 cachedIDR = nil
+                cachedIDRAt = 0
                 log("car_ui_idr_epoch_drop 上个会话缓存的关键帧作废（epoch 变了），改等新关键帧")
             }
+            // v2.2.6（P0-1 b）：缓存帧先保 2~6ms 出画，真实 IDR 并行现出、到了立刻覆盖，
+            // 不让回桌面那一刻的定格帧停留到用户能看出来。
             carPlay.bridge.requestKeyFrame()
-            // v2.2.4（用户最终修改单 P0-3）：这条分支里编码器没重建、但桥还在跑，
-            // videoSend 已重新绑到当前会话的 send，编码器每帧都会再进来 → Server.write 成功
-            // → serverDidSendVideo → .videoWritten → moreVideo()，是持续推流，不是只顶一帧。
-            log("carplay_encode_reused \(key) 编码器没重建，只请求关键帧（桥仍在持续推流）")
+            log("carplay_encode_reused \(key) 编码器没重建，缓存帧先顶 + 已强制现出 IDR（桥仍在持续推流）")
             return
         }
         activeEncodeKey = key

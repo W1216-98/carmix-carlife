@@ -644,6 +644,8 @@ private final class NativeMicrophone: NSObject, AVCaptureAudioDataOutputSampleBu
     static var voiceCapturingNow = false
     private var micModeActive = false
     private var avSession: AVCaptureSession?
+    /// v2.2.6：每次 startMicCapture 自增，用来作废上一条语音留下的延时拆栈/退回动作。
+    private var hotToken = 0
     private var avOutput: AVCaptureAudioDataOutput?
     /// v2.2.5（用户 01:48 日志 P0-a）：语音收尾退回 playback 要躲开 iOS 的重排窗口。
     /// 原来一句说完立刻切 playback，下一句 1 秒内又切回 playAndRecord，两次类别切换就把
@@ -747,13 +749,24 @@ private final class NativeMicrophone: NSObject, AVCaptureAudioDataOutputSampleBu
         // v2.2.5：新语音进来，作废上一条的延迟退回，避免 350ms 内类别来回切。
         pendingPlaybackRestore?.cancel()
         pendingPlaybackRestore = nil
+        let startedAt = ProcessInfo.processInfo.systemUptime
+        // v2.2.6（用户收口单：第一句没声）：先把「正在采音」标志置上。
+        // BackgroundKeepAlive 的中断处理读它决定让不让位，置晚了那一手已经把音频会话抢走
+        // （02:36:52 就是 mic_category_switch_failed 与 background_yield 同秒）。
+        NativeMicrophone.voiceCapturingNow = true
+        hotToken &+= 1
+        // v2.2.6（P0-3 空闲保热）：上一句留下的采集栈还在跑就直接复用：
+        // attempt=1、不切音频类别、不动音乐路由 —— 「隔一会儿再开口又没声」就是冷启动造成的。
+        if let warm = avSession, warm.isRunning, hasBuiltInMicrophoneInput(warm) {
+            try prepareUplink()
+            onLog?(CWL("mic_hot_reuse 热备采集栈仍在跑，直接复用：attempt=1、不切类别"))
+            CarLifeDiag.shared.micStage("hot_reuse", error: nil, device: "内置麦", format: "attempt=1")
+            return
+        }
         let session = AVAudioSession.sharedInstance()
-        // v2.2.5（用户 01:48 日志 P0-a）：2.2.0 的「完全不碰类别」在这台设备上等于采集不可用 ——
-        // 01:48:20 / 01:48:41 / 01:48:46 / 01:49:06 / 01:49:07 五轮「本次语音上行不可用」的现场
-        // 全是 cat=Playback / SoloAmbient、ins=[]：会话根本没有输入端口，setPreferredInput 静默
-        // 失败、AVCapture 四连败「数据格式错误：采集会话没跑起来」。
-        // 现在按用户裁定回退成：采集期间串行切一次 playAndRecord + setActive(true) + 等路由稳定，
-        // 采完由 restorePlaybackCategoryAfterCapture 一次性退回 playback（不再反复切）。
+        // v2.2.6：先激活、再切类别（CarMode 的顺序）。反着做时 iOS 还要再重排一次输入端口，
+        // 日志里就是「类别切完 ins=[] → AVCapture 起不来」的那一串 560557684（!act）。
+        try? session.setActive(true)
         if session.category != .playAndRecord {
             do {
                 try session.setCategory(.playAndRecord, mode: .default,
@@ -763,10 +776,10 @@ private final class NativeMicrophone: NSObject, AVCaptureAudioDataOutputSampleBu
             }
             CarLifeDiag.shared.sessionStage("mic_category_switch", error: nil)
         }
-        // 串行：类别切完再激活，激活后等 120ms 让输入端口真的挂上内置麦。
+        // 串行：类别切完再激活，激活后等 100ms 让输入端口真的挂上内置麦。
         // 不等就会出现「类别是 PlayAndRecord 但 ins=[]」，AVCapture 依旧起不来。
         try? session.setActive(true)
-        Thread.sleep(forTimeInterval: 0.12)
+        Thread.sleep(forTimeInterval: 0.1)
         if let port = session.availableInputs?.first(where: { $0.portType == .builtInMic }) {
             try? session.setPreferredInput(port)
         }
@@ -778,10 +791,18 @@ private final class NativeMicrophone: NSObject, AVCaptureAudioDataOutputSampleBu
             throw NSError(domain: "CarMixMic", code: -1,
                           userInfo: [NSLocalizedDescriptionKey: "AVCapture 起不来（详见 mic_avcapture_failed）"])
         }
+        // v2.2.6：SETUP 100 → 真的能采音的实测耗时，验收口径 ≤200ms。
+        let readyMS = Int((ProcessInfo.processInfo.systemUptime - startedAt) * 1000)
+        onLog?(CWL("mic_ready_ms SETUP100→可采音 {1} ms", [String(readyMS)]))
         #else
         throw NSError(domain: "CarMixMic", code: -2,
                       userInfo: [NSLocalizedDescriptionKey: "非 iOS 目标"])
         #endif
+    }
+
+    /// v2.2.6：热备复用判定 —— 只认内置麦，配件输入（CarAudio）一律不算。
+    private func hasBuiltInMicrophoneInput(_ session: AVCaptureSession) -> Bool {
+        session.inputs.contains { ($0 as? AVCaptureDeviceInput)?.device.deviceType == .builtInMicrophone }
     }
 
     /// 失败时打完整音频会话快照，不再只报一个裸错误码。

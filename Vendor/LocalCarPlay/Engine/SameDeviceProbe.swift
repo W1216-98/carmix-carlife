@@ -354,7 +354,10 @@ final class SameDeviceProbe {
     /// start streaming once it has a route, and iOS ignores a request made too early.
     private func scheduleRouteRetries() {
         let run = generation
-        for delay in [2.0, 4.0, 6.0, 8.0, 10.0] {
+        // v2.2.6（用户收口单 P0-3）：原来是 2/4/6/8/10 秒固定轮询，导航订阅要等到第 5 次
+        // （日志里 02:36:31→02:36:39 才成功，冷启动白等 8 秒）。改成短退避 + 多次，
+        // 前几次压到 300~500ms，只要一有路线消息就自然停下（下面的 guard 会拦）。
+        for delay in [0.3, 0.6, 1.0, 1.5, 2.0, 3.0, 4.5, 6.0] {
             DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
                 guard let self, self.active, self.generation == run,
                       self.routeState.update == nil, self.routeState.cachedManeuverCount == 0 else { return }

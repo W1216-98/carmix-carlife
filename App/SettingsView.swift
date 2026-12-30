@@ -227,6 +227,23 @@ struct AutoConnectView: View {
                             .foregroundStyle(.secondary)
                     }
                 }
+                // v2.2.6（用户收口单）：两个新开关，都是真接线，不是空壳。
+                Toggle(isOn: $engine.autoStartOnWiFi) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("连上这条车机 Wi-Fi 自动开始")
+                        Text("网关 + 本机网段与预设完全一致才触发；只在上次真的投屏成功过、且不是刚异常退出时自动起，失败一次退避 60 秒")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                Toggle(isOn: $engine.autoPlayAfterConnect) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("连接后自动续播音乐")
+                        Text("等 102 首个真实音频包到达后才补播放键；iPhone 那边本来就在播就不动，语音录音与导航压低期间不补")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                }
                 HStack {
                     Text("车机 Wi-Fi 预设")
                     Spacer()

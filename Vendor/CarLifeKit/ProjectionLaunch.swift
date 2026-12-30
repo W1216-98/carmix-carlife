@@ -51,6 +51,8 @@ enum CarLifeProjectionTrigger: String {
     case url
     case intent
     case manual
+    /// v2.2.6（用户收口单）：连上已知车机 Wi-Fi 后由档案命中自动起，不再等手动点。
+    case wifi
 }
 
 /// Pure launch rules. Keeping them out of ProbeModel makes the "start once" behaviour

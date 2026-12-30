@@ -60,6 +60,13 @@ final class CarLifeServer: CarLifeSessionHost {
     /// （02:02:26 那次冷启动又扫了 attempted=32/253）。pair-setup 是 iPhone 侧发起的，跳不了；
     /// 能省的是这一整轮无效探测。
     private let persistentPeerKey = "carmix.lastPeer"
+    /// v2.2.6（用户收口单 P0-2）：返回车机桌面后会紧跟一次 peer_closed，那期间再 poke 探测
+    /// 等于「hold 声明原地保留、转头又催车机连回来」自相矛盾，也是 2~3 秒重建的一部分成因。
+    /// 从这个时刻起静默 6 秒：不 poke、不重扫，只看车机自己会不会回来。
+    private var holdQuietUntil = Date.distantPast
+    private var holdQuietSuppressed = 0
+    /// v2.2.6：会话已关闭后被丢弃的视频帧数（观察「补帧补到死管道」用）。
+    private var videoDroppedClosedCount = 0
     private var wasAuthenticated = false
     private var externalAccessoryActive = false
     private let videoGate = CarLifeVideoGate()
@@ -205,6 +212,8 @@ final class CarLifeServer: CarLifeSessionHost {
                 self.log("car_background_skipped reason=no_session")
                 return
             }
+            // v2.2.6：车机回桌面这一刻起，6 秒内不再 poke 探测（见 holdQuietUntil）。
+            self.holdQuietUntil = Date().addingTimeInterval(6)
             session.notifyBackgroundToCar(probeID: probeID)
         }
     }
@@ -368,9 +377,17 @@ final class CarLifeServer: CarLifeSessionHost {
                 self.publish(CarLifeStatus(state: .listening, reason: Self.describe(cause)))
                 self.log("carlife_session_ended cause=\(cause) discovery_resumed=true")
                 // 掉线立刻补一轮探测，不等下一个 2 秒周期，车机才能马上发现我们。
-                self.probeTicks = 0
-                self.sendProbe()
-                self.log("discovery_poked reason=session_ended")
+                // v2.2.6：从「返回车机桌面」算起 6 秒内的这一次 poke 不算数 —— 那正是
+                // car_ui_hold 声明「不自动回连」的窗口，催探测只会把车机过早拉回来、
+                // 让点回时的首帧补到一条将被关闭的会话上。
+                if Date() < self.holdQuietUntil {
+                    self.holdQuietSuppressed += 1
+                    self.log("discovery_poked suppressed reason=car_ui_hold count=\(self.holdQuietSuppressed) peer=\(self.peer ?? "none")")
+                } else {
+                    self.probeTicks = 0
+                    self.sendProbe()
+                    self.log("discovery_poked reason=session_ended")
+                }
             }
         }
     }
@@ -397,7 +414,15 @@ final class CarLifeServer: CarLifeSessionHost {
         queue.async { [weak self] in
             guard let self else { return }
             defer { self.videoGate.complete() }
-            guard self.running, self.session?.streaming == true, self.session?.video(accessUnit) == true else { return }
+            guard self.running, self.session?.streaming == true, self.session?.video(accessUnit) == true else {
+                // v2.2.6（用户收口单 P0-2）：会话已经不在（点回那次 peer_closed 之后），
+                // 补帧不要再往死管道里写。这里只记个数，不再白补。
+                self.videoDroppedClosedCount += 1
+                if self.videoDroppedClosedCount == 1 || self.videoDroppedClosedCount % 30 == 0 {
+                    self.log("video_dropped reason=session_closed total=\(self.videoDroppedClosedCount) keyframe=\(keyframe)")
+                }
+                return
+            }
             self.notify { $0.serverDidSendVideo(bytes: accessUnit.count) }
         }
     }

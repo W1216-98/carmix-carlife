@@ -31,6 +31,8 @@ final class BackgroundKeepAlive {
     private let queueKey = DispatchSpecificKey<UInt8>()
     private var restarts = 0
     private var active = false
+    /// v2.2.6（用户收口单）：被前台 App override 抢走的时刻，恢复时用来打「override → 恢复」耗时。
+    private var yieldedAt: Double = 0
     /// v2.0.5r8：麦克风要拿音频 I/O 时临时让出，让出来以后再接回。
     private var paused = false
     var isRunning: Bool { onQueue { self.active && self.silentIsPlaying } }
@@ -125,12 +127,20 @@ final class BackgroundKeepAlive {
                     // 我们也顺带把 CarPlay 的播放路由搅乱。被打断时先让出，等中断结束再接回。
                     Self.setYielding(true)
                     self?.queue.async { [weak self] in
-                        self?.onLog?("background_yield 前台 App 抢了音频会话（微信录音这类），暂停抢回，等中断结束")
-                        self?.pauseForYield()
+                        guard let self else { return }
+                        // v2.2.6（用户收口单）：记下被抢的时刻，恢复时打「override → 恢复」耗时。
+                        self.yieldedAt = ProcessInfo.processInfo.systemUptime
+                        self.onLog?("background_yield 前台 App 抢了音频会话（微信录音这类），暂停抢回，等中断结束")
+                        self.pauseForYield()
                     }
                 } else {
                     Self.setYielding(false)
-                    self?.queue.async { [weak self] in self?.revive(reason: CWL("音频中断结束")) }
+                    self?.queue.async { [weak self] in
+                        guard let self else { return }
+                        // v2.2.6：中断一结束就主动把路由和音乐拉回 CarAudio（不等 0.5 秒巡检）。
+                        self.reportRouteRecovery(reason: "音频中断结束")
+                        self.revive(reason: CWL("音频中断结束"))
+                    }
                 }
             },
             center.addObserver(forName: AVAudioSession.mediaServicesWereResetNotification, object: nil, queue: nil) { [weak self] _ in
@@ -142,6 +152,7 @@ final class BackgroundKeepAlive {
             center.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: nil) { [weak self] _ in
                 self?.queue.async { [weak self] in
                     guard let self, self.active, self.player?.isPlaying != true else { return }
+                    self.reportRouteRecovery(reason: "音频路由变化")
                     self.revive(reason: CWL("音频路由变化"))
                 }
             }
@@ -210,6 +221,15 @@ final class BackgroundKeepAlive {
         engine = nil
         CarPlayAudio.endMediaSession()
         onLog?(CWL("后台投屏音轨已停止"))
+    }
+
+    /// v2.2.6（用户收口单）：override / 中断结束后主动把路由与音乐拉回 CarAudio，并打恢复耗时。
+    /// 旧路径只等 interruption type=0 被动恢复，日志里 02:37:00→02:37:39 就是这么空了 40 秒。
+    private func reportRouteRecovery(reason: String) {
+        guard yieldedAt > 0 else { return }
+        let ms = Int((ProcessInfo.processInfo.systemUptime - yieldedAt) * 1000)
+        yieldedAt = 0
+        onLog?(CWL("audio_route_recover reason={1} ms={2} 路由与音乐主动拉回", [reason, String(ms)]))
     }
 
     private func revive(reason: String) {

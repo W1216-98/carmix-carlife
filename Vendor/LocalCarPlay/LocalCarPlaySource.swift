@@ -62,6 +62,8 @@ final class LocalCarPlaySource: ObservableObject {
         return base.appendingPathComponent("vehicle-icon.png")
     }
     var onNowPlaying: ((IAP2NowPlayingState) -> Void)?
+    /// v2.2.6（用户收口单）：102 首个真实音频包到达。自动续播的触发点，不是「流已就绪」。
+    var onFirstMediaFrame: (() -> Void)?
     /// CarPlay 首页那个车辆按钮被点了：车机要回自己的界面。
     var onRequestCarUI: (() -> Void)?
     var onDuckAudio: ((Float, Int) -> Void)?
@@ -101,6 +103,10 @@ final class LocalCarPlaySource: ObservableObject {
             DispatchQueue.main.async { [weak self] in self?.onLog?(line) }
         }
         audioBridge.onLog = { [weak self] line in DispatchQueue.main.async { self?.onLog?(line) } }
+        // v2.2.6：102 首个真实音频包 → 交给 ProbeModel 做「连上就自动续播」的触发点。
+        audioBridge.onFirstMediaAudio = { [weak self] in
+            DispatchQueue.main.async { self?.onFirstMediaFrame?() }
+        }
         probe.onNowPlaying = { [weak self] state in self?.onNowPlaying?(state) }
         probe.onRequestCarUI = { [weak self] in
             DispatchQueue.main.async { self?.onRequestCarUI?() }

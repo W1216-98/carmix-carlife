@@ -680,6 +680,18 @@ final class CarLifeSession {
                                      declared: "\(requestedWidth)x\(requestedHeight)",
                                      render: "\(width)x\(height) fps=\(fps)", scale: 1, offset: .zero)
         stage("video_negotiated")
+        // v2.2.6（用户收口单 P0-2）：fast-attach 命中判定。
+        // 车机每次都重跑 version→device→auth→established→video_negotiated 全套，
+        // 这套应答我们本来就在同秒完成（见 phase_changed since_session_ms），
+        // 真正慢的是车机自己重连。这里把「参数与上轮完全一致」落成 fast_attach_hit，
+        // 下一轮点回/重连能一眼看出有没有命中，不用再猜。
+        let params = "\(width)x\(height)@\(fps)"
+        if let saved = UserDefaults.standard.string(forKey: Self.fastAttachKey), saved == params {
+            diagnostic("fast_attach_hit video=\(params) peer=\(peer) 与上轮参数一致，沿用不重算")
+        } else {
+            diagnostic("fast_attach_miss video=\(params) previous=\(UserDefaults.standard.string(forKey: Self.fastAttachKey) ?? "-")")
+        }
+        UserDefaults.standard.set(params, forKey: Self.fastAttachKey)
         host?.sessionDidNegotiateVideo(
             width: width, height: height, fps: fps, frameWidth: frameWidth, frameHeight: frameHeight
         )
@@ -1112,8 +1124,14 @@ final class CarLifeSession {
 
     private func stage(_ next: String) {
         phase = next
-        diagnostic("phase_changed phase=\(next)")
+        // v2.2.6（用户收口单）：每段握手的相对耗时。projection_start → 控制连接 → 首帧 →
+        // 首个真实音频包 → 导航订阅，验收里的「分段耗时单条 ms」就靠这一列串起来。
+        let ms = (clock() - createdAt) / 1_000_000
+        diagnostic("phase_changed phase=\(next) since_session_ms=\(ms)")
     }
+
+    /// v2.2.6：上次握手落下的视频参数，供 fast-attach 命中判定。
+    private static let fastAttachKey = "carmix.fastAttach.video"
 
     private func diagnostic(_ event: String) {
         diagnosticSink("session peer=\(peer) phase=\(phase) \(event)")

@@ -68,6 +68,8 @@ final class CarLifeUSBAudioBridge {
     private var duckGain: Float = 1
     private var duckUntil: Double = 0
     private var ducking = false
+    /// v2.2.6：duck 日志最小间隔，避免同秒 16 组 on/off 刷屏（行为不变，只压日志）。
+    private var lastDuckLogAt: Double = 0
     // v2.0.5r22：duckHoldUntil 删除。用户要求「导航声音一过就不压低音乐」。
     private var loggedStreams: Set<String> = []
     /// 导航/提示音先攒在这里，由 pump 按输出时钟逐块混进去。
@@ -116,6 +118,11 @@ final class CarLifeUSBAudioBridge {
     var onLog: ((String) -> Void)?
     /// 录音结束（voice_hold 由开变关）时回调，用来给 iPhone 补一个「播放」键把音乐拉回来。
     var onVoiceEnded: (() -> Void)?
+    /// v2.2.6（用户收口单）：102 首个「真实音频包」到达时回调一次。
+    /// 自动续播必须以「真的收到声音」为触发点，不能用「102 流已就绪」——
+    /// 02:36:32 发播放键时 102 还没建立，白等 13 秒才出声，就是这条判据错了。
+    var onFirstMediaAudio: (() -> Void)?
+    private var reportedFirstMedia = false
     /// 音乐缓冲目标（毫秒），设置页分无线 / USB 有线两套，切模式时由 ProbeModel 下发。
     /// 换算成“块数”后同时决定起播预垫、时钟余量和积压快发/丢弃阈值：
     /// 调大 = 更抗抖动也更钝，调小 = 更跟手但更容易欠载。
@@ -230,10 +237,17 @@ final class CarLifeUSBAudioBridge {
                     stream.targetGain = (effectiveDuck ? gain : 1.0) * userMusic
                     if effectiveDuck != self.ducking {
                         self.ducking = effectiveDuck
-                        if effectiveDuck {
-                            self.onLog?(String(format: "audio_duck on gain=%.2f（语音/导航占用，音乐压低不断流）", gain))
-                        } else {
-                            self.onLog?("audio_duck off gain=1.00（音乐抬回原音量）")
+                        // v2.2.6（user 收口单 P0-2）：02:39:02 同秒 audio_duck on/off 16 组（32 条），
+                        // 是「每 20ms 一包都按当前状态打一行」造成的日志风暴。
+                        // 现在每个 pacote 只更新状态位，日志按 200ms 最小间隔 + 同目标去重。
+                        let nowLog = ProcessInfo.processInfo.systemUptime
+                        if nowLog - self.lastDuckLogAt >= 0.2 {
+                            self.lastDuckLogAt = nowLog
+                            if effectiveDuck {
+                                self.onLog?(String(format: "audio_duck on gain=%.2f（语音/导航占用，音乐压低不断流）", gain))
+                            } else {
+                                self.onLog?("audio_duck off gain=1.00（音乐抬回原音量）")
+                            }
                         }
                     }
                 }
@@ -313,6 +327,12 @@ final class CarLifeUSBAudioBridge {
                     self.debugIn = 0; self.debugOut = 0
                 }
                 self.mixer.add(data, atFrame: self.nextFrame, boost: descriptor.type == 100)
+                // v2.2.6：102 首个真实音频包。自动续播、gapFromSetup 验收都以这一刻为准。
+                if !self.reportedFirstMedia {
+                    self.reportedFirstMedia = true
+                    self.onLog?("first_media_audio 102 首个真实音频包到达（自动续播以此为准，不看流就绪）")
+                    self.onFirstMediaAudio?()
+                }
                 self.lastMediaAt = ProcessInfo.processInfo.systemUptime
                 self.nextFrame += Int64(frames48)
                 stream.lastAt = ProcessInfo.processInfo.systemUptime
@@ -397,9 +417,21 @@ final class CarLifeUSBAudioBridge {
         let dstStart = Int((from - frame) * Int64(ch))
         let count = Int((to - from) * Int64(ch))
         let g = Self.userVolume("carmix.volume.nav")
+        // v2.2.6（用户收口单：101 导航音峰值 1.204 削波）：先把音乐块与语音按浮点相加求峰值，
+        // 超过 0.98 就整段整体缩放，不再一采样一采样地硬 clamp —— 硬 clamp 削平波峰会出破音，
+        // 用户听到的就是「导航一响就有杂音」。
+        var mixed = [Float](repeating: 0, count: count)
+        var peak: Float = 0
         for i in 0..<count {
-            let v = Int(out[dstStart + i]) + Int(Float(alertBuf[srcStart + i]) * g)
-            out[dstStart + i] = Int16(max(-32768, min(32767, v)))
+            let v = Float(out[dstStart + i]) + Float(alertBuf[srcStart + i]) * g
+            mixed[i] = v
+            let magnitude = abs(v)
+            if magnitude > peak { peak = magnitude }
+        }
+        let limit: Float = 32768 * 0.98
+        let scale: Float = peak > limit ? limit / peak : 1
+        for i in 0..<count {
+            out[dstStart + i] = Int16(max(-32768, min(32767, mixed[i] * scale)))
         }
         // 已经播出（或已经过期）的部分丢掉。
         let consumed = Int((to - alertCursor) * Int64(ch))
