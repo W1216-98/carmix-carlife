@@ -42,12 +42,12 @@ final class AudioQueueMic {
         var newQueue: AudioQueueRef?
         let selfPtr = Unmanaged.passUnretained(self).toOpaque()
         let status = AudioQueueNewInput(&format, { userData, _, inBuffer, _, _, _ in
-            guard let userData, let inBuffer else { return }
+            guard let userData else { return }
             let mic = Unmanaged<AudioQueueMic>.fromOpaque(userData).takeUnretainedValue()
             let byteSize = Int(inBuffer.pointee.mAudioDataByteSize)
-            guard byteSize >= 2, let data = inBuffer.pointee.mAudioData else { return }
+            guard byteSize >= 2 else { return }
             let samples = byteSize / 2
-            mic.onPCM?(data.assumingMemoryBound(to: Int16.self), samples)
+            mic.onPCM?(inBuffer.pointee.mAudioData.assumingMemoryBound(to: Int16.self), samples)
             // 归还缓冲，AudioQueue 会继续往里录。
             if let q = mic.queue { AudioQueueEnqueueBuffer(q, inBuffer, 0, nil) }
         }, selfPtr, nil, nil, 0, &newQueue)
