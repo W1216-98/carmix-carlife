@@ -709,11 +709,12 @@ private final class NativeMicrophone: NSObject, AVCaptureAudioDataOutputSampleBu
         #if os(iOS)
         // 录音期间音乐让出（用户要求），也把占着音频 I/O 的播放图停掉，
         // 否则下面 setActive(false) / setCategory 会被 iOS 拒。
-        BackgroundKeepAlive.standDownAllForCapture()
-        CarPlayAudio.standDownPlaybackForCapture(reason: "录音开始，音乐让出")
-        // v2.1.9（22:19 日志）：让出是异步停引擎，紧接着 setCategory 会撞 560557684('!act') ——
-        // 第一条语音每次就死在这。给引擎 150ms 真正松开 I/O。
-        Thread.sleep(forTimeInterval: 0.15)
+        // v2.2.0（23:00 日志）：不再让出音乐、不再等引擎松 I/O。
+        // 23:01:12 的证据：第 2 句采麦时正好撞上「后台保持切换 AVAudioEngine（第 3 次）／
+        // 后台投屏音轨已恢复（第 4 次）」，两条抢同一条音频 I/O，setCategory 必被拒；
+        // 音乐被打成 status=2 暂停 → 102 流没了音频 → iOS 自己 TEARDOWN 102 →
+        // 23:01:36 之后 1s 聚合归零、23:01:41 七条通道整体重连，就是用户说的「第三句断连接」。
+        // 现在采集只走 AVCapture，会话和音乐一概不动。
         do {
             try startMicCapture()
             onLog?(CWL("{1} 麦克风已启动：{2} Hz 单声道（采集栈=AVCapture）", [
@@ -729,57 +730,23 @@ private final class NativeMicrophone: NSObject, AVCaptureAudioDataOutputSampleBu
         #endif
     }
 
-    /// 用户给的顺序：先彻底停用 → 一次性配好 category+mode+options → 设采样率 → 激活 → AVCapture。
+    /// v2.2.0：语音采集不再碰 AVAudioSession 类别、不再激活会话、不再抢首选输入。
+    /// 依据（三条实测）：
+    /// ① 2.1.6 首条语音日志里 cat 还是 Playback，AVCapture 照样 running 成功 —— 说明
+    ///    AVCaptureSession 有自己的采集栈，根本不需要 playAndRecord；
+    /// ② 2.1.9 第 1 句切成功、第 2 句被后台保活音轨抢 I/O 后必失败；
+    /// ③ 每切一次类别，配件路由被拆一次，音乐变静音帧，102 流被 iOS TEARDOWN，整条链路重连。
+    /// 所以这里只做三件事：记下 dataPort、备好上行、起 AVCapture。
     private func startMicCapture() throws {
         #if os(iOS)
         let session = AVAudioSession.sharedInstance()
-        let options: AVAudioSession.CategoryOptions = [.defaultToSpeaker, .mixWithOthers, .allowBluetoothA2DP]
-        // v2.1.2（20:07 日志）：原来无条件先 setActive(false) 再配类别 —— 这一句就是音乐被打回
-        // iPhone 扬声器、录音结束后再也回不到配件路由的根因（整段日志全是「音频全是静音帧 ·
-        // 声音还留在手机上」）。类别已经是 playAndRecord 时只激活，绝不再拆会话。
-        if session.category != .playAndRecord {
-            // v2.1.9（22:19 日志）：第一条语音直接 560557684('!act')。这个错就是「会话没激活时改类别」。
-            // 上一条 AVCaptureSession 停掉时 iOS 把自己的会话反激活了，这里必须先叫醒再改类别。
-            if !session.isOtherAudioPlaying { try? session.setActive(true) }
-            do {
-                try session.setCategory(.playAndRecord, mode: .default, options: options)
-                onLog?(CWL("mic_category_set 直接切到 playAndRecord（不拆会话）"))
-            } catch {
-                onLog?(CWL("mic_category_retry 直接切被拒 {1}，退回停用后重配", [String(describing: error.localizedDescription)]))
-                try? session.setActive(false, options: .notifyOthersOnDeactivation)
-                Thread.sleep(forTimeInterval: 0.12)
-                try session.setCategory(.playAndRecord, mode: .default, options: options)
-                // v2.1.9：这里原来用 try 激活，一抛错整段采麦就废了（第一条语音无声）。
-                // 改成只记录，采集照样往下试 —— AVCaptureSession 自己会激活会话。
-                do { try session.setActive(true) } catch {
-                    onLog?(CWL("mic_category_activate_failed {1}（继续尝试采集）",
-                        [String(describing: error.localizedDescription)]))
-                }
-            }
-        }
-        // v2.1.8：首选输入必须在 setActive 之前钉住。2.1.6 是先激活再 setPreferredInput，
-        // 端口已经定型，日志里 ins 一直是 [CarPlay车载|CarAudio]，等于还是在用配件麦。
         if let port = session.availableInputs?.first(where: { $0.portType == .builtInMic }) {
-            do {
-                try session.setPreferredInput(port)
-                onLog?(CWL("mic_preferred_input 首选输入=内置麦 {1}（激活前）", [port.portName]))
-            } catch {
-                onLog?(CWL("mic_preferred_input_failed {1}", [String(describing: error.localizedDescription)]))
-            }
-        } else {
-            onLog?(CWL("mic_preferred_input_missing 可用输入里没有内置麦（inputs={1}）",
-                [String(describing: session.availableInputs?.map { $0.portType.rawValue } ?? [])]))
+            try? session.setPreferredInput(port)
         }
-        try session.setPreferredSampleRate(48000)
-        try session.setActive(true, options: [])
-        micModeActive = true
         NativeMicrophone.voiceCapturingNow = true
-        logSessionSnapshot(stage: "session_ready", error: nil)
-        CarLifeDiag.shared.sessionStage("session_ready", error: nil)
+        logSessionSnapshot(stage: "no_category_touch", error: nil)
+        CarLifeDiag.shared.sessionStage("no_category_touch", error: nil)
         try prepareUplink()
-        // 刚切完类别，配件输入路由要 200~400ms 才稳定；不等的话第一条语音必然
-        // 「采集会话没跑起来」（20:08:42 两条 attempt 都失败就是这么来的）。
-        Thread.sleep(forTimeInterval: 0.25)
         guard startAVCapture() else {
             throw NSError(domain: "CarMixMic", code: -1,
                           userInfo: [NSLocalizedDescriptionKey: "AVCapture 起不来（详见 mic_avcapture_failed）"])
@@ -1117,6 +1084,13 @@ private final class NativeMicrophone: NSObject, AVCaptureAudioDataOutputSampleBu
     /// 必须在 AVCaptureSession 真正拆完之后调用（captureQueue 上串行），否则必被 560557684 拒。
     private func restorePlaybackCategoryAfterCapture() {
         let session = AVAudioSession.sharedInstance()
+        // v2.2.0：采集全程不再改类别，这里绝大多数情况无事可做。
+        // 只有老版本残留的 playAndRecord 才需要退回 playback，否则不动会话（动一下就拆路由）。
+        guard session.category == .playAndRecord else {
+            onLog?(CWL("mic_stop_keep_category 类别一直是 {1}，收尾不动会话",
+                [session.category.rawValue]))
+            return
+        }
         // v2.1.8（21:29/21:30 日志两次 -50 paramErr）：先把采样率单独还原（失败不算错），
         // 再切类别；第一把带 A2DP 选项，被拒就去掉选项再试一把，避免整段收尾直接失败。
         // 同上：收尾切类别前先把会话叫醒，否则必是 560557684。
