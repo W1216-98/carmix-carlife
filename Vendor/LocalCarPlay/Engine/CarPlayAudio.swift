@@ -1249,9 +1249,17 @@ private final class NativeMicrophone: NSObject, AVCaptureAudioDataOutputSampleBu
         #endif
     }
 
+    func schedulePlaybackRestore() {
+        // v2.2.9：语音收尾不再退回 playAndRecord → playback，本函数保留只为兼容调用点，
+        // 实际不再做任何类别切换（常驻类别由热栈负责）。
+        onLog?(CWL("mic_stop_keep_category 收尾不动会话（会话级常驻类别）"))
+    }
+}
+
+/// v2.2.9（语音补丁 P0-4 新 a）：对外入口挂在 CarPlayAudio 上（ProbeModel 只认它），
+/// 实现放在 NativeMicrophone 的静态热栈里 —— 采集栈要跨 100 流复用，必须挂在静态上。
+extension CarPlayAudio {
     #if os(iOS)
-    /// v2.2.9（P0-4 新 a）：会话建立后就把音频会话与采集栈备好并挂起，整个投屏会话常驻。
-    /// 内部有 startRunning 的同步等待，所以放到后台队列，不卡主线程。
     static func armVoiceHotStack() {
         DispatchQueue.global(qos: .userInitiated).async { NativeMicrophone.armHotStack() }
     }
@@ -1264,12 +1272,6 @@ private final class NativeMicrophone: NSObject, AVCaptureAudioDataOutputSampleBu
     }
     static var voiceHotStackRunning: Bool { NativeMicrophone.hotStackRunning }
     #endif
-
-    func schedulePlaybackRestore() {
-        // v2.2.9：语音收尾不再退回 playAndRecord → playback，本函数保留只为兼容调用点，
-        // 实际不再做任何类别切换（常驻类别由热栈负责）。
-        onLog?(CWL("mic_stop_keep_category 收尾不动会话（会话级常驻类别）"))
-    }
 }
 
 /// One 20-ms mono voice packet. Uses Apple's codec, with no Ogg/container header.
