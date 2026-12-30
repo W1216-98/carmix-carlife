@@ -29,6 +29,11 @@ final class SameDeviceProbe {
     /// may only start sending once it has a route.
     private var routeRetryAttempts = 0
     private var routeSubscribed = false
+    /// v2.2.8（最终清单 P0-5 C2）：上一条路线更新的完整内容，同值不再落盘。
+    private var lastRouteUpdateLine = ""
+    private var routeUpdateDedupSkipped = 0
+    /// v2.2.8（最终清单 P0-5 C3）：0x5200 重试的同秒闸，1 秒内只允许一次。
+    private var lastRouteRetryAt: TimeInterval = 0
     /// Maneuver types seen this session, so one drive reveals which Apple types a navigation app
     /// actually sends and which fall outside the safe CarLife mapping.
     private var maneuverTypeCounts: [Int: Int] = [:]
@@ -293,7 +298,19 @@ final class SameDeviceProbe {
         if !route.unrecognised.isEmpty {
             parts.append("unknown=" + route.unrecognised.map { String(format: "0x%04X(%d)", $0.id, $0.length) }.joined(separator: ","))
         }
-        onLog?(CWL("路线更新 {1}", [parts.joined(separator: " ")]))
+        // v2.2.8（最终清单 P0-5 C2）：同值路线更新去抖。2.2.7 实测同一条
+        // 「state=1 toManeuver=88m remaining=2500m maneuvers=[0]」在 80 多秒里重复 89 次，
+        // navi_iap2_rx 几乎 1 秒 1 条，04:09:10 单秒还挤进 13 条订阅 + 8 条路线更新。
+        let line = parts.joined(separator: " ")
+        if line != lastRouteUpdateLine {
+            lastRouteUpdateLine = line
+            onLog?(CWL("路线更新 {1}", [line]))
+        } else {
+            routeUpdateDedupSkipped += 1
+            if routeUpdateDedupSkipped == 1 || routeUpdateDedupSkipped % 30 == 0 {
+                onLog?(CWL("路线更新_dedup skipped={1} 内容未变不重复落盘", [String(describing: routeUpdateDedupSkipped)]))
+            }
+        }
     }
 
     /// One line per maneuver, including the fields that decide whether a mapping is safe.
@@ -357,10 +374,17 @@ final class SameDeviceProbe {
         // v2.2.6（用户收口单 P0-3）：原来是 2/4/6/8/10 秒固定轮询，导航订阅要等到第 5 次
         // （日志里 02:36:31→02:36:39 才成功，冷启动白等 8 秒）。改成短退避 + 多次，
         // 前几次压到 300~500ms，只要一有路线消息就自然停下（下面的 guard 会拦）。
-        for delay in [0.3, 0.6, 1.0, 1.5, 2.0, 3.0, 4.5, 6.0] {
+        // v2.2.8（最终清单 P0-5 C3）：上一版 0.3/0.6/1.0 三条挤在同一秒里发（实测 04:09:54
+        // 同秒 3 次、04:10:00 同秒 3 次、整段 14 次最高重试 8），车机只会更乱。
+        // 收敛成 0.5 / 1.5 / 3.0 三步 + 同秒最多 1 次的硬闸，总次数 ≤3。
+        for delay in [0.5, 1.5, 3.0] {
             DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
                 guard let self, self.active, self.generation == run,
                       self.routeState.update == nil, self.routeState.cachedManeuverCount == 0 else { return }
+                let stamp = Date().timeIntervalSince1970
+                guard stamp - self.lastRouteRetryAt >= 0.9 else { return }
+                self.lastRouteRetryAt = stamp
+                guard self.routeRetryAttempts < 3 else { return }
                 self.routeRetryAttempts += 1
                 do {
                     try self.send(IAP2RouteGuidance.startUpdatesMessage())

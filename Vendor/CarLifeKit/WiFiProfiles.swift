@@ -10,6 +10,9 @@ struct CarLifeWiFiProfile: Codable, Equatable, Identifiable {
     /// 一打开 App 看到 iPhone 在哪个网里，就自动选中对应的预设并自动连 CarLife。
     var gateway: String?
     var localPrefix: String?
+    /// v2.2.8（最终清单 P0-2a）：这条网络下最后一次成功连上的车机 IP。
+    /// 冷启动 / auto_resume 先拿它发单目标探测，别一上来扫 253 个地址（2.2.7 实测首连等了 16 秒）。
+    var peer: String?
 }
 
 enum CarLifeWiFiProfileError: Error, LocalizedError {
@@ -63,6 +66,13 @@ final class CarLifeWiFiProfileStore {
         guard let index = profiles.firstIndex(where: { $0.id == id }) else { return }
         profiles[index].gateway = gateway
         profiles[index].localPrefix = prefix
+        persist()
+    }
+    /// v2.2.8（最终清单 P0-2a）：把这条网络下车机的 IP 记进档案，冷启动才有单目标可探。
+    func learnPeer(id: UUID, peer: String) {
+        guard let index = profiles.firstIndex(where: { $0.id == id }) else { return }
+        guard profiles[index].peer != peer else { return }
+        profiles[index].peer = peer
         persist()
     }
     /// 按网关 / IP 网段找对应预设；找不到返回 nil。

@@ -210,7 +210,9 @@ final class CarLifeServer: CarLifeSessionHost {
         }
         // Discovery is paused while the head unit is authenticated. Log the resume so a long
         // drive that dropped one channel shows the probes restarting rather than a dead UI.
-        if session == nil, wasAuthenticated {
+        // v2.2.8（最终清单 P0-1a）：回桌面保持推送（discoveryPaused=car_ui_hold）期间
+        // 连这条「发现恢复」也不再声明，否则日志和实际行为互相打架。
+        if session == nil, wasAuthenticated, !discoveryPaused {
             log("discovery_resumed reason=session_ended")
         }
         wasAuthenticated = session?.authenticated == true
@@ -225,6 +227,21 @@ final class CarLifeServer: CarLifeSessionHost {
     /// preference without destroying the seven listeners or pinning a stale gateway forever.
     func updateGateway(_ value: String?) {
         queue.async { [weak self] in self?.gateway = value }
+    }
+
+    /// v2.2.8（最终清单 P0-2a）：冷启动先给一个「上轮成功 peer」当单目标，
+    /// 有它就不用一上来扫 253 个地址（2.2.7 实测首连等了 16 秒）。
+    func primePreferredPeer(_ value: String?) {
+        queue.async { [weak self] in
+            guard let self, let value, !value.isEmpty else { return }
+            guard !Self.isLoopbackOrNonLAN(value) else {
+                self.log("peer_prime_rejected value=\(value) 不是局域网地址")
+                return
+            }
+            guard self.preferredProbePeer == nil else { return }
+            self.preferredProbePeer = value
+            self.log("peer_primed value=\(value) 冷启动先按单目标探测")
+        }
     }
 
     /// Keep fallback listeners open, but stop redundant LAN sweeps while EA owns the screen.
@@ -250,6 +267,14 @@ final class CarLifeServer: CarLifeSessionHost {
             }
             // v2.2.6：车机回桌面这一刻起，6 秒内不再 poke 探测（见 holdQuietUntil）。
             self.holdQuietUntil = Date().addingTimeInterval(6)
+            // v2.2.8（最终清单 P0-1a）：回桌面保持推送期间，连 2 秒一次的主动探测也一起停。
+            // 2.2.7 实测 04:09:03 车机 peer_closed → 04:09:05 发现重新打开 → 04:09:06 车机重连
+            // → 整套 7 通道握手 3 秒，车机侧就是那段「连接中」进度条。既然声明了「不重建」，
+            // 就不能一边把车机重新拉回来。listening 的 7 个端口一直开着，车机要连随时能连。
+            if !self.discoveryPaused {
+                self.discoveryPaused = true
+                self.log("discovery_paused reason=car_ui_hold 回桌面期间停探测，等用户点回或车机自己续会话")
+            }
             session.notifyBackgroundToCar(probeID: probeID)
         }
     }

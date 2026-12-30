@@ -499,6 +499,17 @@ final class LocalCarPlaySource: ObservableObject {
         if pipHost == nil {
             let host = PictureInPictureHost(layer: surface.pictureInPictureLayer)
             host.onLog = { [weak self] line in self?.onLog?(line) }
+            // v2.2.8（最终清单 P0-6b）：画中画连续起不来就别赖在后台。
+            // 实测 04:09:49 pip_failed → 04:09:53 last_exit=abnormal，进程被系统回收，
+            // 之后又走 auto_resume 再重连，白丢两次会话。这里主动收掉后台音轨，把生命周期交回去。
+            host.onGaveUp = { [weak self] failures in
+                guard let self else { return }
+                self.onLog?("pip_gave_up handling failures=\(failures)：停后台音轨，不再在后台硬撑")
+                self.backgroundTrackWanted = false
+                self.backgroundTrackRetry = 0
+                self.keepAlive.stop()
+                self.backgroundIsRunning = false
+            }
             pipHost = host
         }
         let ok = pipHost?.start() ?? false

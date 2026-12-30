@@ -14,9 +14,15 @@ final class PictureInPictureHost: NSObject, AVPictureInPictureControllerDelegate
     private let layer: AVSampleBufferDisplayLayer
     private var controller: AVPictureInPictureController?
     private var retryLeft = 8
-    private var restartLeft = 20
+    // v2.2.8（最终清单 P0-6b / P0-4d）：20 次重开是 2.2.7 实测 04:08:44「剩 19 次」的来源，
+    // 而每次 pip_failed 之后 4 秒进程就被系统回收（04:09:49 pip_failed → 04:09:53 last_exit=abnormal，
+    // 04:09:59 又一次）。后台拿不到画中画就不该硬撑，收紧到 4 次，并给业务侧一个放弃回调。
+    private var restartLeft = 4
+    private var consecutiveFailures = 0
     private var starting = false
     var onLog: ((String) -> Void)?
+    /// 画中画连续起不来时回调业务侧：停掉后台保活音轨、别再让进程等在后台被回收。
+    var onGaveUp: ((_ failures: Int) -> Void)?
 
     var isActive: Bool { controller?.isPictureInPictureActive == true }
 
@@ -88,13 +94,23 @@ final class PictureInPictureHost: NSObject, AVPictureInPictureControllerDelegate
 
     func pictureInPictureControllerDidStartPictureInPicture(_ controller: AVPictureInPictureController) {
         starting = false
+        consecutiveFailures = 0
+        restartLeft = 4
         onLog?("pip_did_start 画中画已开：后台继续渲染，会话/推送不中断")
     }
 
     func pictureInPictureController(_ controller: AVPictureInPictureController,
                                     failedToStartPictureInPictureWithError error: Error) {
         starting = false
-        onLog?("pip_failed 画中画启动失败：\(error.localizedDescription)")
+        consecutiveFailures += 1
+        onLog?("pip_failed 画中画启动失败：\(error.localizedDescription) consecutive=\(consecutiveFailures)")
+        // v2.2.8（最终清单 P0-6b）：连着两次起不来就别再在后台耗着了，
+        // 否则系统会直接回收进程（实测 pip_failed 后 4 秒就 last_exit=abnormal）。
+        if consecutiveFailures >= 2 {
+            restartLeft = 0
+            onLog?("pip_gave_up 连续 \(consecutiveFailures) 次起不来，停止重开，交给业务侧释放后台")
+            onGaveUp?(consecutiveFailures)
+        }
     }
 
     func pictureInPictureControllerDidStopPictureInPicture(_ controller: AVPictureInPictureController) {

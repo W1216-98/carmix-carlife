@@ -143,6 +143,8 @@ final class ProbeModel: NSObject, ObservableObject {
     private var lastForwardedTurn: CarLifeNextTurnInfo?
     /// v2.2.6：同一机动被去重跳过的次数，用来验收「同一机动 enqueue ≤2 次」。
     private var naviDedupSkipped = 0
+    /// v2.2.8（最终清单 P0-5 C1）：同一机动已发次数，决定 8s/20s/60s 退避与第 4 次起只按 remain 变化重发。
+    private var naviManeuverSends: [String: Int] = [:]
     private var lastNavigationDiagnostic = ""
     /// A transport that is stopped and started again within a couple of seconds never gives the
     /// head unit a window to finish a handshake, so mode changes are rate limited.
@@ -993,6 +995,15 @@ final class ProbeModel: NSObject, ObservableObject {
         return parts.prefix(3).joined(separator: ".")
     }
     /// 用「当前网关 + 本机网段」认网络，自动选中对应预设；选中后自动投屏那套逻辑接管。
+    /// v2.2.8（最终清单 P0-2a）：当前选中档案里记着的车机 IP（这条网络下上次连上过的）。
+    private var savedWiFiPeer: String? {
+        let profiles = wifiStore.profiles
+        if let id = selectedWiFiProfileID,
+           let profile = profiles.first(where: { $0.id == id }),
+           let peer = profile.peer, !peer.isEmpty { return peer }
+        return profiles.compactMap(\.peer).first { !$0.isEmpty }
+    }
+
     /// v2.2.7（用户修正单 P0-3）：网关暂缺时用已存档案的 gateway 推导，
     /// 目标池才有网段可扫；不许在网关缺失时退化成回环。
     private var effectiveGatewayAddress: String {
@@ -1050,6 +1061,12 @@ final class ProbeModel: NSObject, ObservableObject {
         let gateway = gatewayAddress.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !gateway.isEmpty else { return }
         wifiStore.learnNetwork(id: id, gateway: gateway, prefix: localPrefix)
+        // v2.2.8（最终清单 P0-2a）：这台车机的 IP 也记进档案。冷启动时 lastPeer 可能被清过，
+        // 档案里的 peer 还在，就能一发单目标探测直接戳到车机。
+        if let known = status.peer, !known.isEmpty {
+            wifiStore.learnPeer(id: id, peer: known)
+            log("wifi_profile_peer saved ssid=\(hotspotSSID) peer=\(known)")
+        }
         wifiProfiles = wifiStore.profiles
         log("wifi_profile_fingerprint saved ssid=\(hotspotSSID) gateway=\(gateway) prefix=\(localPrefix)")
     }
@@ -1213,6 +1230,10 @@ final class ProbeModel: NSObject, ObservableObject {
                 let server = try CarLifeServer(config: config)
                 server.delegate = listenerObserver
                 self.server = server
+                // v2.2.8（最终清单 P0-2a）：先把上轮车机 IP（持久化 lastPeer / 档案 peer）
+                // 塞进去当单目标，第一轮探测就打车机，别从 253 个地址里排队找。
+                server.primePreferredPeer(UserDefaults.standard.string(forKey: "carmix.lastPeer")
+                                            ?? savedWiFiPeer)
                 if audioRoute.usesCarLifeAudio {
                     carPlay.audioBridge.setSink { [weak server] lane, bytes, stamp in
                         server?.sendPCM(lane, data: bytes, timestamp: stamp)
@@ -1570,6 +1591,7 @@ final class ProbeModel: NSObject, ObservableObject {
             firstMediaAt = 0
             // 新会话：自动续播配额重置（整段播放键收敛到会话级 ≤2 次）。
             autoPlaySentThisSession = 0
+            effectivePlayTriggers = 0
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
                 self?.tryAutoPlayMusic(reason: "session_negotiated")
             }
@@ -1655,8 +1677,10 @@ final class ProbeModel: NSObject, ObservableObject {
                         // startEncoding / requestKeyFrame 三连，属于重复发送 —— startEncoding 会命中
                         // carplay_encode_reused 复用分支，只再顶一个缓存帧，持续推流没重启。
                         // 全部删掉，新关键帧交给编码器自己出；块外原本就有 requestKeyFrame。
-                    } else if let idr = cachedIDR, cachedIDRKey == activeEncodeKey,
-                       cachedIDREpoch == videoEpoch {
+                    } else if let idr = cachedIDR, cachedIDRKey == activeEncodeKey {
+                        // v2.2.8（最终清单 P0-6a）：只要编码尺寸参数一致（1920x720@30），
+                        // 上一 epoch 的缓存帧照样能顶这一帧。2.2.7 实测 car_ui_instant_idr_stale ×4
+                        // 全是被 epoch 递进判掉的，判掉就得等编码器现出新 IDR → 黑屏 1~2 秒。
                         idrRetriesThisSession += 1
                         send(idr, true)
                         // v2.2.4（用户最终修改单 P0-2）：补发走 send(idr,true)，不经过编码器回调的
@@ -1664,7 +1688,7 @@ final class ProbeModel: NSObject, ObservableObject {
                         // 这里显式记一次「本会话已有帧送出去」，配合 2.2.3 接通的 serverDidSendVideo，
                         // 判据才是真的「还没送达过任何帧」。
                         framesThisSession += 1
-                        log("car_ui_instant_idr_retry 车机请求画面：补发缓存关键帧 bytes=\(idr.count) epoch=\(videoEpoch) 第\(idrRetriesThisSession)次")
+                        log("car_ui_instant_idr_retry 车机请求画面：补发缓存关键帧 bytes=\(idr.count) epoch=\(videoEpoch) cachedEpoch=\(cachedIDREpoch) 第\(idrRetriesThisSession)次")
                     } else {
                         cachedIDR = nil
                         idrRetriesThisSession = 0
@@ -2096,8 +2120,18 @@ final class ProbeModel: NSObject, ObservableObject {
             return
         }
         if autoPlaySentThisSession >= 2 {
-            log("play_auto_trigger suppressed reason=quota source=\(reason) sent=\(autoPlaySentThisSession)")
-            return
+            // v2.2.8（最终清单 P0-3a）：配额只按「有效触发」算。2.2.7 实测 04:07:10 与 04:07:12
+            // 两次 session_negotiated 发键时 102 流还没建（SETUP 102 在 04:07:36），
+            // 两次必然打空却把配额吃满 → 之后 health_silence / first_media_audio 全被
+            // suppressed reason=quota 挡了 5 次，音乐拖到 04:07:37 才出。
+            // 现在：还没拿到过真实音频包 / 手机会话还没进 play 状态，就不占配额。
+            let effective = effectivePlayTriggers >= 2
+            if effective {
+                log("play_auto_trigger suppressed reason=quota source=\(reason) effective=\(effectivePlayTriggers) attempts=\(autoPlaySentThisSession)")
+                return
+            }
+            log("play_auto_trigger quota_relaxed source=\(reason) attempts=\(autoPlaySentThisSession) effective=\(effectivePlayTriggers) 前面几次没换来播放状态，不算有效触发")
+            autoPlaySentThisSession = min(autoPlaySentThisSession, 1)
         }
         if lastNowPlayingStatus == 1 {
             log("play_auto_trigger suppressed reason=playing source=\(reason) status=1 elapsed_ms=\(lastNowPlayingElapsedMS)")
@@ -2111,7 +2145,16 @@ final class ProbeModel: NSObject, ObservableObject {
         log("play_auto_trigger hit source=\(reason) status=\(lastNowPlayingStatus) elapsed_ms=\(lastNowPlayingElapsedMS) count=\(autoPlaySentThisSession)")
         // 一次播放键偶尔会被 iOS 自己吞掉（打开过麦克风时会），1.2 秒后确认没在播就补一次，只补一次。
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
-            guard let self, self.isRunning, self.autoPlaySentThisSession < 2 else { return }
+            guard let self else { return }
+            // v2.2.8（最终清单 P0-3a）：这一键换来了 status=1 才算「有效触发」，否则配额退回去，
+            // 别让空打把整段会话的补播额度耗光。
+            if self.lastNowPlayingStatus == 1 {
+                self.effectivePlayTriggers += 1
+                self.log("play_auto_trigger effective source=\(reason) effective=\(self.effectivePlayTriggers)")
+            } else {
+                self.log("play_auto_trigger ineffective source=\(reason) status=\(self.lastNowPlayingStatus) 不计入配额")
+            }
+            guard self.isRunning, self.autoPlaySentThisSession < 2 else { return }
             guard self.lastNowPlayingStatus != 1, !CarPlayAudio.voiceCapturingNow else { return }
             self.autoPlaySentThisSession += 1
             self.lastAutoPlayAt = ProcessInfo.processInfo.systemUptime
@@ -2342,12 +2385,21 @@ final class ProbeModel: NSObject, ObservableObject {
         if let last = lastForwardedTurn, info.action == .update, last.action != .hide {
             let sameManeuver = last.turn.code == info.turn.code && last.roadName == info.roadName
             let remainDelta = abs(last.remainDistance - info.remainDistance)
-            if sameManeuver, remainDelta < 50, now() - lastNavigationSentAt < 8 {
-                naviDedupSkipped += 1
-                if naviDedupSkipped == 1 || naviDedupSkipped % 20 == 0 {
-                    log("navi_dedup_skip road=\(info.roadName) turn=\(info.turn.code) remain=\(info.remainDistance)m delta=\(remainDelta) skipped=\(naviDedupSkipped)")
+            if sameManeuver, remainDelta < 50 {
+                // v2.2.8（最终清单 P0-5 C1）：原来是固定 8 秒无限兜底，2.2.7 实测同一个
+                // 「进入 兴燕街 88m」被 navi_forwarded 发了 11 次、严格 8 秒一轮，而车机
+                // 13 条 enqueue 全是 peer_acceptance=unconfirmed —— 白占带宽也没有收益。
+                // 现在按同机动已发次数退避：8s → 20s → 60s，第 4 次起只在 remain 真变了才发。
+                let key = "\(info.turn.code)|\(info.roadName)"
+                let times = naviManeuverSends[key] ?? 0
+                let window: Double = times <= 1 ? 8 : (times == 2 ? 20 : 60)
+                if now() - lastNavigationSentAt < window || times >= 4 {
+                    naviDedupSkipped += 1
+                    if naviDedupSkipped == 1 || naviDedupSkipped % 20 == 0 {
+                        log("navi_dedup_skip road=\(info.roadName) turn=\(info.turn.code) remain=\(info.remainDistance)m delta=\(remainDelta) times=\(times) window=\(Int(window))s skipped=\(naviDedupSkipped)")
+                    }
+                    return
                 }
-                return
             }
         }
         guard info != lastForwardedTurn || now() - lastNavigationSentAt >= 2 else { return }
@@ -2356,7 +2408,8 @@ final class ProbeModel: NSObject, ObservableObject {
 
     @discardableResult
     private func sendNavigation(_ info: CarLifeNextTurnInfo) -> Bool {
-        if navigationFocusNudge, info.action == .show, lastForwardedTurn == nil {
+        // v2.2.8（最终清单 P0-5 C4）：transport=none 时不做 nudge（2.2.7 实测 sent=false ×16 次空试）。
+        if navigationFocusNudge, info.action == .show, lastForwardedTurn == nil, videoTransport != nil {
             let nudged: Bool
             switch videoTransport {
             case .wired: nudged = wired?.nudgeNavigationFocus() ?? false
@@ -2391,6 +2444,8 @@ final class ProbeModel: NSObject, ObservableObject {
         lastForwardedTurn = info
         lastNavigationSentAt = now()
         navigationForwarded += 1
+        let mk = "\(info.turn.code)|\(info.roadName)"
+        naviManeuverSends[mk] = (naviManeuverSends[mk] ?? 0) + 1
         log("navi_forwarded action=\(info.action.rawValue) turn=\(info.turn.code) road=\(info.roadName) remain=\(info.remainDistance)m total=\(info.totalDistance)m count=\(navigationForwarded)")
         return true
     }
@@ -2471,7 +2526,10 @@ final class ProbeModel: NSObject, ObservableObject {
     /// 02:33:32 那次是在会话关闭前 0 秒发的，等于发进了一个已经死掉的管道，还是黑屏。
     private var videoSend: ((Data, Bool) -> Void)?
     private var framesThisSession = 0
-    private var lastIDRRetryAt: Double = 0
+    // v2.2.8（最终清单 P0-6c）：初值必须是真实时刻。原来是 0，
+    // 于是首帧判据里 (now - lastIDRRetryAt) 直接等于开机秒数，
+    // 打出来的 lastIdrAgeMs=435048443 这种非法值。
+    private var lastIDRRetryAt: Double = ProcessInfo.processInfo.systemUptime
     /// v2.2.6（用户收口单 P0-1）：缓存关键帧的真实写入时刻。
     /// 旧口径 cachedAgeMs 用 lastIDRRetryAt 算，而它只在请求关键帧时更新，
     /// 所以日志里 79~157 秒这种数不能代表缓存新鲜度，用它判断只会误导。
@@ -2486,6 +2544,9 @@ final class ProbeModel: NSObject, ObservableObject {
     private var lastNowPlayingStatus = -1
     private var lastNowPlayingElapsedMS = 0
     private var autoPlaySentThisSession = 0
+    /// v2.2.8（最终清单 P0-3a）：真正把手机拉回播放的触发次数（1.2 秒后 status=1 才算）。
+    /// 配额按这个算，空打不占额度。
+    private var effectivePlayTriggers = 0
     private var lastAutoPlayAt: Double = 0
     /// v2.2.6：102 首个真实音频包到达的时刻，用来打 gapFromSetup / 自动续播耗时。
     private var firstMediaAt: Double = 0
