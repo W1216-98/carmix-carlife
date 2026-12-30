@@ -751,7 +751,10 @@ private final class NativeMicrophone: NSObject, AVCaptureAudioDataOutputSampleBu
 
     private func startAVCapture() -> Bool {
         #if os(iOS)
-        if let session = avSession, session.isRunning, avOutput != nil { return true }
+        // v2.1.1：19:48 日志的三条语音里只有第二条成，差别就在「起之前先把上一套采集栈彻底拆掉」。
+        // 第一条直接起 → `mic_avcapture_failed 采集会话没跑起来`；第二条前面刚好有一次 stop → 成。
+        // 所以这里每次都先拆干净，再起。
+        teardownAVCapture()
         guard AVCaptureDevice.default(for: .audio) != nil else {
             onLog?(CWL("mic_avcapture_no_device 拿不到麦克风设备"))
             return false
@@ -765,6 +768,23 @@ private final class NativeMicrophone: NSObject, AVCaptureAudioDataOutputSampleBu
             onLog?(CWL("mic_avcapture_permission_denied"))
             return false
         }
+        // 一次干净重建仍失败时再来一次（AVCapture 首次 startRunning 偶发不跑起来，DiPlay 也是这么兜的）。
+        for attempt in 1...2 {
+            if attempt > 1 {
+                teardownAVCapture()
+                Thread.sleep(forTimeInterval: 0.15)
+            }
+            if let built = buildAVCapture(attempt: attempt) { return built }
+        }
+        return false
+        #else
+        return false
+        #endif
+    }
+
+    /// 建一套全新的 AVCapture 采集（只在 captureQueue 上调用）。
+    private func buildAVCapture(attempt: Int) -> Bool? {
+        #if os(iOS)
         let session = AVCaptureSession()
         var committed = false
         session.beginConfiguration()
@@ -775,31 +795,62 @@ private final class NativeMicrophone: NSObject, AVCaptureAudioDataOutputSampleBu
             guard session.canAddInput(input) else { throw ProtocolError.malformed("采集输入被拒") }
             session.addInput(input)
             let output = AVCaptureAudioDataOutput()
-            // 不能设 audioSettings：那是 macOS 才有的接口，iOS 上直接编译报
-            // 「'audioSettings' is unavailable in iOS」。iOS 给的是设备原生格式，
-            // 统一交给 send() 里的 AVAudioConverter 转成 48k 单声道，多一次重采样但稳。
+            // 不能设 audioSettings：那是 macOS 才有的接口。iOS 给的是设备原生格式，
+            // 统一交给 send() 里的 AVAudioConverter 转成 48k 单声道。
             output.setSampleBufferDelegate(self, queue: micQueue)
             guard session.canAddOutput(output) else { throw ProtocolError.malformed("采集输出被拒") }
             session.addOutput(output)
             session.commitConfiguration(); committed = true
             session.startRunning()
-            guard session.isRunning else { throw ProtocolError.malformed("采集会话没跑起来") }
+            // startRunning 是异步生效的：刚调用完 isRunning 常常还是 false，
+            // 原来这里立刻判断就判死（第一条语音就是这么失败的）。轮询等它真跑起来。
+            var waited = 0
+            while !session.isRunning && waited < 1500 {
+                Thread.sleep(forTimeInterval: 0.05); waited += 50
+            }
+            guard session.isRunning else {
+                if !committed { session.commitConfiguration() }
+                session.stopRunning()
+                throw ProtocolError.malformed("采集会话没跑起来")
+            }
             avSession = session
             avOutput = output
             let dev = session.inputs.compactMap { ($0 as? AVCaptureDeviceInput)?.device.localizedName }.first ?? "-"
-            onLog?(CWL("mic_avcapture_running device={1} format=48k/1ch/16bit", [dev]))
+            onLog?(CWL("mic_avcapture_running device={1} attempt={2} waited={3}ms format=48k/1ch/16bit", [
+                dev, String(attempt), String(waited)]))
             return true
         } catch {
-            // 只有还没 commit 过才能再 commit，否则 AVCapture 会抛异常直接崩。
             if !committed { session.commitConfiguration() }
             if session.isRunning { session.stopRunning() }
-            onLog?(CWL("mic_avcapture_failed {1}，回落 AVAudioEngine 采集", [String(describing: error.localizedDescription)]))
-            return false
+            onLog?(CWL("mic_avcapture_failed attempt={1} {2}", [
+                String(attempt), String(describing: error.localizedDescription)]))
+            return nil
         }
         #else
-        return false
+        return nil
         #endif
     }
+
+    /// 拆掉当前采集栈。AVCapture 的 start/stop 必须在同一条串行队列上，否则会直接抛
+    /// NSInternalInconsistencyException 崩掉 —— 19:49:42 那条 `last_exit=abnormal` 就是
+    /// 第三条语音时主线程 stop、采集团队 start 撞在一起造成的。
+    private func teardownAVCapture() {
+        #if os(iOS)
+        guard let session = avSession else {
+            if let output = avOutput { output.setSampleBufferDelegate(nil, queue: nil); avOutput = nil }
+            return
+        }
+        if let output = avOutput { output.setSampleBufferDelegate(nil, queue: nil); avOutput = nil }
+        if session.isRunning { session.stopRunning() }
+        session.beginConfiguration()
+        for input in session.inputs { session.removeInput(input) }
+        for output in session.outputs { session.removeOutput(output) }
+        session.commitConfiguration()
+        avSession = nil
+        onLog?(CWL("mic_avcapture_stopped 仅停采集栈，音频会话与音乐未动"))
+        #endif
+    }
+
     /// 上行准备：Opus 编码器 + UDP 起连接。两条采集路径共用。
     private func prepareUplink() throws {
         if format.isOpus, opusEncoder == nil { opusEncoder = try NativeOpusEncoder(rate: rate) }
@@ -943,14 +994,8 @@ private final class NativeMicrophone: NSObject, AVCaptureAudioDataOutputSampleBu
         guard active else { return }; active = false
         // v2.0.5r19：采集路径收尾。AVCapture 只停自己的会话，不动 AVAudioSession，
         // 音乐该继续继续（以前一停麦就切类别，音乐必断）。
-        if let avOutput { avOutput.setSampleBufferDelegate(nil, queue: nil); self.avOutput = nil }
-        if let session = avSession {
-            session.stopRunning()
-            for input in session.inputs { session.removeInput(input) }
-            for output in session.outputs { session.removeOutput(output) }
-            avSession = nil
-            onLog?(CWL("mic_avcapture_stopped 仅停采集栈，音频会话与音乐未动"))
-        }
+        // v2.1.1：AVCapture 的拆栈必须回到起它的那条串行队列上，不能在主线程 stop。
+        if avSession != nil || avOutput != nil { captureQueue.async { [weak self] in self?.teardownAVCapture() } }
         micModeActive = false
         if installedTap { engine.inputNode.removeTap(onBus: 0); installedTap = false }
         engine.stop(); connection.cancel(); converter = nil; pending.removeAll()
