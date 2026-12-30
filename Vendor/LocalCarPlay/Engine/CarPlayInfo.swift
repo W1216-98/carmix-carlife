@@ -85,6 +85,10 @@ enum CarPlayInfo {
                 (100, "media", 0x8800, 0),
                 (100, "alert", 0x40008800, 0),
                 (100, "telephony", 0x70000150, 0x70000150),
+                // v2.0.5r27（2026-12-30 用户实测 build113）：只去掉 speechRecognition 的输入，
+                // 声音又整条跑回 iPhone 扬声器 —— 说明 iOS 只要看到语音识别这条没有输入能力，
+                // 就判定整个配件音频不完整，连 102 音乐流都不建。这里撤回，输入声明一条都不能少。
+                // 微信语音改由下面 AudioQueue 采集真送麦（不再依赖 AVAudioEngine）。
                 // v2.0.3r7（2026-12-29 对齐 CarMode）：语音识别这条必须是 0x20000000
                 // = Opus 24000 单声道。参考 App 同场景日志：
                 // 「Requested media stream 100, audio format 536870912」→
@@ -92,11 +96,7 @@ enum CarPlayInfo {
                 // 麦克风也是「Opus microphone started: 24000 Hz mono」。
                 // 我们原来声明 48k，iOS 送来的 100 也是 48k，上行帧和 iOS 为语音识别
                 // 选定的格式不一致 —— 这是「mic_udp 有包、对方却听不到」的直接原因。
-                // v2.0.5r26（用户 2026-12-30 拍板：微信语音让 iOS 用 iPhone 自己录）：
-                // 只把这一档的「输入」拿掉，输出照旧。iOS 不再把麦克风交给我们供，
-                // 微信发语音就用 iPhone 自己录，和正常用手机一样；音乐/导航那几档的输入声明不动，
-                // 不会重演 r16「音频格式 无」把全部声音赶回 iPhone 的老问题。
-                (100, "speechRecognition", 0x20000000, 0),
+                (100, "speechRecognition", 0x20000000, 0x20000000),
                 (101, "default", 0x40008800, 0),
                 // 只给 48000 的 AAC-LC：CarLife 的 PCM 通道本来就是 48k，
                 // 原来 0xc00000 让 iOS 选了 44100，每包都要 44.1→48 手写插值，

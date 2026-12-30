@@ -627,6 +627,8 @@ private final class NativeMicrophone: NSObject, AVCaptureAudioDataOutputSampleBu
     /// 每次发语音必报 2003329396('what') 起不来（20:49、23:19 日志里各五次）。
     /// AVCaptureSession 走摄像头/麦克风的采集栈，不需要把会话切成 playAndRecord、
     /// 也不需要停音乐，录音和 CarPlay 播放互不抢 I/O。
+    /// v2.0.5r27：AudioQueue 采集（AVAudioEngine 永远 2003329396，换底层栈）。
+    private var aqMic: AudioQueueMic?
     private var avSession: AVCaptureSession?
     private var avOutput: AVCaptureAudioDataOutput?
     private let micQueue = DispatchQueue(label: "carmix.mic.avcapture")
@@ -841,6 +843,25 @@ private final class NativeMicrophone: NSObject, AVCaptureAudioDataOutputSampleBu
             #endif
             if format.isOpus { opusEncoder = try NativeOpusEncoder(rate: rate) }
             connection.start(queue: .main)
+            // v2.0.5r27（2026-12-30 13:58 日志）：categoryOK 之后 AVAudioEngine 仍然五次
+            // 2003329396、一次 -10868，measurement 模式也没起来 —— 这台机器上 AVAudioEngine
+            // 的采集图根本建不起来。改走 AudioQueue（底层输入栈，不吃 AVAudioEngine 的图）。
+            if categoryOK {
+                let mic = AudioQueueMic(sampleRate: 48000)
+                mic.onLog = { [weak self] line in self?.onLog?(line) }
+                mic.onPCM = { [weak self] pointer, count in self?.feedInt16(pointer, count: count) }
+                do {
+                    try mic.start()
+                    self.aqMic = mic
+                    onLog?(CWL("mic_route_audioqueue 改走 AudioQueue 采麦（{1} Hz 单声道，不吃 AVAudioEngine）", [
+                        String(describing: format.name)]))
+                    onLog?(CWL("{1} 麦克风已启动：{2} Hz 单声道（采集栈=AudioQueue）", [
+                        String(describing: format.name), String(describing: rate)]))
+                    return
+                } catch {
+                    onLog?(CWL("mic_aq_failed {1}，回落 AVAudioEngine", [String(describing: error.localizedDescription)]))
+                }
+            }
             let slots = self.slots
             // 关键：tap 的格式交给系统自己定（format: nil），转换器等第一次拿到真实 buffer 再建。
             // 之前在这里直接用 inputNode.outputFormat 建 converter，会话刚从 Playback 切到
@@ -1107,6 +1128,22 @@ private final class NativeMicrophone: NSObject, AVCaptureAudioDataOutputSampleBu
             if failures <= 3 { onLog?(CWL("麦克风转换失败：{1}", [String(describing: error.localizedDescription)])) }
         }
     }
+    /// AudioQueue 送来的是 48k / 单声道 / 16bit 原始 PCM，包成 AVAudioPCMBuffer 走同一条
+    /// 转换 + Opus 打包 + UDP 上行链路。
+    private func feedInt16(_ pointer: UnsafePointer<Int16>, count: Int) {
+        guard count > 0,
+              let format = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 48000,
+                                         channels: 1, interleaved: true),
+              let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(count)),
+              let channel = buffer.int16ChannelData?[0] else { return }
+        buffer.frameLength = AVAudioFrameCount(count)
+        channel.update(from: pointer, count: count)
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.active else { return }
+            self.send(buffer)
+        }
+    }
+
     private func trackSilence(_ buffer: AVAudioPCMBuffer) {
         guard let channel = buffer.floatChannelData?[0] else { return }
         let frames = Int(buffer.frameLength)
@@ -1134,6 +1171,7 @@ private final class NativeMicrophone: NSObject, AVCaptureAudioDataOutputSampleBu
             avSession = nil
             onLog?(CWL("mic_avcapture_stopped 仅停采集栈，音频会话与音乐未动"))
         }
+        aqMic?.stop(); aqMic = nil
         if installedTap { engine.inputNode.removeTap(onBus: 0); installedTap = false }
         engine.stop(); connection.cancel(); converter = nil; pending.removeAll()
         #if os(iOS)
