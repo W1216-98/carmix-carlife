@@ -55,6 +55,11 @@ final class CarLifeServer: CarLifeSessionHost {
     /// v2.2.4（用户修改单 P2）：上次握过手的车机地址。掉线后先只探它一个，
     /// 不要把 253 个地址从头扫一遍（20:04 日志里 peer_closed 后就扫了一整轮）。
     private var preferredProbePeer: String?
+    /// v2.2.5（用户 01:48 日志 P2）：把上次握过手的车机地址持久化。
+    /// 冷启动 auto_resume_last_session 时直接只探这一个，不再从 192.168.1.1 扫 253 个地址
+    /// （02:02:26 那次冷启动又扫了 attempted=32/253）。pair-setup 是 iPhone 侧发起的，跳不了；
+    /// 能省的是这一整轮无效探测。
+    private let persistentPeerKey = "carmix.lastPeer"
     private var wasAuthenticated = false
     private var externalAccessoryActive = false
     private let videoGate = CarLifeVideoGate()
@@ -136,9 +141,12 @@ final class CarLifeServer: CarLifeSessionHost {
     private func sendProbe() {
         guard running, !externalAccessoryActive, !discoveryPaused, let prober else { return }
         let own = CarLifeDiscovery.interfaceAddresses().map(\.address)
-        if session?.authenticated != true {
+        // v2.2.5：车机一有会话就停探测（原来要等 authenticated，中间那几百毫秒还在扫 253 个地址）。
+        if session == nil, peer == nil {
             // The build has no multicast entitlement. Do not send broadcasts or probe twice.
-            discoveryPlan.update(explicit: preferredProbePeer ?? config.targetAddress,
+            discoveryPlan.update(explicit: preferredProbePeer
+                                 ?? UserDefaults.standard.string(forKey: persistentPeerKey)
+                                 ?? config.targetAddress,
                                  gateway: gateway, own: own,
                                  networks: CarLifeDiscovery.attachedNetworkProvider())
             let targets = discoveryPlan.nextBatch()
@@ -347,7 +355,11 @@ final class CarLifeServer: CarLifeSessionHost {
                 guard self.running, self.runID == run, self.session === selected,
                       selected.owns(transport) else { return }
                 selected.close(cause: cause)
-                if let known = self.peer { self.preferredProbePeer = known }
+                if let known = self.peer {
+                    self.preferredProbePeer = known
+                    // v2.2.5：同时落盘，冷启动才有单目标可探。
+                    UserDefaults.standard.set(known, forKey: self.persistentPeerKey)
+                }
                 self.session = nil
                 self.peer = nil
                 // A head unit that dropped one channel keeps probing and reconnecting by

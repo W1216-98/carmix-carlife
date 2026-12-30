@@ -45,6 +45,10 @@ final class CarPlayMediaSession {
     private(set) var videoSourceID: UUID?
     private(set) var videoSourceActive = false
     var onLog: ((String) -> Void)?
+    /// v2.2.5（用户 01:48 日志 P0-a）：102 TEARDOWN 的 hold 上限令牌。
+    /// 每次 102 被拆就 +1，并排一个 2.5 秒定时；期间重新 SETUP 102 会再 +1 把旧定时作废。
+    /// 只做观测与状态收敛，不重建、不停画面。
+    private var holdToken = 0
     /// v2.0.3r7：先放音、后开麦的间隔（对齐 CarMode 的 1.7 秒）。
     /// v2.0.5r11：取消 1.5 秒延迟。iOS 的 100 流只活 1~2 秒，延迟等于整句都错过。
     static var voiceUplinkDelay: TimeInterval = 0
@@ -85,6 +89,8 @@ final class CarPlayMediaSession {
                 onLog?(CWL("已请求媒体流 {1}，音频格式 {2}", [String(describing: type), String(describing: (stream["audioFormat"] as? NSNumber)?.stringValue ?? CWL("无"))]))
                 CarLifeDiag.shared.stream102Setup(streamType: type.intValue,
                     format: (stream["audioFormat"] as? NSNumber)?.stringValue ?? "none")
+                // v2.2.5：102 回来了，作废刚才排的 hold 超时。
+                if type.intValue == 102 { holdToken &+= 1 }
                 if [100, 101, 102].contains(type.intValue), audioEnabled {
                     guard eventListener != nil, let connectionID = stream["streamConnectionID"] as? NSNumber,
                           let bits = stream["audioFormat"] as? NSNumber else { throw ProtocolError.malformed(CWL("音频 SETUP 字段")) }
@@ -425,6 +431,15 @@ final class CarPlayMediaSession {
             }
         }
         CarLifeDiag.shared.stream102Teardown(types: types)
+        // v2.2.5：102 被拆后最多等 2.5 秒；超时只落一条日志（画面继续用缓存帧），不重建链路。
+        if types.contains(102) {
+            holdToken &+= 1
+            let token = holdToken
+            queue.asyncAfter(deadline: .now() + 2.5) { [weak self] in
+                guard let self, self.holdToken == token else { return }
+                self.onLog?("teardown_hold_timeout 2.5 秒内没等到 102 重新 SETUP，画面继续用缓存帧，不重建链路")
+            }
+        }
         onLog?(CWL("carplay_teardown_hold 收到 TEARDOWN types={1}：画面保留，等 iPhone 重新 SETUP 复用解码器", [String(describing: types)]))
         return false
     }

@@ -87,6 +87,9 @@ final class CarLifeSession {
     private var frameHeight = 0
     private var lastSent: Int64
     private var sent: Int64 = 0
+    /// v2.2.5（用户 01:48 日志补充单）：点回 CarLife 的耗时观测点，98313 到达时打点，
+    /// 首帧真正送达车机时落一条 `car_ui_reenter_first_frame ms=`。
+    private var reenterMarkAt: Int64?
     private let createdAt: Int64
     /// Three refused keepalives in a row mean the head unit is gone, so a link that only looks
     /// alive is closed instead of waiting for the kernel's default two-hour probe.
@@ -328,6 +331,7 @@ final class CarLifeSession {
                 lastKeyframeRequestAt = clock()
                 host?.sessionRequestsKeyframe()
                 if reentered {
+                    reenterMarkAt = clock()
                     diagnostic("car_reentered_video 车机点回 CarLife，重播编码信息并强制关键帧")
                     host?.sessionDidResumeVideo()
                 }
@@ -945,9 +949,20 @@ final class CarLifeSession {
         }
         if accessorySession { accessoryVideo.written(payload) }
         sent += 1
-        if sent == 1 {
+        // v2.2.5（用户 01:48 日志：点回 CarLife 出画面慢 2~3 秒）：原来只有 sent == 1 才推进
+        // 到 streaming。车机回桌面时 98314 把 phase 打成 video_stopped，点回时 98313 打成
+        // video_requested，但会话没重建、sent 已经是 195/86，永远等不到 1 —— phase 就一直卡在
+        // video_requested（日志 01:48:38 / 01:49:29 两轮都停在这里，直到 2~3 秒后七通道重建
+        // 才重新 sent==1）。恢复后的第一帧同样要推进。
+        if sent == 1 || phase == "video_requested" || phase == "video_stopped" {
             stage("streaming")
             report(.streaming)
+            // v2.2.5：点回场景落一条耗时，验收「98313 → streaming → 首帧」是否同秒。
+            if let mark = reenterMarkAt {
+                reenterMarkAt = nil
+                let ms = (clock() - mark) / 1_000_000
+                diagnostic("car_ui_reenter_first_frame ms=\(ms) 点回 CarLife 到首帧送达车机")
+            }
         }
         return true
     }

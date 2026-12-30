@@ -295,6 +295,12 @@ final class ProbeModel: NSObject, ObservableObject {
     /// 只要 iPhone 这边 CarPlay 会话不断、用户没主动停，就一直保持。
     /// 只在用户主动「开始 / 停止」时清掉。
     private var carUIHold = false
+    /// v2.2.5（用户 01:48 日志 P1）：session_live 以前每秒都刷，先按「peer+origin 变了才记」去抖。
+    private var lastSessionLiveKey = ""
+    /// v2.2.5（用户 01:48 日志 P0-b）：心跳与存活证据，用来分辨 12 分钟空窗是 jetsam、看门狗还是断言到期。
+    private var heartbeatTimer: Timer?
+    private var memoryWarningCount = 0
+    private var backgroundAssertionCount = 0
     var resolvedAudioRoute: CarLifeAudioRoute { audioRoute }
 
     /// 当前 iPhone 的系统声音出口，声音页「当前音源」里显示。
@@ -448,14 +454,18 @@ final class ProbeModel: NSObject, ObservableObject {
         switch renderCanvasMode {
         case "fixed1080": return (1920, 1080)
         case "follow": return lastAutoRenderSize ?? (1280, 720)
-        default: return (1280, 720)
+        // v2.2.5（用户 01:48 日志补充单 P0-4）：默认档原来固定 1280×720，车机输出 1920×720，
+        // 于是每帧都要走 carplay_bridge_transcode reason=source_size_mismatch，
+        // 缓存关键帧也老和车机认的尺寸对不上。现在默认档同样跟车机真实屏走，
+        // 有学到值就直接按它起画布，源画布与车机输出同尺寸，不再转码。
+        default: return lastAutoRenderSize ?? (1280, 720)
         }
     }
     var renderCanvasModeText: String {
         switch renderCanvasMode {
         case "fixed1080": return "1920 × 1080"
         case "follow": return "跟随车机（横屏）"
-        default: return "1280 × 720"
+        default: return lastAutoRenderSize.map { "\($0.0) × \($0.1)" } ?? "1280 × 720"
         }
     }
 
@@ -641,6 +651,7 @@ final class ProbeModel: NSObject, ObservableObject {
             }
         }
         carPlay.onLog = { [weak self] in self?.log($0) }
+        startHeartbeat()
         carPlay.onNowPlaying = { [weak self] state in
             guard let self else { return }
             let value = CarLifeMediaMetadata(source: state.app, title: state.title,
@@ -740,8 +751,40 @@ final class ProbeModel: NSObject, ObservableObject {
         }
     }
 
-    private func scheduleAppearanceTick() {
-        appearanceTimer?.invalidate()
+    /// v2.2.5（用户 01:48 日志 P0-b）：01:50:12 → 02:02:23 有 12 分钟完全无日志，冷启动只报
+    /// `last_exit=abnormal`，分不清是 jetsam、看门狗超时、断言到期还是崩溃。
+    /// 这里每 15 秒落一条心跳（含前后台、内存警告计数、帧数、会话状态），
+    /// 并把最后一行覆盖写到 Documents/CarMixLastState.txt，进程被杀后下次启动还能看到死前模样。
+    private func startHeartbeat() {
+        guard heartbeatTimer == nil else { return }
+        NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                self.memoryWarningCount += 1
+                self.log("memory_warning count=\(self.memoryWarningCount) 系统发内存警告（12 分钟空窗的候选原因之一）")
+            }
+        }
+        heartbeatTimer = Timer.scheduledTimer(withTimeInterval: 15, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.beat() }
+        }
+    }
+
+    private func beat() {
+        let uptime = Int(ProcessInfo.processInfo.systemUptime)
+        let peer = status.peer ?? "-"
+        let bg = UIApplication.shared.applicationState == .background ? "background" : "foreground"
+        let line = "heartbeat uptime=\(uptime)s state=\(status.state) peer=\(peer) "
+            + "frames=\(carPlay.frames) memWarn=\(memoryWarningCount) app=\(bg)"
+        log(line)
+        if let dir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first {
+            try? line.write(to: dir.appendingPathComponent("CarMixLastState.txt"),
+                            atomically: true, encoding: .utf8)
+        }
+    }
+
+    private func scheduleAppearanceTick() {        appearanceTimer?.invalidate()
         guard carPlayAppearance == "auto" else { appearanceTimer = nil; return }
         let timer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
             guard let self, self.carPlayAppearance == "auto" else { return }
@@ -1226,7 +1269,12 @@ final class ProbeModel: NSObject, ObservableObject {
                     // 会话真的通了：记住"上次是活的"，并停掉自动回连的计时。
                     markSessionLive()
                     if status.state == .streaming {
-                        log("session_live peer=\(peer) origin=\(origin.rawValue) 画面/声音/导航按原参数继续")
+                        // v2.2.5：同一条连接只记一次，不再每秒刷（01:48 日志里这条上百次）。
+                        let key = "\(peer)|\(origin.rawValue)|\(status.state)"
+                        if lastSessionLiveKey != key {
+                            lastSessionLiveKey = key
+                            log("session_live peer=\(peer) origin=\(origin.rawValue) 画面/声音/导航按原参数继续")
+                        }
                     }
                     if origin == .wired { server?.setExternalAccessoryActive(true) }
                 }
@@ -1348,6 +1396,12 @@ final class ProbeModel: NSObject, ObservableObject {
             server?.reannounceVideoInfo()
             wired?.reannounceVideoInfo()
             resumeAudioSinkIfNeeded()
+            // v2.2.5（用户 01:48 日志补充单 P0-2）：补帧前先把「会话还活不活、缓存帧多旧」记下来。
+            // 01:48:38 / 01:49:29 两轮都是补完缓存帧、同秒 peer_closed —— 补到一条马上要关的会话上，
+            // 既白费一帧，又让状态机在 video_requested 多停 2~3 秒。
+            let ageMs = lastIDRRetryAt.isFinite
+                ? Int((ProcessInfo.processInfo.systemUptime - lastIDRRetryAt) * 1000) : -1
+            log("car_ui_reenter_alive state=\(status.state) cachedAgeMs=\(ageMs) peer=\(status.peer ?? "-")")
             startEncoding()
         case .features(let features): receiverFeatures = features
         case .dataSubscription(let modules):

@@ -645,6 +645,11 @@ private final class NativeMicrophone: NSObject, AVCaptureAudioDataOutputSampleBu
     private var micModeActive = false
     private var avSession: AVCaptureSession?
     private var avOutput: AVCaptureAudioDataOutput?
+    /// v2.2.5（用户 01:48 日志 P0-a）：语音收尾退回 playback 要躲开 iOS 的重排窗口。
+    /// 原来一句说完立刻切 playback，下一句 1 秒内又切回 playAndRecord，两次类别切换就把
+    /// 102 流拆了两次（日志里 102 TEARDOWN 与 SETUP 间隔只有 87~1761ms）。
+    /// 现在延迟 350ms 再退回，期间若又来了新的 100 流就取消，不来回折腾类别。
+    private var pendingPlaybackRestore: DispatchWorkItem?
     private let micQueue = DispatchQueue(label: "carmix.mic.avcapture")
     private var pending = Data()
     private var failures = 0
@@ -739,13 +744,35 @@ private final class NativeMicrophone: NSObject, AVCaptureAudioDataOutputSampleBu
     /// 所以这里只做三件事：记下 dataPort、备好上行、起 AVCapture。
     private func startMicCapture() throws {
         #if os(iOS)
+        // v2.2.5：新语音进来，作废上一条的延迟退回，避免 350ms 内类别来回切。
+        pendingPlaybackRestore?.cancel()
+        pendingPlaybackRestore = nil
         let session = AVAudioSession.sharedInstance()
+        // v2.2.5（用户 01:48 日志 P0-a）：2.2.0 的「完全不碰类别」在这台设备上等于采集不可用 ——
+        // 01:48:20 / 01:48:41 / 01:48:46 / 01:49:06 / 01:49:07 五轮「本次语音上行不可用」的现场
+        // 全是 cat=Playback / SoloAmbient、ins=[]：会话根本没有输入端口，setPreferredInput 静默
+        // 失败、AVCapture 四连败「数据格式错误：采集会话没跑起来」。
+        // 现在按用户裁定回退成：采集期间串行切一次 playAndRecord + setActive(true) + 等路由稳定，
+        // 采完由 restorePlaybackCategoryAfterCapture 一次性退回 playback（不再反复切）。
+        if session.category != .playAndRecord {
+            do {
+                try session.setCategory(.playAndRecord, mode: .default,
+                                        options: [.mixWithOthers, .allowBluetoothA2DP, .defaultToSpeaker])
+            } catch {
+                onLog?(CWL("mic_category_switch_failed {1}", [String(describing: error.localizedDescription)]))
+            }
+            CarLifeDiag.shared.sessionStage("mic_category_switch", error: nil)
+        }
+        // 串行：类别切完再激活，激活后等 120ms 让输入端口真的挂上内置麦。
+        // 不等就会出现「类别是 PlayAndRecord 但 ins=[]」，AVCapture 依旧起不来。
+        try? session.setActive(true)
+        Thread.sleep(forTimeInterval: 0.12)
         if let port = session.availableInputs?.first(where: { $0.portType == .builtInMic }) {
             try? session.setPreferredInput(port)
         }
         NativeMicrophone.voiceCapturingNow = true
-        logSessionSnapshot(stage: "no_category_touch", error: nil)
-        CarLifeDiag.shared.sessionStage("no_category_touch", error: nil)
+        logSessionSnapshot(stage: "category_ready", error: nil)
+        CarLifeDiag.shared.sessionStage("category_ready", error: nil)
         try prepareUplink()
         guard startAVCapture() else {
             throw NSError(domain: "CarMixMic", code: -1,
@@ -791,10 +818,12 @@ private final class NativeMicrophone: NSObject, AVCaptureAudioDataOutputSampleBu
             return false
         }
         // 一次干净重建仍失败时再来一次（AVCapture 首次 startRunning 偶发不跑起来，DiPlay 也是这么兜的）。
-        for attempt in 1...4 {
+        // v2.2.5（用户 01:48 日志：mic_avcapture_failed ×36、4 连败/轮）：4 次硬测改成 3 次、
+        // 且每次退避翻倍（0.35s / 0.9s），避免在 iOS 重排音频路由的 200ms 窗口里硬撞 4 次全灭。
+        for attempt in 1...3 {
             if attempt > 1 {
                 teardownAVCapture()
-                Thread.sleep(forTimeInterval: attempt == 2 ? 0.25 : 0.4)
+                Thread.sleep(forTimeInterval: attempt == 2 ? 0.35 : 0.9)
             }
             if let built = buildAVCapture(attempt: attempt) { return built }
         }
@@ -1045,8 +1074,7 @@ private final class NativeMicrophone: NSObject, AVCaptureAudioDataOutputSampleBu
         // 后半句直接被吞。现在只在日志里记「安静」，不再停麦；停麦只由 iOS 关流决定。
     }
     func stop() {
-        guard active else { return }; active = false
-        // v2.0.5r19：采集路径收尾。AVCapture 只停自己的会话，不动 AVAudioSession，
+        guard active else { return }; active = false        // v2.0.5r19：采集路径收尾。AVCapture 只停自己的会话，不动 AVAudioSession，
         // 音乐该继续继续（以前一停麦就切类别，音乐必断）。
         // v2.1.1：AVCapture 的拆栈必须回到起它的那条串行队列上，不能在主线程 stop。
         #if os(iOS)
@@ -1057,7 +1085,8 @@ private final class NativeMicrophone: NSObject, AVCaptureAudioDataOutputSampleBu
             captureQueue.async { [weak self] in
                 guard let self else { return }
                 self.teardownAVCapture()
-                self.restorePlaybackCategoryAfterCapture()
+                // v2.2.5：不再立刻切 playback，延后 350ms 并允许被下一句语音取消。
+                self.schedulePlaybackRestore()
             }
         } else {
             restorePlaybackCategoryAfterCapture()
@@ -1082,8 +1111,20 @@ private final class NativeMicrophone: NSObject, AVCaptureAudioDataOutputSampleBu
     #if os(iOS)
     /// v2.1.6：录音收尾把类别退回 playback 并重新激活，音乐才会被 iOS 重新仲裁回配件路由。
     /// 必须在 AVCaptureSession 真正拆完之后调用（captureQueue 上串行），否则必被 560557684 拒。
-    private func restorePlaybackCategoryAfterCapture() {
-        let session = AVAudioSession.sharedInstance()
+    /// v2.2.5：延后 350ms 退回 playback。期间若又来了新的 100 流（startMicCapture 会取消防退回），
+    /// 就不做这次类别切换，少一次 iOS 重排、少拆一次 102。
+    private func schedulePlaybackRestore() {
+        pendingPlaybackRestore?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.pendingPlaybackRestore = nil
+            self.restorePlaybackCategoryAfterCapture()
+        }
+        pendingPlaybackRestore = item
+        captureQueue.asyncAfter(deadline: .now() + 0.35, execute: item)
+    }
+
+    private func restorePlaybackCategoryAfterCapture() {        let session = AVAudioSession.sharedInstance()
         // v2.2.0：采集全程不再改类别，这里绝大多数情况无事可做。
         // 只有老版本残留的 playAndRecord 才需要退回 playback，否则不动会话（动一下就拆路由）。
         guard session.category == .playAndRecord else {
@@ -1091,15 +1132,14 @@ private final class NativeMicrophone: NSObject, AVCaptureAudioDataOutputSampleBu
                 [session.category.rawValue]))
             return
         }
-        // v2.1.8（21:29/21:30 日志两次 -50 paramErr）：先把采样率单独还原（失败不算错），
-        // 再切类别；第一把带 A2DP 选项，被拒就去掉选项再试一把，避免整段收尾直接失败。
-        // 同上：收尾切类别前先把会话叫醒，否则必是 560557684。
+        // v2.2.5（用户 01:48 日志：-50 ×16）：-50 是 paramErr，来源是「会话正在被 iOS 重排时
+        // 又去 setPreferredSampleRate / 带 A2DP 选项 setCategory」。这里不再碰采样率，
+        // 先 setActive(true) 再一次性切 playback；第一把被拒才去掉 A2DP 选项重试一次，
+        // 两次都失败只报一条，不再反复刷 -50。
         try? session.setActive(true)
-        try? session.setPreferredSampleRate(Double(format.sampleRate))
         do {
             try session.setCategory(.playback, mode: .default, options: [.mixWithOthers, .allowBluetoothA2DP])
-            try session.setActive(true)
-            onLog?(CWL("mic_stop_restore_playback 类别退回播放并激活（{1} Hz），音乐回配件路由",
+            onLog?(CWL("mic_stop_restore_playback 类别退回播放（{1} Hz），音乐回配件路由",
                 [String(describing: format.sampleRate)]))
             return
         } catch {
@@ -1107,7 +1147,6 @@ private final class NativeMicrophone: NSObject, AVCaptureAudioDataOutputSampleBu
         }
         do {
             try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
-            try session.setActive(true)
             onLog?(CWL("mic_stop_restore_playback 二次退回播放成功（无 A2DP 选项）"))
         } catch {
             onLog?(CWL("mic_stop_restore_playback_failed {1}", [String(describing: error.localizedDescription)]))

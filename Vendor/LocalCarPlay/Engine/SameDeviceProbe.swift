@@ -5,6 +5,8 @@ final class SameDeviceProbe {
     var nowPlayingEnabled = false
     var onNowPlaying: ((IAP2NowPlayingState) -> Void)?
     private var nowPlayingState = IAP2NowPlayingState()
+    /// v2.2.5（用户 01:48 日志：now_playing_update 空标题刷屏）：空元数据只在状态变化时记一条。
+    private var lastEmptyNowPlayingKey = ""
     private let transport = DirectAccessoryTransport()
     private var parser = IAP2Parser()
     private var generation = UUID()
@@ -209,7 +211,17 @@ final class SameDeviceProbe {
         case 0x5001:
             guard nowPlayingEnabled else { break }
             try nowPlayingState.apply(message.parameters)
-            onLog?("now_playing_update count=\(nowPlayingState.updates) title=\(nowPlayingState.title) artist=\(nowPlayingState.artist) duration_ms=\(nowPlayingState.durationMS) elapsed_ms=\(nowPlayingState.elapsedMS) status=\(nowPlayingState.playbackState.map(String.init) ?? "unknown") timed_lyrics=not_declared")
+            if nowPlayingState.title.isEmpty && nowPlayingState.artist.isEmpty {
+                // v2.2.5：元数据被清空时 iOS 会连发多条，只记状态变化的那一条。
+                let key = "\(nowPlayingState.playbackState.map(String.init) ?? "unknown")|\(nowPlayingState.durationMS)|\(nowPlayingState.updates > 0)"
+                if lastEmptyNowPlayingKey != key {
+                    lastEmptyNowPlayingKey = key
+                    onLog?("now_playing_update 空元数据（去抖，同类只记一条）status=\(nowPlayingState.playbackState.map(String.init) ?? "unknown")")
+                }
+            } else {
+                lastEmptyNowPlayingKey = ""
+                onLog?("now_playing_update count=\(nowPlayingState.updates) title=\(nowPlayingState.title) artist=\(nowPlayingState.artist) duration_ms=\(nowPlayingState.durationMS) elapsed_ms=\(nowPlayingState.elapsedMS) status=\(nowPlayingState.playbackState.map(String.init) ?? "unknown") timed_lyrics=not_declared")
+            }
             CarLifeDiag.shared.nowPlaying(title: nowPlayingState.title, artist: nowPlayingState.artist,
                                           durationMs: Int(nowPlayingState.durationMS),
                                           elapsedMs: Int(nowPlayingState.elapsedMS),

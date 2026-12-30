@@ -26,6 +26,8 @@ final class LocalNativeReceiver {
     private var touchSlots = TouchSlots(count: CarPlayInfo.touchContacts)
     private var dimensions = (1280, 720)
     private var lastKeyframeRequest = -Double.infinity
+    /// v2.2.5（用户 01:48 日志：modesChanged ×470）：同类型 command 只记首条，避免刷屏。
+    private var lastLoggedCommandType = ""
     private var rejectedPeerCount = 0
     var onLog: ((String) -> Void)?
     var onListening: ((UInt16) -> Void)?
@@ -256,8 +258,17 @@ final class LocalNativeReceiver {
                let dict = plist as? [String: Any] {
                 let summary = dict.map { "\($0.key)=\(String(describing: $0.value).prefix(120))" }
                     .sorted().joined(separator: " ")
-                log("carplay_command \(summary)")
                 let type = (dict["type"] as? String) ?? ""
+                if type.lowercased().contains("modeschanged") {
+                    // v2.2.5：modesChanged 每秒来一条、内容完全一样，只记首条。
+                    if lastLoggedCommandType != "modesChanged" {
+                        lastLoggedCommandType = "modesChanged"
+                        log("carplay_command type=modesChanged（后续同类型去抖，不再逐条落盘）")
+                    }
+                } else {
+                    if !type.isEmpty { lastLoggedCommandType = type }
+                    log("carplay_command \(summary)")
+                }
                 if type.lowercased().contains("requestui") {
                     log("carplay_request_ui type=\(type)")
                     DispatchQueue.main.async { [weak self] in self?.onRequestCarUI?() }

@@ -110,6 +110,15 @@ final class BackgroundKeepAlive {
                 guard let raw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
                       let type = AVAudioSession.InterruptionType(rawValue: raw) else { return }
                 if type == .began {
+                    // v2.2.5（用户 01:48 日志）：01:48:32/34/37 出现 background_yield 与
+                    // mic_avcapture_failed 交替 —— 我们自己正在采麦时被判成「被前台抢」，
+                    // 让位动作反而把刚起来的采集栈拆掉。采集中直接忽略这次抢占。
+                    if CarPlayAudio.voiceCapturingNow {
+                        self?.queue.async { [weak self] in
+                            self?.onLog?("background_yield_skip 语音采集进行中，忽略这次抢占（不让位）")
+                        }
+                        return
+                    }
                     // v2.0.5r25（用户 2026-12-30：微信语音还是不行，要「像正常用 iPhone 一样」）：
                     // 微信一录音就会把音频会话抢走。以前这里的 0.5 秒巡检会立刻把类别抢回来
                     // 并 setActive(true)，等于在微信录音中途把麦克风拆掉 —— 对方就听不到，
