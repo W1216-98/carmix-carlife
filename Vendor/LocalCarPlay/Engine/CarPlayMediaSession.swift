@@ -411,11 +411,13 @@ final class CarPlayMediaSession {
                 // 我们已经把显示层和解码器保住了，回来时不用重建。
                 stopVideoSource()
             } else if type.intValue == 100 {
-                // v2.0.5r11：100 是语音流，iOS 说完一句就会 TEARDOWN，1~2 秒后又 SETUP。
-                // 以前这里直接 stopAudio(100) 把麦克风停掉，下一句又得重新起引擎（还要撞 2003329396）。
-                // 现在麦克风保持常驻，只把音乐接回来 —— 用户要求「录完音乐继续」。
+                // v2.1.2（20:07 日志）：麦克风不能再常驻。常驻意味着音频类别一直挂在
+                // playAndRecord 上，iOS 就不会把音乐重新仲裁回配件路由 —— 整段日志里
+                // 全是「音频全是静音帧 · 声音还留在手机上」。这里改成：先补播放键，
+                // 再真正停掉 100 流麦克风（stop() 会把类别退回 playback 并重新激活）。
                 onVoiceFinished?()
-                onLog?("carplay_voice_hold 100 流 TEARDOWN：麦克风常驻不断，音乐接回")
+                stopAudio(100)
+                onLog?("carplay_voice_end 100 流 TEARDOWN：停麦克风、类别退回播放，音乐回配件路由")
             } else {
                 stopAudio(type.intValue)
             }

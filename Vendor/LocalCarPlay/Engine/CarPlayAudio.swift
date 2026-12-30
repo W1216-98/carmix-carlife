@@ -716,15 +716,28 @@ private final class NativeMicrophone: NSObject, AVCaptureAudioDataOutputSampleBu
     private func startMicCapture() throws {
         #if os(iOS)
         let session = AVAudioSession.sharedInstance()
-        if micModeActive { try? session.setMode(.default) }
-        try? session.setActive(false, options: .notifyOthersOnDeactivation)
-        try session.setCategory(.playAndRecord, mode: .default,
-                                options: [.defaultToSpeaker, .mixWithOthers, .allowBluetoothA2DP])
+        let options: AVAudioSession.CategoryOptions = [.defaultToSpeaker, .mixWithOthers, .allowBluetoothA2DP]
+        // v2.1.2（20:07 日志）：原来无条件先 setActive(false) 再配类别 —— 这一句就是音乐被打回
+        // iPhone 扬声器、录音结束后再也回不到配件路由的根因（整段日志全是「音频全是静音帧 ·
+        // 声音还留在手机上」）。类别已经是 playAndRecord 时只激活，绝不再拆会话。
+        if session.category != .playAndRecord {
+            do {
+                try session.setCategory(.playAndRecord, mode: .default, options: options)
+                onLog?(CWL("mic_category_set 直接切到 playAndRecord（不拆会话）"))
+            } catch {
+                onLog?(CWL("mic_category_retry 直接切被拒 {1}，退回停用后重配", [String(describing: error.localizedDescription)]))
+                try? session.setActive(false, options: .notifyOthersOnDeactivation)
+                try session.setCategory(.playAndRecord, mode: .default, options: options)
+            }
+        }
         try session.setPreferredSampleRate(48000)
         try session.setActive(true, options: [])
         micModeActive = true
         logSessionSnapshot(stage: "session_ready", error: nil)
         try prepareUplink()
+        // 刚切完类别，配件输入路由要 200~400ms 才稳定；不等的话第一条语音必然
+        // 「采集会话没跑起来」（20:08:42 两条 attempt 都失败就是这么来的）。
+        Thread.sleep(forTimeInterval: 0.25)
         guard startAVCapture() else {
             throw NSError(domain: "CarMixMic", code: -1,
                           userInfo: [NSLocalizedDescriptionKey: "AVCapture 起不来（详见 mic_avcapture_failed）"])
@@ -769,10 +782,10 @@ private final class NativeMicrophone: NSObject, AVCaptureAudioDataOutputSampleBu
             return false
         }
         // 一次干净重建仍失败时再来一次（AVCapture 首次 startRunning 偶发不跑起来，DiPlay 也是这么兜的）。
-        for attempt in 1...2 {
+        for attempt in 1...4 {
             if attempt > 1 {
                 teardownAVCapture()
-                Thread.sleep(forTimeInterval: 0.15)
+                Thread.sleep(forTimeInterval: attempt == 2 ? 0.25 : 0.4)
             }
             if let built = buildAVCapture(attempt: attempt) { return built }
         }
@@ -1008,6 +1021,16 @@ private final class NativeMicrophone: NSObject, AVCaptureAudioDataOutputSampleBu
         // 类别只允许单向走到 playAndRecord（带 mixWithOthers + mode default，不会被当成通话）。
         onLog?(CWL("麦克风已停止（保留 playAndRecord 类别，不再切回播放）"))
         BackgroundKeepAlive.restoreAllAfterCapture()
+        // v2.1.2：录音一结束就把类别退回 playback 并重新激活 —— 这一下 iOS 才会把音乐
+        // 重新仲裁回 CarPlay 配件路由。以前一直挂在 playAndRecord，音乐就永远留在手机上。
+        let session = AVAudioSession.sharedInstance()
+        do {
+            try session.setCategory(.playback, mode: .default, options: [.mixWithOthers, .allowBluetoothA2DP])
+            try session.setActive(true)
+            onLog?(CWL("mic_stop_restore_playback 类别退回播放并激活，音乐回配件路由"))
+        } catch {
+            onLog?(CWL("mic_stop_restore_playback_failed {1}", [String(describing: error.localizedDescription)]))
+        }
         #endif
     }
 }
