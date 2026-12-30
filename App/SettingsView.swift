@@ -1000,23 +1000,40 @@ struct LogView: View {
     @State private var query = ""
     @State private var onlyProblems = false
 
+    /// v2.1.5：v2.0.5 的快捷标签是「空格 = 必须全部命中」，一个标签塞了 5 个词，
+    /// 一行日志不可能同时含 5 个词 —— 点了永远是空的。现在标签内部统一用 `.` 连接，
+    /// 而 `.` 的语义是「命中任一」，同义词终于能搜出东西。
     private static let quickTags: [(String, String)] = [
-        ("语音", "voice_local_mic 语音流 麦克风 mic_"),
-        ("音频", "音频 解码 underrun 欠载 pcm"),
-        ("画面", "video_size video_negotiated idr 关键帧 帧"),
-        ("导航", "navi duck 导航"),
-        ("回桌面", "car_ui video_stopped carui_audio_keep peer_closed"),
-        ("报错", "失败 error 拒绝 timeout")
+        ("语音", "语音.麦克风.mic"),
+        ("采麦", "mic_avcapture.mic_category.session_ready.mic_capture"),
+        ("音频", "音频.解码.欠载.pcm.静音"),
+        ("路由", "routeChange.interruption.audio_route.配件.扬声器"),
+        ("画面", "video_size.video_negotiated.idr.关键帧.黑边"),
+        ("导航", "导航.navi.duck"),
+        ("回桌面", "car_ui.peer_closed.carui_audio_keep.重连"),
+        ("诊断", "[diag].stream.102"),
+        ("报错", "失败.失败.error.failed.拒绝.超时.timeout")
     ]
 
-    private var keywords: [String] {
-        query.split(whereSeparator: { $0 == " " || $0 == "，" || $0 == "," })
-            .map { String($0).lowercased() }
+    /// 关键词分组：空格分开的每一组必须都命中（AND），
+    /// 组内用 `.` `|` `，` `,` `、` `/` 分开表示命中任一即可（OR）。
+    /// 例：`语音.声音.后台` → 含「语音」或「声音」或「后台」的行都会出来。
+    private var keywordGroups: [[String]] {
+        query.split(whereSeparator: { $0 == " " })
+            .map { group in
+                group.split(whereSeparator: { ".|,、/".contains($0) || $0 == "，" || $0 == "；" })
+                    .map { String($0).lowercased() }
+                    .filter { !$0.isEmpty }
+            }
             .filter { !$0.isEmpty }
     }
 
+    /// 高亮用：所有组里的词拉平。
+    private var keywords: [String] { keywordGroups.flatMap { $0 } }
+
     private var filtered: [String] {
         let lines = engine.logs
+        guard !keywordGroups.isEmpty || onlyProblems else { return lines }
         var out: [String] = []
         for line in lines {
             let lower = line.lowercased()
@@ -1024,7 +1041,10 @@ struct LogView: View {
                !(lower.contains("失败") || lower.contains("error") || lower.contains("拒绝")
                  || lower.contains("timeout") || lower.contains("超时")) { continue }
             var hit = true
-            for key in keywords where !lower.contains(key) { hit = false; break }
+            for group in keywordGroups where !group.contains(where: { lower.contains($0) }) {
+                hit = false
+                break
+            }
             if hit { out.append(line) }
         }
         return out
@@ -1062,7 +1082,7 @@ struct LogView: View {
                     }
                 } footer: {
                     Text(engine.logs.isEmpty ? "还没有日志"
-                         : "共 \(engine.logs.count) 行，当前筛选出 \(filtered.count) 行。多个关键词用空格分开，要同时命中才算。")
+                         : "共 \(engine.logs.count) 行，当前筛选出 \(filtered.count) 行。空格＝必须都有；点号（.）＝命中任一，例：语音.声音.后台")
                 }
                 if filtered.isEmpty {
                     Text(engine.logs.isEmpty ? "还没有日志" : "没有命中的行").foregroundStyle(.secondary)
@@ -1074,7 +1094,7 @@ struct LogView: View {
                     }
                 }
             }
-            .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: "搜日志：语音 / 麦克风 / video_size / peer_closed")
+            .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: "搜日志：语音 / mic / routeChange；多个词用 . 连接＝任一命中")
             .task {
                 engine.refreshLogSnapshot()
                 while !Task.isCancelled {
