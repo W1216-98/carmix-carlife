@@ -67,7 +67,13 @@ struct HomeView: View {
                 #if os(iOS)
                 BackgroundAssertion.shared.onLog = { line in engine.note(line) }
                 // v2.1.4：诊断埋点的日志出口接到同一个落盘通道，[diag] 行才会进日志文件。
-                CarLifeDiag.sink = { line in engine.note(line) }
+                // v2.1.9（22:18 日志）：diag 的 1 秒聚合跑在后台队列，直接调 engine.note
+                // 就是跨线程碰 @MainActor 的 ProbeModel —— 22:19:59 之后 1s 聚合行整段消失、
+                // 5 秒后冷启动打出 last_exit=abnormal，就是这里炸的。统一派发到主线程。
+                CarLifeDiag.sink = { line in
+                    if Thread.isMainThread { engine.note(line) }
+                    else { DispatchQueue.main.async { engine.note(line) } }
+                }
                 CarLifeDiag.shared.start()
                 #endif
                 // 日志里打上版本和这一版的关键开关，下次看日志能直接对上号。

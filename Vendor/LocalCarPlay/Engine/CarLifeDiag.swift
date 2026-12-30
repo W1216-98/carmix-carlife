@@ -176,6 +176,13 @@ final class CarLifeDiag: NSObject {
 
     func stream102Teardown(types: [Int]) {
         guard enabled else { return }
+        // v2.1.9（22:19 日志）：以前任何 TEARDOWN 都当成 102 断了 —— 语音 100 流每说一句
+        // 就 TEARDOWN 一次，1.2 秒后就触发整条车机链路重建，把会话自己掐断（22:19:59 那次
+        // 崩溃就是踩在这上面）。只有 types 里真的含 102 才进看门狗。
+        guard types.contains(102) else {
+            dlog("stream", "TEARDOWN types=\(types) 不含 102，不进看门狗")
+            return
+        }
         lock.lock()
         stream102TeardownAt = Date()
         stream102SetupAt = nil

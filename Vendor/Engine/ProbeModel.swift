@@ -1128,6 +1128,12 @@ final class ProbeModel: NSObject, ObservableObject {
             log("diag_rebuild_skipped user_stopped=true")
             return
         }
+        // v2.1.9：语音流 100 正在采麦时绝不重建整条链路 —— 重建会把刚起的麦克风和
+        // 配件路由一起拆掉，用户表现就是「说着说着没声了/画面黑一下」。
+        if CarPlayAudio.voiceCapturingNow {
+            log("diag_rebuild_skipped 语音采集进行中，不重建链路")
+            return
+        }
         log("diag_rebuild 102 看门狗触发：重建车机链路（保 CarPlay 源）")
         rebuildTransportKeepingSource()
     }

@@ -156,6 +156,10 @@ final class CarPlayAudio {
     }
     /// v2.0.3r7：开麦前把所有正在出音的引擎停下来，让 setActive(false) 真能成功。
     /// 音乐本来就要让出（用户要求录音时先停），所以这不是新增副作用。
+    /// v2.1.9：语音采集是否进行中（给 102 看门狗守卫用）。
+    /// NativeMicrophone 是文件内 private，跨文件只能从这个入口问。
+    static var voiceCapturingNow: Bool { NativeMicrophone.voiceCapturingNow }
+
     static func standDownPlaybackForCapture(reason: String) {
         registryLock.lock()
         let list = liveInstances.compactMap { $0.value }
@@ -395,17 +399,15 @@ final class CarPlayAudio {
                 // 于是每次 startPlayback 都把音乐抢到手机扬声器上。CarAudio 在就直接用，绝不 override。
                 if ports.contains(where: { $0.portType == .carAudio }) {
                     onLog?(CWL("音频输出走 CarPlay 配件（CarAudio），不做扬声器 override"))
-                } else if !ports.contains(where: { $0.portType == .bluetoothA2DP || $0.portType == .bluetoothLE }) {
-                    onLog?(CWL("车机蓝牙还没接上，声音先由 iPhone 扬声器出"))
-                    step = "退回扬声器"
-                    var fallback: AVAudioSession.CategoryOptions = [.defaultToSpeaker]
-                    if BackgroundKeepAlive.holdsAudioSession { fallback.insert(.mixWithOthers) }
-                    try? session.setCategory(.playAndRecord, mode: .default, options: fallback)
-                    try session.setActive(true)
-                    try? session.overrideOutputAudioPort(.speaker)
-                    Self.hasSpeakerOverride = true
-                    ports = session.currentRoute.outputs
-                    onLog?(CWL("音频输出路由：{1}", [ports.map { $0.portType.rawValue }.joined(separator: ", ")]))
+                } else {
+                    // v2.1.9（22:18 日志）：22:19:28 / 22:19:34 两次 routeChange reason=override
+                    // outs=[扬声器|Speaker]，就是旧代码在这个 else 里改 playAndRecord 再 override 出来的。
+                    // 语音刚停时配件路由还没回来，读一次 currentRoute 只看到 Speaker 就判「没接车机」，
+                    // 于是把音乐永久搬到手机扬声器 —— 用户听到的就是「声音还留在手机上」。
+                    // 这个 App 的输出目标只有一个：CarLife 车机。路由暂时不在就保持 playback 等它回来，
+                    // 绝不抢扬声器（真要手机外放，用户可以在设置里选「手机外放」）。
+                    onLog?(CWL("配件路由暂未就绪（当前 {1}），保持播放类别等它回来，不 override 扬声器",
+                        [ports.map { $0.portType.rawValue }.joined(separator: ", ")]))
                 }
             case .phoneSpeaker:
                 // 手机外放：锁死 iPhone 扬声器，先把过期的 override 清掉再设。
@@ -638,6 +640,8 @@ private final class NativeMicrophone: NSObject, AVCaptureAudioDataOutputSampleBu
     /// AVCaptureSession 走摄像头/麦克风的采集栈，不需要把会话切成 playAndRecord、
     /// 也不需要停音乐，录音和 CarPlay 播放互不抢 I/O。
     /// v2.0.5r28：这次语音是否已经把会话切到采集模式（用于「先彻底停用」那一步）。
+    /// v2.1.9：给 ProbeModel 的 102 看门狗用 —— 语音采集期间不许重建整条链路。
+    static var voiceCapturingNow = false
     private var micModeActive = false
     private var avSession: AVCaptureSession?
     private var avOutput: AVCaptureAudioDataOutput?
@@ -707,6 +711,9 @@ private final class NativeMicrophone: NSObject, AVCaptureAudioDataOutputSampleBu
         // 否则下面 setActive(false) / setCategory 会被 iOS 拒。
         BackgroundKeepAlive.standDownAllForCapture()
         CarPlayAudio.standDownPlaybackForCapture(reason: "录音开始，音乐让出")
+        // v2.1.9（22:19 日志）：让出是异步停引擎，紧接着 setCategory 会撞 560557684('!act') ——
+        // 第一条语音每次就死在这。给引擎 150ms 真正松开 I/O。
+        Thread.sleep(forTimeInterval: 0.15)
         do {
             try startMicCapture()
             onLog?(CWL("{1} 麦克风已启动：{2} Hz 单声道（采集栈=AVCapture）", [
@@ -731,13 +738,23 @@ private final class NativeMicrophone: NSObject, AVCaptureAudioDataOutputSampleBu
         // iPhone 扬声器、录音结束后再也回不到配件路由的根因（整段日志全是「音频全是静音帧 ·
         // 声音还留在手机上」）。类别已经是 playAndRecord 时只激活，绝不再拆会话。
         if session.category != .playAndRecord {
+            // v2.1.9（22:19 日志）：第一条语音直接 560557684('!act')。这个错就是「会话没激活时改类别」。
+            // 上一条 AVCaptureSession 停掉时 iOS 把自己的会话反激活了，这里必须先叫醒再改类别。
+            if !session.isOtherAudioPlaying { try? session.setActive(true) }
             do {
                 try session.setCategory(.playAndRecord, mode: .default, options: options)
                 onLog?(CWL("mic_category_set 直接切到 playAndRecord（不拆会话）"))
             } catch {
                 onLog?(CWL("mic_category_retry 直接切被拒 {1}，退回停用后重配", [String(describing: error.localizedDescription)]))
                 try? session.setActive(false, options: .notifyOthersOnDeactivation)
+                Thread.sleep(forTimeInterval: 0.12)
                 try session.setCategory(.playAndRecord, mode: .default, options: options)
+                // v2.1.9：这里原来用 try 激活，一抛错整段采麦就废了（第一条语音无声）。
+                // 改成只记录，采集照样往下试 —— AVCaptureSession 自己会激活会话。
+                do { try session.setActive(true) } catch {
+                    onLog?(CWL("mic_category_activate_failed {1}（继续尝试采集）",
+                        [String(describing: error.localizedDescription)]))
+                }
             }
         }
         // v2.1.8：首选输入必须在 setActive 之前钉住。2.1.6 是先激活再 setPreferredInput，
@@ -756,6 +773,7 @@ private final class NativeMicrophone: NSObject, AVCaptureAudioDataOutputSampleBu
         try session.setPreferredSampleRate(48000)
         try session.setActive(true, options: [])
         micModeActive = true
+        NativeMicrophone.voiceCapturingNow = true
         logSessionSnapshot(stage: "session_ready", error: nil)
         CarLifeDiag.shared.sessionStage("session_ready", error: nil)
         try prepareUplink()
@@ -1079,6 +1097,7 @@ private final class NativeMicrophone: NSObject, AVCaptureAudioDataOutputSampleBu
         }
         #endif
         micModeActive = false
+        NativeMicrophone.voiceCapturingNow = false
         if installedTap { engine.inputNode.removeTap(onBus: 0); installedTap = false }
         engine.stop(); connection.cancel(); converter = nil; pending.removeAll()
         #if os(iOS)
@@ -1100,6 +1119,8 @@ private final class NativeMicrophone: NSObject, AVCaptureAudioDataOutputSampleBu
         let session = AVAudioSession.sharedInstance()
         // v2.1.8（21:29/21:30 日志两次 -50 paramErr）：先把采样率单独还原（失败不算错），
         // 再切类别；第一把带 A2DP 选项，被拒就去掉选项再试一把，避免整段收尾直接失败。
+        // 同上：收尾切类别前先把会话叫醒，否则必是 560557684。
+        try? session.setActive(true)
         try? session.setPreferredSampleRate(Double(format.sampleRate))
         do {
             try session.setCategory(.playback, mode: .default, options: [.mixWithOthers, .allowBluetoothA2DP])
