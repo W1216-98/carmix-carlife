@@ -87,6 +87,9 @@ final class CarPlayAudio {
     private var overflowPackets = 0
     private var underruns = 0
     private var nextStatistics = 0.0
+    /// v2.1.3：路由变化监听 token（用户要求把每次 routeChange 的 reason 和输出端口打进日志，
+    /// 用来判断「音乐到底被路由到配件还是留在 iPhone」）。
+    private var routeObserver: NSObjectProtocol?
     private var retryPlaybackAt = 0.0
     private let feedbackLock = NSLock()
     private var renderedSampleTime: UInt32?
@@ -153,6 +156,31 @@ final class CarPlayAudio {
         Self.liveInstances.removeAll { $0.value == nil || $0.value === self }
         Self.liveInstances.append(WeakAudio(self))
         Self.registryLock.unlock()
+        #if os(iOS)
+        // v2.1.3：每条音频流注册一次路由变化监听。日志里同时带真实音频包计数，
+        // 一眼能看出「路由变了」和「还有没有真实音频进来」是不是同一步发生的。
+        routeObserver = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.routeChangeNotification, object: nil, queue: nil) { [weak self] note in
+                guard let self else { return }
+                let reason = (note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt)
+                    .flatMap { AVAudioSession.RouteChangeReason(rawValue: $0) }
+                let session = AVAudioSession.sharedInstance()
+                let outputs = session.currentRoute.outputs
+                let names = outputs.map { "\($0.portType.rawValue):\($0.portName)" }.joined(separator: "|")
+                self.queue.async {
+                    self.onLog?(CWL("[audio] routeChange reason={1} outputs=[{2}] realAudioPackets={3} decoded={4} category={5}",
+                        [reason.map { String($0.rawValue) } ?? "?",
+                         names,
+                         String(describing: self.realPackets),
+                         String(describing: self.decoded),
+                         session.category.rawValue]))
+                }
+        }
+        #endif
+    }
+
+    deinit {
+        if let routeObserver { NotificationCenter.default.removeObserver(routeObserver) }
     }
     /// v2.0.3r7：开麦前把所有正在出音的引擎停下来，让 setActive(false) 真能成功。
     /// 音乐本来就要让出（用户要求录音时先停），所以这不是新增副作用。
