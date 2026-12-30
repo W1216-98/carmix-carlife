@@ -583,6 +583,13 @@ final class CarLifeSession {
         }
     }
 
+    /// v2.0.5r28（用户给定）：画布只认两档标准尺寸，其它一律回落 1280x720。
+    static func clampSourceSize(_ w: Int, _ h: Int) -> (width: Int, height: Int, clamped: Bool) {
+        let allowed = [(1920, 1080), (1280, 720)]
+        if allowed.contains(where: { $0.0 == w && $0.1 == h }) { return (w, h, false) }
+        return (1280, 720, true)
+    }
+
     private func handleEncryptionRequest(_ message: CarLifeMessage) throws {
         try require(authenticated && !crypto.active, "unexpected_phase")
         let payload = try CarLifeProto.parse(message.payload)
@@ -635,8 +642,15 @@ final class CarLifeSession {
             // 13:58 日志 141/142 行是我上一版把 1080×2264 换成 2264×1080 发出去，车机竖面板收到横流
             // 就压成一条扁的 —— 这就是「分辨率乱七八糟」。车机旋转后如果它重新上报（98311），
             // 会重新走这里，按新值重设画布并重建编码器，不需要重连。
-            width = auto.width
-            height = auto.height
+            // v2.0.5r28（用户给定）：只认 1920x1080 / 1280x720 两档标准画布。
+            // 车机上报的 1080x2264 这类多半是它自己的设备屏幕（测试机当车机用时就是这样），
+            // 直接当画布发出去，车机再铺一次就变形，所以一律回落 1280x720。
+            let clamped = Self.clampSourceSize(auto.width, auto.height)
+            width = clamped.width
+            height = clamped.height
+            if clamped.clamped {
+                diagnostic("[size] illegal \(auto.width)x\(auto.height) -> fallback 1280x720 (raw likely device screen)")
+            }
             if config.preferPortrait {
                 diagnostic("screen_portrait_request_ignored 输出保持横屏 \(width)x\(height)，竖屏车机由车机等比显示")
             }

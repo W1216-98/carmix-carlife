@@ -627,8 +627,8 @@ private final class NativeMicrophone: NSObject, AVCaptureAudioDataOutputSampleBu
     /// 每次发语音必报 2003329396('what') 起不来（20:49、23:19 日志里各五次）。
     /// AVCaptureSession 走摄像头/麦克风的采集栈，不需要把会话切成 playAndRecord、
     /// 也不需要停音乐，录音和 CarPlay 播放互不抢 I/O。
-    /// v2.0.5r27：AudioQueue 采集（AVAudioEngine 永远 2003329396，换底层栈）。
-    private var aqMic: AudioQueueMic?
+    /// v2.0.5r28：这次语音是否已经把会话切到采集模式（用于「先彻底停用」那一步）。
+    private var micModeActive = false
     private var avSession: AVCaptureSession?
     private var avOutput: AVCaptureAudioDataOutput?
     private let micQueue = DispatchQueue(label: "carmix.mic.avcapture")
@@ -689,270 +689,66 @@ private final class NativeMicrophone: NSObject, AVCaptureAudioDataOutputSampleBu
             DispatchQueue.main.async { self.starting = false }
         }
     }
+    /// v2.0.5r28（用户 2026-12-30 给定实现）：收到 100 流 SETUP 就干净重建一次采集，
+    /// 不在上一次残留的会话/引擎上接着改。
     private func beginCaptureOnWorker() {
-        // v2.0.5r19：先走 AVCapture 采麦。不动 AVAudioSession、不切 playAndRecord、不停音乐，
-        // 成功了就直接上行，走不到下面那套 AVAudioEngine（那套已经被 CarPlay 的播放 I/O 占死）。
         #if os(iOS)
-        // AVCapture 在后台（微信在前台、我们在后台）起不来：01:16 日志就是
-        // `mic_avcapture_failed 采集会话没跑起来`。所以只在 App 处于前台时试，
-        // 后台一律走 AVAudioEngine + 内置麦（已钉首选输入）。
-        let appActive = (UIApplication.shared.applicationState == .active)
-        // 前台 App（微信）正在用麦克风时不要去抢：抢了它录不进去，我们也起不来。
-        if BackgroundKeepAlive.isYielding {
-            onLog?(CWL("mic_skip_yield 前台 App 正占着音频会话（微信录音），这次不抢麦克风"))
-            return
-        }
-        if !appActive {
-            onLog?(CWL("mic_avcapture_skip 后台运行，AVCapture 起不来，走 AVAudioEngine 内置麦"))
-        }
-        if appActive, startAVCapture() {
-            self.micRetries = 0
-            onLog?(CWL("mic_avcapture_started 用 AVCaptureSession 采麦：不切 playAndRecord、音乐不中断"))
+        // 录音期间音乐让出（用户要求），也把占着音频 I/O 的播放图停掉，
+        // 否则下面 setActive(false) / setCategory 会被 iOS 拒。
+        BackgroundKeepAlive.standDownAllForCapture()
+        CarPlayAudio.standDownPlaybackForCapture(reason: "录音开始，音乐让出")
+        do {
+            try startMicCapture()
             onLog?(CWL("{1} 麦克风已启动：{2} Hz 单声道（采集栈=AVCapture）", [
                 String(describing: format.name), String(describing: rate)]))
-            return
+        } catch {
+            // 用户裁定：一次干净重建仍失败就直接上报，不再原地连测 measurement、
+            // 也不再五次重试同一台引擎。
+            logSessionSnapshot(stage: "mic_capture_failed", error: error)
+            onLog?(CWL("本次语音上行不可用：{1}", [String(describing: error.localizedDescription)]))
         }
+        #else
+        onLog?(CWL("麦克风采集需要使用 iPhone/iPad 目标"))
         #endif
-        do {
-            #if os(iOS)
-            let session = AVAudioSession.sharedInstance()
-            // 1.7.9 的教训：这里原来先 setActive(false) 让出会话，结果把 BackgroundKeepAlive 的
-            // 静音保活播放器一起停了 —— 实测日志紧接着就是「后台保持恢复失败（音频路由变化）」
-            // 「后台保持恢复失败（后台音频维护）」，用户报「退到后台 3 秒就断连」。
-            // 保活靠的就是这个会话一直活着，所以任何时候都不许 deactivate，只切类别。
-            // v2.0.3r2（用户 2026-12-28 拍板：录音时音乐让出、录完立刻接回）：
-            // 会话处于「激活 + playback」时直接 setCategory(.playAndRecord) 一定被 iOS 拒，
-            // 报 560557684（'!act'，含义就是“会话还激活着，不能改类别”）——1.9.x 日志里反复撞的就是这条。
-            // 唯一可行顺序：先 setActive(false) 让出 → setCategory → 再 setActive(true)。
-            // 让出这一刻音乐本来就要停（用户要求），所以这里不再是副作用。
-            // v2.0.3r7（2026-12-29 日志根因）：第一条语音能成，后面全没声音，是因为
-            // 音乐正在播时我们的 AVAudioEngine 还占着正在跑的音频 I/O：
-            // setCategory(.playAndRecord) 必被拒 560557684('!act')，紧跟的 try? setActive(false)
-            // 静默失败，重试三次撞同一个错，兜底把类别改成独占再激活也失败，
-            // 麦克风引擎最后报 -10868 / 2003329396 起不来（01:29:49、01:30:14、01:30:30 三段）。
-            // 正确顺序：先停自家播放引擎让出 I/O → setActive(false) 真停用 → setCategory → setActive(true)。
-            // v2.0.5r2：先把后台投屏音轨让出去（02:37:17 就是它占着 AVAudioEngine，
-            // 导致采集图五次 2003329396 起不来），再让出我们自己的播放引擎。
-            // v2.0.5r14（2026-12-29 20:49 日志根因）：这里的顺序是
-            //   standDown → setActive(false) → setCategory → setActive(true)
-            // 日志里每次发语音都是：`会话已停用（播放引擎已让出）` → `麦克风会话已切到
-            // playAndRecord 并激活` → `麦克风引擎启动失败 ×5 2003329396('what')`。
-            // 会话本来就是 playAndRecord 的时候再把整条会话拆掉重开，等于把 CarPlay 的
-            // 配件输出路由也一起拆了；重新激活回来的路由没有输入能力，inputNode 拿不到
-            // 硬件格式，engine.start 就报 'what'（100 流回来的包峰值全是 0.000，对方听不到）。
-            // 所以：类别已经是 playAndRecord 就绝不 deactivate，只让出播放引擎后直接开麦。
-            BackgroundKeepAlive.standDownAllForCapture()
-            Thread.sleep(forTimeInterval: 0.12)
-            CarPlayAudio.standDownPlaybackForCapture(reason: "录音开始，音乐让出")
-            Thread.sleep(forTimeInterval: 0.08)
-            var categoryOK = false
-            if session.category == .playAndRecord {
-                categoryOK = true
-                onLog?(CWL("mic_keep_session 会话本来就是 playAndRecord，不拆会话直接开麦（不再 setActive(false)）"))
-                do { try session.setActive(true) }
-                catch {
-                    onLog?(CWL("mic_keep_session 激活失败：{1}", [String(describing: error.localizedDescription)]))
-                    categoryOK = false
-                }
-            }
-            if !categoryOK {
-            do {
-                try session.setActive(false, options: [])
-                onLog?(CWL("会话已停用（播放引擎已让出），准备切 playAndRecord"))
-            } catch {
-                onLog?(CWL("会话停用失败：{1}（继续尝试切类别）", [String(describing: error.localizedDescription)]))
-            }
-            categoryOK = false
-            do {
-                try session.setCategory(.playAndRecord, mode: .default,
-                                        options: [.defaultToSpeaker, .mixWithOthers, .allowBluetooth])
-                categoryOK = true
-            } catch {
-                onLog?(CWL("麦克风会话类别被拒：{1}", [String(describing: error.localizedDescription)]))
-                try? session.setActive(false, options: [])
-                Thread.sleep(forTimeInterval: 0.12)
-                for attempt in 1...3 {
-                    do {
-                        try session.setCategory(.playAndRecord, mode: .default,
-                                                options: [.defaultToSpeaker, .mixWithOthers, .allowBluetooth])
-                        categoryOK = true
-                        onLog?(CWL("音乐已让出，会话切到 playAndRecord（第 {1} 次）", [String(attempt)]))
-                        break
-                    } catch {
-                        onLog?(CWL("让出后切 playAndRecord 仍失败（第 {1} 次）：{2}", [String(attempt), String(describing: error.localizedDescription)]))
-                        if attempt < 3 { Thread.sleep(forTimeInterval: 0.2) }
-                    }
-                }
-            }
-            if !categoryOK {
-                // 兜底：不带 mixWithOthers，至少把麦克风拉起来，宁可短暂打断音乐也别让微信没声音。
-                try? session.setActive(false, options: [])
-                Thread.sleep(forTimeInterval: 0.1)
-                do {
-                    try session.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker])
-                    categoryOK = true
-                    onLog?(CWL("麦克风会话改用独占 playAndRecord（不混音）兜底"))
-                } catch {
-                    onLog?(CWL("麦克风会话类别最终失败：{1}", [String(describing: error.localizedDescription)]))
-                }
-            }
-            if categoryOK {
-                var activeOK = false
-                for attempt in 1...3 {
-                    do { try session.setActive(true); activeOK = true; break }
-                    catch {
-                        onLog?(CWL("麦克风会话激活失败（第 {1} 次）：{2}", [String(attempt), String(describing: error.localizedDescription)]))
-                        if attempt < 3 { Thread.sleep(forTimeInterval: 0.15) }
-                    }
-                }
-                if activeOK {
-                    onLog?(CWL("麦克风会话已切到 playAndRecord 并激活"))
-                } else {
-                    categoryOK = false
-                    onLog?(CWL("麦克风会话最终未激活，本次语音上行不可用"))
-                }
-            }
-            }
-            if categoryOK {
-                CarPlayAudio.recordHeld = true
-                // v2.0.5r22（2026-12-30 01:11 日志根因）：mic_input_probe 显示
-                // in=24000 Hz/1 声道 route=CarAudio —— iOS 把输入设备指给了 CarPlay 配件，
-                // 也就是「等我们自己送麦进来」。这条路由下的 inputNode 起不来（2003329396 ×5），
-                // 而 iPhone 内置麦根本没被用上。
-                // 用户要的就是「像正常用 iPhone 一样录」，所以这里显式把首选输入钉在 iPhone 麦克风上。
-                if let inputs = session.availableInputs,
-                   let builtin = inputs.first(where: { $0.portType == .builtInMic }) ?? inputs.first {
-                    do {
-                        try session.setPreferredInput(builtin)
-                        onLog?(CWL("mic_preferred_input port={1} 输入钉到 iPhone 麦克风（不再等配件送麦）",
-                                   [builtin.portName]))
-                    } catch {
-                        onLog?(CWL("mic_preferred_input_failed {1}", [String(describing: error.localizedDescription)]))
-                    }
-                } else {
-                    onLog?(CWL("mic_preferred_input_none availableInputs 为空，继续用当前路由"))
-                }
-            }
-            // 诊断：看 inputNode 到底有没有硬件格式。sampleRate=0 说明这条路由没有输入能力，
-            // engine.start 必然报 'what'，重试再多次也没用。
-            let probe = engine.inputNode.inputFormat(forBus: 0)
-            onLog?(CWL("mic_input_probe in={1} Hz/{2} 声道 category={3} route={4}", [
-                String(describing: Int(probe.sampleRate)), String(describing: probe.channelCount),
-                String(describing: session.category.rawValue),
-                String(describing: session.currentRoute.inputs.first?.portType.rawValue ?? "-")]))
-            #endif
-            if format.isOpus { opusEncoder = try NativeOpusEncoder(rate: rate) }
-            connection.start(queue: .main)
-            // v2.0.5r27（2026-12-30 13:58 日志）：categoryOK 之后 AVAudioEngine 仍然五次
-            // 2003329396、一次 -10868，measurement 模式也没起来 —— 这台机器上 AVAudioEngine
-            // 的采集图根本建不起来。改走 AudioQueue（底层输入栈，不吃 AVAudioEngine 的图）。
-            if categoryOK {
-                let mic = AudioQueueMic(sampleRate: 48000)
-                mic.onLog = { [weak self] line in self?.onLog?(line) }
-                mic.onPCM = { [weak self] pointer, count in self?.feedInt16(pointer, count: count) }
-                do {
-                    try mic.start()
-                    self.aqMic = mic
-                    onLog?(CWL("mic_route_audioqueue 改走 AudioQueue 采麦（{1} Hz 单声道，不吃 AVAudioEngine）", [
-                        String(describing: format.name)]))
-                    onLog?(CWL("{1} 麦克风已启动：{2} Hz 单声道（采集栈=AudioQueue）", [
-                        String(describing: format.name), String(describing: rate)]))
-                    return
-                } catch {
-                    onLog?(CWL("mic_aq_failed {1}，回落 AVAudioEngine", [String(describing: error.localizedDescription)]))
-                }
-            }
-            let slots = self.slots
-            // 关键：tap 的格式交给系统自己定（format: nil），转换器等第一次拿到真实 buffer 再建。
-            // 之前在这里直接用 inputNode.outputFormat 建 converter，会话刚从 Playback 切到
-            // playAndRecord 时那个格式还没就绪，就会抛「麦克风格式」，麦克风一直起不来 ——
-            // 微信发语音对方就听不到。
-            installTap(slots: slots)
-            // 1.7.9 日志：setCategory 已经成功（「麦克风会话已切到 playAndRecord 并激活」），
-            // 但紧接着 engine.start() 抛 2003329396（'what'）—— 会话刚切完，inputNode 的硬件
-            // 格式还没生效，tap 装在旧格式上，引擎起不来。这里退避重装再起，三次都不行才放弃。
-            // v1.9.2：退避从 3 次 / 0.15~0.2 秒 拉到 5 次 / 0.3 秒起，并且每次失败换一台新引擎。
-            // iOS 刚把音频路由交给 playAndRecord 时，inputNode 的硬件格式要 200~400ms 才生效，
-            // 原来三次都挤在同一秒里撞完，必然全失败。
-            var started = false
-            for attempt in 1...5 {
-                do {
-                    try engine.start()
-                    started = true
-                    break
-                } catch {
-                    onLog?(CWL("麦克风引擎启动失败（第 {1} 次）：{2}", [String(attempt), String(describing: error.localizedDescription)]))
-                    if attempt < 5 {
-                        if installedTap { engine.inputNode.removeTap(onBus: 0); installedTap = false }
-                        engine.stop()
-                        Thread.sleep(forTimeInterval: 0.3 * Double(attempt))
-                        engine = AVAudioEngine()
-                        converter = nil
-                        installTap(slots: slots)
-                    }
-                }
-            }
-            if !started {
-                // v2.0.3r5：五次都起不来时，再按 iOS 的语音采集模式重来一遍。
-                // 'what'(2003329396) 多半是 inputNode 的硬件格式和当前会话模式对不上：
-                // 默认模式的采集图和 .measurement（关掉系统音效处理）用的格式不一样，
-                // 换模式重开一次是唯一还能自救的办法。
-                onLog?(CWL("麦克风引擎五次都没起来，改用 measurement 模式重试"))
-                #if os(iOS)
-                try? session.setActive(false, options: [])
-                Thread.sleep(forTimeInterval: 0.2)
-                try? session.setCategory(.playAndRecord, mode: .measurement,
-                                         options: [.defaultToSpeaker, .allowBluetooth])
-                Thread.sleep(forTimeInterval: 0.1)
-                try? session.setActive(true)
-                #endif
-                if installedTap { engine.inputNode.removeTap(onBus: 0); installedTap = false }
-                engine.stop()
-                engine = AVAudioEngine()
-                converter = nil
-                installTap(slots: slots)
-                for attempt in 1...3 {
-                    do {
-                        try engine.start()
-                        started = true
-                        onLog?(CWL("麦克风改用 measurement 模式后启动成功（第 {1} 次）", [String(attempt)]))
-                        break
-                    } catch {
-                        onLog?(CWL("measurement 模式启动仍失败（第 {1} 次）：{2}", [String(attempt), String(describing: error.localizedDescription)]))
-                        Thread.sleep(forTimeInterval: 0.3 * Double(attempt))
-                    }
-                }
-            }
-            guard started else {
-                // v2.0.5r14：以前这里直接 stop()，一次失败整条语音就废了（日志里 20:58:31、
-                // 21:01:16 两次都是这样）。现在不放弃：隔 1.2 秒再试，最多 3 次，
-                // 期间不再拆会话、不再切类别，只重装 tap 再起引擎。
-                self.micRetries += 1
-                if self.micRetries <= 3 {
-                    onLog?(CWL("mic_start_later 第 {1} 次没起来，1.2 秒后再试（不结束本次语音）", [String(self.micRetries)]))
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
-                        guard let self, self.active else { return }
-                        self.captureQueue.async { self.beginCaptureOnWorker() }
-                    }
-                } else {
-                    onLog?(CWL("麦克风连续 4 次起不来，本次语音上行不可用（下次发语音会再试）"))
-                    self.micRetries = 0
-                    stop()
-                }
-                return
-            }
-            self.micRetries = 0
-            #if os(iOS)
-            let live = engine.inputNode.inputFormat(forBus: 0)
-            onLog?(CWL("麦克风环境：category={1} mode={2} 输入={3} Hz/{4} 声道", [
-                String(describing: session.category.rawValue), String(describing: session.mode.rawValue),
-                String(describing: Int(live.sampleRate)), String(describing: live.channelCount)]))
-            #endif
-            onLog?(CWL("{1} 麦克风已启动：{2} Hz 单声道", [String(describing: format.name), String(describing: rate)]))
-        } catch { onLog?(CWL("无法启动麦克风：{1}", [String(describing: error.localizedDescription)])); stop() }
     }
-    /// 起一条 AVCaptureSession 采麦克风。返回 true 表示已经在出数据。
-    /// 只碰采集栈，不碰 AVAudioSession 的类别/激活状态。
+
+    /// 用户给的顺序：先彻底停用 → 一次性配好 category+mode+options → 设采样率 → 激活 → AVCapture。
+    private func startMicCapture() throws {
+        #if os(iOS)
+        let session = AVAudioSession.sharedInstance()
+        if micModeActive { try? session.setMode(.default) }
+        try? session.setActive(false, options: .notifyOthersOnDeactivation)
+        try session.setCategory(.playAndRecord, mode: .default,
+                                options: [.defaultToSpeaker, .mixWithOthers, .allowBluetoothA2DP])
+        try session.setPreferredSampleRate(48000)
+        try session.setActive(true, options: [])
+        micModeActive = true
+        logSessionSnapshot(stage: "session_ready", error: nil)
+        try prepareUplink()
+        guard startAVCapture() else {
+            throw NSError(domain: "CarMixMic", code: -1,
+                          userInfo: [NSLocalizedDescriptionKey: "AVCapture 起不来（详见 mic_avcapture_failed）"])
+        }
+        #else
+        throw NSError(domain: "CarMixMic", code: -2,
+                      userInfo: [NSLocalizedDescriptionKey: "非 iOS 目标"])
+        #endif
+    }
+
+    /// 失败时打完整音频会话快照，不再只报一个裸错误码。
+    private func logSessionSnapshot(stage: String, error: Error?) {
+        #if os(iOS)
+        let session = AVAudioSession.sharedInstance()
+        let code = error.map { String(($0 as NSError).code) } ?? "-"
+        let inputs = session.availableInputs?.count ?? -1
+        let route = session.currentRoute.outputs.map { $0.portType.rawValue }.joined(separator: "/")
+        let ins = session.currentRoute.inputs.map { $0.portType.rawValue }.joined(separator: "/")
+        onLog?(CWL("[mic] stage={1} err={2} cat={3} mode={4} rate={5} inputs={6} route={7} in={8}", [
+            stage, code, session.category.rawValue, session.mode.rawValue,
+            String(describing: Int(session.sampleRate)), String(inputs), route, ins]))
+        #endif
+    }
+
     private func startAVCapture() -> Bool {
         #if os(iOS)
         if let session = avSession, session.isRunning, avOutput != nil { return true }
@@ -1128,22 +924,6 @@ private final class NativeMicrophone: NSObject, AVCaptureAudioDataOutputSampleBu
             if failures <= 3 { onLog?(CWL("麦克风转换失败：{1}", [String(describing: error.localizedDescription)])) }
         }
     }
-    /// AudioQueue 送来的是 48k / 单声道 / 16bit 原始 PCM，包成 AVAudioPCMBuffer 走同一条
-    /// 转换 + Opus 打包 + UDP 上行链路。
-    private func feedInt16(_ pointer: UnsafePointer<Int16>, count: Int) {
-        guard count > 0,
-              let format = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 48000,
-                                         channels: 1, interleaved: true),
-              let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(count)),
-              let channel = buffer.int16ChannelData?[0] else { return }
-        buffer.frameLength = AVAudioFrameCount(count)
-        channel.update(from: pointer, count: count)
-        DispatchQueue.main.async { [weak self] in
-            guard let self, self.active else { return }
-            self.send(buffer)
-        }
-    }
-
     private func trackSilence(_ buffer: AVAudioPCMBuffer) {
         guard let channel = buffer.floatChannelData?[0] else { return }
         let frames = Int(buffer.frameLength)
@@ -1171,7 +951,7 @@ private final class NativeMicrophone: NSObject, AVCaptureAudioDataOutputSampleBu
             avSession = nil
             onLog?(CWL("mic_avcapture_stopped 仅停采集栈，音频会话与音乐未动"))
         }
-        aqMic?.stop(); aqMic = nil
+        micModeActive = false
         if installedTap { engine.inputNode.removeTap(onBus: 0); installedTap = false }
         engine.stop(); connection.cancel(); converter = nil; pending.removeAll()
         #if os(iOS)
