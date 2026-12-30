@@ -631,28 +631,12 @@ final class CarLifeSession {
                                              maxWidth: config.maxWidth, maxHeight: config.maxHeight)
             // v2.0.5r18：屏幕方向不再跟着「竖屏」设置翻转。用户要求 iPhone 侧永远横屏，
             // 车机自己等比显示；翻转会把横画面塞进竖窗口，车机一拉就是「扁扁的」。
-            // v2.0.5r24：车机画布方向跟着 CarPlay 画面方向走。
-            // 车机（含用安卓手机模拟的车机）常常只报一次面板竖尺寸 1080×2264，
-            // 屏幕转成横屏后并不重报；iPhone 画布固定 16:9 横屏，这里把画布换成 2264×1080，
-            // 车机横屏解码出来正好铺满，不会左右/上下留黑。内容不旋转、不拉伸。
-            var outW = auto.width
-            var outH = auto.height
-            let want = config.forcedOrientation
-            let wantLandscape = want == "landscape" || (want == "auto" && config.desiredLandscape)
-            let wantPortrait = want == "portrait"
-            var swapped = ""
-            if wantLandscape && outH > outW {
-                swap(&outW, &outH)
-                swapped = " swap→横屏 \(outW)x\(outH)"
-            } else if wantPortrait && outW > outH {
-                swap(&outW, &outH)
-                swapped = " swap→竖屏 \(outW)x\(outH)"
-            }
-            width = outW
-            height = outH
-            if !swapped.isEmpty || want != "auto" {
-                diagnostic("video_orientation want=\(want) peer=\(auto.width)x\(auto.height)\(swapped)")
-            }
+            // v2.0.5r26（用户 2026-12-30 拍板）：画布只认车机上报的尺寸，不再按 iPhone 画布方向去换横/竖。
+            // 13:58 日志 141/142 行是我上一版把 1080×2264 换成 2264×1080 发出去，车机竖面板收到横流
+            // 就压成一条扁的 —— 这就是「分辨率乱七八糟」。车机旋转后如果它重新上报（98311），
+            // 会重新走这里，按新值重设画布并重建编码器，不需要重连。
+            width = auto.width
+            height = auto.height
             if config.preferPortrait {
                 diagnostic("screen_portrait_request_ignored 输出保持横屏 \(width)x\(height)，竖屏车机由车机等比显示")
             }

@@ -5,8 +5,7 @@ import SwiftUI
 struct OutputDetailView: View {
     @EnvironmentObject private var engine: ProbeModel
     @EnvironmentObject private var display: DisplayStore
-    @AppStorage("carmix.canvas.fill") private var canvasFill = true
-    @AppStorage("carmix.hu.orientation") private var huOrientation = "auto"
+    @AppStorage("carmix.canvas.fill") private var canvasFill = false
 
     var body: some View {
         List {
@@ -47,25 +46,13 @@ struct OutputDetailView: View {
             }
             Section {
                 Picker(selection: $canvasFill) {
-                    Text("裁切铺满（默认，无黑边）").tag(true)
-                    Text("保持比例（补黑边）").tag(false)
+                    Text("保持比例（默认，留黑边）").tag(false)
+                    Text("裁切铺满（无黑边，两侧被裁）").tag(true)
                 } label: {
-                    line("rectangle.fill", .purple, "车机铺满方式", canvasFill ? "裁切铺满" : "补黑边")
+                    line("rectangle.fill", .purple, "车机铺满方式", canvasFill ? "裁切铺满" : "留黑边")
                 }
             } footer: {
                 Text("裁切铺满是把画面等比放大到铺满车机屏幕，超出边缘裁掉——没有黑边；保持比例会看到黑边。都不拉伸、不变形。")
-            }
-            Section {
-                Picker(selection: $huOrientation) {
-                    Text("自动（跟 CarPlay 画面方向）").tag("auto")
-                    Text("强制横屏（车机横着放）").tag("landscape")
-                    Text("强制竖屏（车机竖着放）").tag("portrait")
-                } label: {
-                    line("rectangle.split.2x1", .blue, "车机屏幕方向",
-                         huOrientation == "landscape" ? "横屏" : (huOrientation == "portrait" ? "竖屏" : "自动"))
-                }
-            } footer: {
-                Text("车机常常只报一次面板竖尺寸（1080×2264），横过来放之后不会重报。选「自动」时按 iPhone 横画面发对应的横尺寸（2264×1080），车机横屏解码就四边全满；车机确实竖着放就选「强制竖屏」。改完重新连一次生效。")
             }
             Section {
                 if engine.negotiated == "未协商" {

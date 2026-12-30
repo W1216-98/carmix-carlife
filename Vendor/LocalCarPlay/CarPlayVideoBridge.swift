@@ -202,8 +202,14 @@ final class CarPlayVideoBridge {
         let auxiliary = [kCVPixelBufferPoolAllocationThresholdKey as String: 6] as CFDictionary
         guard CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(nil, pool, auxiliary, &output) == kCVReturnSuccess,
               let output else { return }
-        // 用户要「车机铺满」：默认裁切铺满，而不是上下补黑边。
-        let fillMode = (UserDefaults.standard.object(forKey: "carmix.canvas.fill") as? Bool) ?? true
+        // v2.0.5r26（用户 2026-12-30 拍板）：车机画面留黑边、不裁不压。
+        // 竖面板 + 16:9 横画面裁切会把两侧削掉，用户明确要黑边。
+        let defaults = UserDefaults.standard
+        if !defaults.bool(forKey: "carmix.canvas.fill.schema") {
+            defaults.set(true, forKey: "carmix.canvas.fill.schema")
+            defaults.set(false, forKey: "carmix.canvas.fill")
+        }
+        let fillMode = (defaults.object(forKey: "carmix.canvas.fill") as? Bool) ?? false
         let geometry = CarLifeProjectionGeometry(sourceWidth: CVPixelBufferGetWidth(input), sourceHeight: CVPixelBufferGetHeight(input), outputWidth: width, outputHeight: height, fill: fillMode)
         let bounds = CGRect(x: 0, y: 0, width: width, height: height)
         let image = CIImage(cvPixelBuffer: input).transformed(by: CGAffineTransform(scaleX: geometry.scale, y: geometry.scale))

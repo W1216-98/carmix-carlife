@@ -1258,11 +1258,18 @@ final class ProbeModel: NSObject, ObservableObject {
             if let phase = CarLifeHandshakePhase.parse(line) { phaseTitle = CarLifeHandshakePhase.title(phase) }
         case .negotiate(let width, let height, let fps, let frameWidth, let frameHeight):
             guard videoTransport == nil || videoTransport == origin else { return }
+            // v2.0.5r26：车机旋转屏幕后如果重新上报（98311 再来一次），这里就能跟上：
+            // 记下旧尺寸，尺寸变了按新的重建编码器（startEncoding 里 key 变了自然会重建）。
+            let previousSize = (self.width, self.height)
+            let resized = previousSize.0 > 0 && (previousSize.0 != width || previousSize.1 != height)
             self.width = width; self.height = height; self.fps = fps
             if videoTransport == nil || videoTransport == origin {
                 videoTransport = origin
                 accessoryStreaming = origin == .wired
                 log("transport_negotiated origin=\(origin.rawValue)")
+            }
+            if resized {
+                log("video_resize_follow 车机重新上报画面尺寸 \(previousSize.0)x\(previousSize.1) → \(width)x\(height)，按新尺寸重设画布并重建编码器（不重连）")
             }
             negotiated = "\(width)×\(height) · \(fps) fps（请求 \(frameWidth)×\(frameHeight)）"
             actualFPS = fps
@@ -1362,12 +1369,19 @@ final class ProbeModel: NSObject, ObservableObject {
                 let now = ProcessInfo.processInfo.systemUptime
                 if now - lastIDRRetryAt > 1.0 {
                     lastIDRRetryAt = now
-                    if let idr = cachedIDR, cachedIDRKey == activeEncodeKey,
+                    // v2.0.5r26：13:58 日志里这段补发变成死循环 —— 49 次 retry，车机一直要画面、
+                    // 我们一直把缓存帧顶过去，画面始终不成立（黑屏），用户感受就是「退出去再进来又要重连」。
+                    // 限两次，之后只等编码器出新 IDR。
+                    if idrRetriesThisSession >= 2 {
+                        log("car_ui_instant_idr_giveup 本会话已补发 \(idrRetriesThisSession) 次缓存帧，车机仍要画面，只等编码器出新关键帧")
+                    } else if let idr = cachedIDR, cachedIDRKey == activeEncodeKey,
                        cachedIDREpoch == videoEpoch {
+                        idrRetriesThisSession += 1
                         send(idr, true)
-                        log("car_ui_instant_idr_retry 车机请求画面：补发缓存关键帧 bytes=\(idr.count) epoch=\(videoEpoch)")
+                        log("car_ui_instant_idr_retry 车机请求画面：补发缓存关键帧 bytes=\(idr.count) epoch=\(videoEpoch) 第\(idrRetriesThisSession)次")
                     } else {
-                        log("car_ui_instant_idr_stale 缓存关键帧尺寸和当前编码参数不一致，改要新关键帧")
+                        cachedIDR = nil
+                        log("car_ui_instant_idr_stale 缓存关键帧尺寸和当前编码参数不一致，作废缓存，改要新关键帧")
                     }
                 }
             }
@@ -2047,6 +2061,8 @@ final class ProbeModel: NSObject, ObservableObject {
     private var videoSend: ((Data, Bool) -> Void)?
     private var framesThisSession = 0
     private var lastIDRRetryAt: Double = 0
+    /// 本会话用缓存帧顶车机取画面请求的次数（限 2 次，避免 r26 前那个 49 次死循环）。
+    private var idrRetriesThisSession = 0
     private func startEncoding() {
         guard width > 0, height > 0, carPlay.isReady else { return }
         // Bind the negotiated link once. Per-frame main-actor tasks used to form an unbounded
@@ -2118,6 +2134,7 @@ final class ProbeModel: NSObject, ObservableObject {
         }
         activeEncodeKey = key
         framesThisSession = 0
+        idrRetriesThisSession = 0
         videoSend = send
         carPlay.bridge.start(width: encWidth, height: encHeight, fps: encFPS, bitrate: encBitrate) { frame in
             guard let bytes = frame.annexBAccessUnit() else { return }
