@@ -634,6 +634,13 @@ final class LocalCarPlaySource: ObservableObject {
         onAutoPlayRequest?("car_ui_reenter")
         onLog?("resume_after_reconnect 车机重连：播放键按状态机补，音乐与导航按原状态继续")
     }
+
+    /// v2.2.9（追加单 P0-1b）：单目标探测降级后重新广播配件服务，
+    /// 让车机侧有机会重新发现并重建 7 通道。
+    func refreshAdvertisementAfterDiscoveryFailure() {
+        receiver.republishServices()
+        onLog?("discovery_escalated_readvertise_requested 已请求重播 _tds-carkit 配件服务")
+    }
 }
 
 

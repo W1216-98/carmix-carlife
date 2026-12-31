@@ -450,8 +450,17 @@ final class LocalNativeReceiver {
         for session in sessions.values { session.media?.stop(); session.connection.cancel() }
         sessions.removeAll(); credentials = nil; touchSlots.reset()
     }
-    private func advertiseCarKitService(name: String, port: UInt16) {
-        carKitService?.stop()
+    /// v2.2.9（追加单 P0-1b）：发现降级时重新广播一次 _tds-carkit 服务，
+    /// 让车机侧有机会重新发现并重建 7 通道，而不是干等它周期性回连。
+    func republishServices() {
+        queue.async { [weak self] in
+            guard let self, let port = self.listeningPort, let config = self.lastConfiguration else { return }
+            self.advertiseCarKitService(name: config.name, port: port)
+            self.log("carplay_advertise_republish port=\(port) reason=discovery_escalated")
+        }
+    }
+
+    private func advertiseCarKitService(name: String, port: UInt16) {        carKitService?.stop()
         let service = NetService(domain: "local.", type: "_tds-carkit._tcp.", name: name, port: Int32(port))
         carKitService = service
         service.publish()

@@ -50,11 +50,25 @@ final class CarLifeServer: CarLifeSessionHost {
     /// 看着就像点了没反应。暂停后车机端就老实停在它自己的桌面上。
     private var discoveryPaused = false
     private var gateway: String?
+    /// v2.2.9（追加单 P0-1a）：档案里记下的上次网关。本轮 11:34:49~11:35:19 网关一直 unknown，
+    /// 降级时如果只靠实时 gateway 就退化成整段 253 扫描；用档案网关先做「网关+网段」小范围扫描，
+    /// 网段不匹配会被 discoveryPlan 自动拒掉，不会误打。
+    var fallbackGateway: String?
+    /// v2.2.9（最小补丁 P0-2a）：降级后的第一波「小范围扫描」候选（网关 + 档案 peer 邻域），
+    /// 打完一波就清空，后续才交给 discoveryPlan 分批扫，不是一上来全 253。
+    private var escalationSeed: [String] = []
     private var probeTicks = 0
     private var lastProbeTargets: [String] = []
     /// v2.2.4（用户修改单 P2）：上次握过手的车机地址。掉线后先只探它一个，
     /// 不要把 253 个地址从头扫一遍（20:04 日志里 peer_closed 后就扫了一整轮）。
     private var preferredProbePeer: String?
+    /// v2.2.9（追加单 P0-1）：单目标连续失败后强制降级到网段扫描。
+    /// 本轮日志 peer_primed=192.168.1.7 → discovery_unreachable attempts=15，
+    /// 15 次全打同一个地址、之后什么都不做，74 秒零连接。
+    private var forcedSubnet = false
+    private var escalatedPeers: [String] = []
+    /// 降级时通知上层重新 advertise（让车机有机会重新建 7 通道）。
+    var onDiscoveryEscalated: (() -> Void)?
     /// v2.2.7：本次 start 的时刻，用来打「启动 → 车机通道连上」的分段耗时。
     private var startedAt = Date()
     /// v2.2.5（用户 01:48 日志 P2）：把上次握过手的车机地址持久化。
@@ -105,6 +119,7 @@ final class CarLifeServer: CarLifeSessionHost {
             videoGate.reset()
             discoveryPlan = CarLifeDiscoveryPlan()
             probeFailures = 0; probeTicks = 0; lastProbeTargets = []
+            forcedSubnet = false; escalatedPeers = []; escalationSeed = []
             running = true
             runID = UUID()
             startedAt = Date()
@@ -162,6 +177,22 @@ final class CarLifeServer: CarLifeSessionHost {
         return true
     }
 
+    /// v2.2.9（最小补丁 P0-2a）：小范围扫描候选 —— 网关 + 档案 peer + 该 /24 的低址段（1~32）。
+    /// 车机几乎都落在低址 DHCP 段，比全段 253 快得多。
+    static func nearbyEscalationTargets(gateway: String?, peer: String?) -> [String] {
+        var out: [String] = []
+        func add(_ value: String?) {
+            guard let value, !value.isEmpty, !isLoopbackOrNonLAN(value), !out.contains(value) else { return }
+            out.append(value)
+        }
+        add(gateway); add(peer)
+        if let anchor = gateway ?? peer, let dot = anchor.range(of: ".", options: .backwards) {
+            let prefix = String(anchor[anchor.startIndex..<dot.lowerBound])
+            for host in 1...32 { add("\(prefix).\(host)") }
+        }
+        return out
+    }
+
     /// 内存里的探测目标同样要过一遍，脏的不再参与。
     static func viablePeerHint(_ value: String?) -> String? {
         guard let value, !value.isEmpty, !isLoopbackOrNonLAN(value) else { return nil }
@@ -173,6 +204,15 @@ final class CarLifeServer: CarLifeSessionHost {
         let own = CarLifeDiscovery.interfaceAddresses().map(\.address)
         // v2.2.5：车机一有会话就停探测（原来要等 authenticated，中间那几百毫秒还在扫 253 个地址）。
         if session == nil, peer == nil {
+            // v2.2.9（最小补丁 P0-2a）：单目标失败降级的 FIRST 动作 = 网关 + 档案 peer 邻域小范围扫，
+            // 一波打完再交给网段分批，避免一降级就 253 全扫、把车机应答淹掉。
+            if forcedSubnet, !escalationSeed.isEmpty {
+                let batch = escalationSeed
+                escalationSeed = []
+                let failed = prober.send(targets: batch)
+                log("discovery_nearby_scan targets=\(batch.count) \(batch.prefix(6)) failed=\(failed.count) iface=\(prober.boundInterface ?? "none") gateway=\(gateway ?? fallbackGateway ?? "-")")
+                return
+            }
             // The build has no multicast entitlement. Do not send broadcasts or probe twice.
             // v2.2.7（用户追加单）：持久化下来的 peer 必须是局域网地址。
             // 2.2.6 实测 02:53:04 一条 channel=2、invalidPayloadLength 的本机回环连接
@@ -186,15 +226,28 @@ final class CarLifeServer: CarLifeSessionHost {
                 log("peer_hint_purged value=\(s) 持久化的探测目标不是局域网地址，已清除")
                 stored = nil
             }
-            discoveryPlan.update(explicit: hint ?? stored ?? config.targetAddress,
-                                 gateway: gateway, own: own,
+            // v2.2.9（追加单 P0-1c）：探测必须从 Wi-Fi 接口出去。VPN 在时默认路由不在 en0，
+            // sendto 直接失败，日志里就只剩 discovery_unreachable。
+            // v2.2.9（最小补丁 P0-1a）：优先显式绑 en0（与车机同网段那条），
+            // 绝不能在 gateway=unknown 时按默认路由挑到 pdp_ip0(VPN) 发出去。
+            let lanCandidates = CarLifeDiscovery.attachedNetworkProvider()
+            if let net = lanCandidates.first(where: { $0.interfaceName == "en0" }) ?? lanCandidates.first,
+               prober.boundInterface != net.interfaceName {
+                prober.bind(interface: net.interfaceName)
+                log("discovery_bind_interface iface=\(net.interfaceName) address=\(net.address) bound=\(prober.boundInterface ?? "failed")")
+            }
+            // v2.2.9（追加单 P0-1a）：单目标连续失败就降级，别把 15 次都打同一个地址。
+            let explicitNow = forcedSubnet ? nil : (hint ?? stored ?? config.targetAddress)
+            let effectiveGateway = gateway ?? Self.viablePeerHint(fallbackGateway)
+            discoveryPlan.update(explicit: explicitNow,
+                                 gateway: effectiveGateway, own: own,
                                  networks: CarLifeDiscovery.attachedNetworkProvider())
             let targets = discoveryPlan.nextBatch()
             let progress = discoveryPlan.progress
             notify { $0.serverDidUpdateDiscovery(progress) }
             probeTicks += 1
             if probeTicks == 1 || targets != lastProbeTargets || probeTicks % 15 == 0 {
-                log("discovery_probe mode=\(progress.manual ? "manual" : "automatic") gateway=\(progress.gateway ?? "unknown") targets=\(targets) own=\(own) round=\(progress.round) attempted=\(progress.attempted)/\(progress.total)")
+                log("discovery_probe mode=\(progress.manual ? "manual" : "automatic") gateway=\(progress.gateway ?? "unknown") fallback=\(gateway == nil ? (effectiveGateway ?? "-") : "-") targets=\(targets) own=\(own) round=\(progress.round) attempted=\(progress.attempted)/\(progress.total)")
                 // v2.2.7（用户修正单 P1）：目标池的来源、过滤掉什么、最终几条、里面有没有回环，
                 // 必须落盘，否则下次还是靠猜（2.2.6 那 12 轮 127.0.0.1 就是这么瞎的）。
                 log("target_pool_validation source=\(discoveryPlan.lastSource) count=\(discoveryPlan.targets.count) rejected=\(discoveryPlan.lastRejected) has_loopback=\(discoveryPlan.targets.contains(where: CarLifeDiscoveryPlan.isLoopbackOrUnspecified)) gateway=\(progress.gateway ?? "unknown") own=\(own)")
@@ -203,9 +256,34 @@ final class CarLifeServer: CarLifeSessionHost {
             let failed = prober.send(targets: targets)
             if !failed.isEmpty {
                 probeFailures += 1
-                if probeFailures == 1 || probeFailures % 15 == 0 {
+                if probeFailures <= 6 || probeFailures % 15 == 0 {
                     log("discovery_unreachable targets=\(failed) attempts=\(probeFailures)")
                 }
+                // v2.2.9（最小补丁 P0-2）：2 拍失败即降级（每拍 2 秒），保证 discovery_unreachable
+                // 之后 ≤3 秒必有下一动作，不再等 15 次、更不停在 listening 干等 74 秒。
+                if probeFailures >= 2, !forcedSubnet {
+                    forcedSubnet = true
+                    escalatedPeers = failed
+                    let reason = prober.boundInterface == nil ? "bind_failed" : "single_target_unreachable"
+                    log("discovery_escalated reason=\(reason) failures=\(probeFailures) peer=\(failed) iface=\(prober.boundInterface ?? "none") 改为网关+网段扫描并重新广播")
+                    // 让上层重新 advertise，给车机机会重建 7 通道（P0-1b）。
+                    escalationSeed = Self.nearbyEscalationTargets(gateway: gateway ?? Self.viablePeerHint(fallbackGateway),
+                                                                  peer: preferredProbePeer ?? self.peer)
+                    log("discovery_nearby_plan seed=\(escalationSeed.count) \(escalationSeed.prefix(6)) 先扫网关与档案 peer 邻域（非 253 全扫）")
+                    onDiscoveryEscalated?()
+                }
+                if probeFailures >= 2 {
+                    let hint: String
+                    if gateway == nil { hint = "网关未就绪(gateway=unknown)，已用网段扫描" }
+                    else if prober.boundInterface == nil { hint = "探测没绑到 Wi-Fi 接口，包可能没发出去" }
+                    else { hint = "车机未响应，请确认车机已进入 CarLife 并和 iPhone 在同一 Wi-Fi" }
+                    if probeFailures == 2 || probeFailures % 10 == 0 {
+                        log("discovery_hint reason=\(gateway == nil ? "gateway_unknown" : (prober.boundInterface == nil ? "interface_unbound" : "peer_changed")) hint=\(hint)")
+                    }
+                }
+            } else if probeFailures > 0 {
+                // 有应答（sendto 成功且后续通道建立）就把降级状态清掉，下次仍可先打单目标。
+                probeFailures = 0
             }
         }
         // Discovery is paused while the head unit is authenticated. Log the resume so a long
@@ -226,7 +304,23 @@ final class CarLifeServer: CarLifeSessionHost {
     /// NWPath can arrive after Start or change after joining the car hotspot. Update the
     /// preference without destroying the seven listeners or pinning a stale gateway forever.
     func updateGateway(_ value: String?) {
-        queue.async { [weak self] in self?.gateway = value }
+        queue.async { [weak self] in
+            guard let self else { return }
+            let changed = self.gateway != value
+            self.gateway = value
+            // v2.2.9（追加单 P0-1c）：网关迟到 29 秒这件事本轮实测过（11:34:50 unknown →
+            // 11:35:19 才 updated）。一就绪立刻补发一次探测 + 重算目标池，不等下一个 2 秒节拍。
+            if changed, value != nil, self.running, self.session == nil {
+                // v2.2.9（最小补丁 P0-1b）：网关迟到 29 秒期间发出的探测全打在 gateway=unknown 上，
+                // 网关一就绪就把降级状态清一次、立即按单目标重发，不等下一个 2 秒节拍、也不等下一轮。
+                let wasEscalated = forcedSubnet
+                forcedSubnet = false
+                probeFailures = 0
+                escalationSeed = []
+                self.log("discovery_regateway_resend gateway=\(value ?? "-") was_escalated=\(wasEscalated) 网关就绪，立即补发一次单目标探测")
+                self.sendProbe()
+            }
+        }
     }
 
     /// v2.2.8（最终清单 P0-2a）：冷启动先给一个「上轮成功 peer」当单目标，
@@ -324,6 +418,8 @@ final class CarLifeServer: CarLifeSessionHost {
     }
 
     var isDiscoveryPaused: Bool { discoveryPaused }
+    /// v2.2.9（追加单 P1）：单目标失败已降级为网段扫描，供 listening_idle 说明卡在哪一侧。
+    var isEscalated: Bool { forcedSubnet }
 
     /// v2.2.7（用户修正单 P1）：最近一轮实际发出去的目标，给空窗告警判断「目标池是否有效」。
     var lastProbeTargetsPublic: [String] { lastProbeTargets }
@@ -420,8 +516,22 @@ final class CarLifeServer: CarLifeSessionHost {
         self.peer = peer
         // v2.2.7（用户追加单 P1 可观测）：projection_start → 车机通道连上的分段耗时。
         if channel == 1 {
+            // v2.2.9（追加单 P0-1）：车机真回来了，清掉降级状态与失败计数，
+            // 下次掉线仍可以先用单目标少扫一轮。
+            if forcedSubnet || probeFailures > 0 {
+                log("discovery_escalation_reset reason=channel_connected peer=\(peer) failures=\(probeFailures)")
+            }
+            forcedSubnet = false
+            probeFailures = 0
+            escalatedPeers = []
+            escalationSeed = []
             let cost = Int(Date().timeIntervalSince(startedAt) * 1000)
             log("carlife_channel_connected channel=\(channel) peer=\(peer) since_server_start_ms=\(cost)")
+            // v2.2.9（最小补丁 P0-2d）：车机一连上就把成功 peer / 接口 / 网关一起落盘，
+            // 别等断开才记 —— 断开前被系统杀掉就白连了，下次冷启动又没单目标可探。
+            preferredProbePeer = peer
+            UserDefaults.standard.set(peer, forKey: persistentPeerKey)
+            log("peer_primed_saved value=\(peer) iface=\(prober?.boundInterface ?? "-") gateway=\(gateway ?? fallbackGateway ?? "-") 已落盘，下次冷启动按单目标探测")
         } else {
             log("carlife_channel_connected channel=\(channel) peer=\(peer)")
         }

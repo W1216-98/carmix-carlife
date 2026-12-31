@@ -246,6 +246,23 @@ final class CarLifeProber {
         return failed
     }
 
+    /// v2.2.9（追加单 P0-1c）：把探测 socket 钉在 Wi-Fi 接口上。
+    /// 手机同时开着 VPN 时默认路由不在 en0，sendto 会直接 ENETUNREACH ——
+    /// 日志里的 discovery_unreachable 不是「发出去没人应答」，是根本发不出去。
+    /// 绑定后包一定从 en0 出去，targets 才真正抵达车机。
+    private(set) var boundInterface: String?
+    func bind(interface name: String?) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard handle >= 0, let name, !name.isEmpty else { return }
+        let index = if_nametoindex(name)
+        guard index != 0 else { return }
+        var value = index
+        let result = setsockopt(handle, IPPROTO_IP, IP_BOUND_IF, &value,
+                                socklen_t(MemoryLayout<UInt32>.size))
+        boundInterface = result == 0 ? name : nil
+    }
+
     func close() {
         lock.lock()
         defer { lock.unlock() }

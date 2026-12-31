@@ -319,6 +319,8 @@ final class ProbeModel: NSObject, ObservableObject {
     private var idleTimer: Timer?
     private var idleSince: TimeInterval?
     private var idleWarned = false
+    /// v2.2.9（追加单 P1）：下一条 listening_idle 的最早时间（5 秒节奏）。
+    private var idleNextWarnAt: TimeInterval = 0
     private var memoryWarningCount = 0
     private var backgroundAssertionCount = 0
     var resolvedAudioRoute: CarLifeAudioRoute { audioRoute }
@@ -870,24 +872,31 @@ final class ProbeModel: NSObject, ObservableObject {
         let t = ProcessInfo.processInfo.systemUptime
         if let since = idleSince {
             let waited = t - since
-            if waited >= 2, !idleWarned {
+            // v2.2.9（追加单 P1）：原来 2 秒打一条就静默 74 秒。改成超 5 秒后每 5 秒一条，
+            // 并标明「在等探测 / 在等降级 / 在等车机」，让长时间空窗在日志里看得见。
+            if waited >= 5, t >= idleNextWarnAt {
                 idleWarned = true
+                idleNextWarnAt = t + 5
                 let paused = server?.isDiscoveryPaused ?? false
+                let escalated = server?.isEscalated ?? false
                 let targets = server?.lastProbeTargetsPublic ?? []
                 let hasLoopback = targets.contains(where: CarLifeDiscoveryPlan.isLoopbackOrUnspecified)
                 let valid = !targets.isEmpty && !hasLoopback
                 let where_: String
                 if paused {
                     where_ = "discovery 被暂停，未发探测包，在等我们自己恢复探测"
+                } else if escalated {
+                    where_ = "单目标连续失败已降级为网段扫描，在等降级扫描命中或车机主动回连"
                 } else if valid {
                     where_ = "探测已发出（\(targets.count) 个目标 \(targets.prefix(3).joined(separator: ","))），在等车机回连"
                 } else {
                     where_ = "目标池无效 count=\(targets.count) has_loopback=\(hasLoopback)，没发出有效探测"
                 }
-                log("listening_idle peer=- seconds=\(String(format: "%.1f", waited)) still=\(where_)")
+                log("listening_idle peer=- seconds=\(String(format: "%.1f", waited)) escalated=\(escalated) still=\(where_)")
             }
         } else {
             idleSince = t
+            idleNextWarnAt = t + 5
         }
     }
 
@@ -916,13 +925,22 @@ final class ProbeModel: NSObject, ObservableObject {
             let silence: Double = firstMediaAt > 0
                 ? ProcessInfo.processInfo.systemUptime - firstMediaAt
                 : (videoSetupAt > 0 ? ProcessInfo.processInfo.systemUptime - videoSetupAt : 0)
-            if silence > 10 {
-                log("background_health_silence real=0 持续 \(Int(silence))s，主动补播放键拉回音乐")
-                // v2.2.9（P0-3 新 b）：声音还留在手机上时补键无效 —— 先把常驻热栈释放、把路由
-                // 交回 CarAudio，再补键。这里刻意不 setCategory（反复切类别正是 560557684 / -50 来源）。
-                CarPlayAudio.releaseVoiceHotStack(reason: "health_silence_route_reset")
+            // v2.2.9（追加单 P0-2a）：车机层没连上 / 102 流不存在时，补键与 route_reset 全是空操作，
+            // 还会释放会话级常驻热栈（与「语音一次过」补丁直接冲突）。
+            // 这里只打一条「等待车机连接」，不发键、不 route_reset、不释放热栈。
+            if videoTransport == nil || videoSetupAt <= 0 {
+                if !healthWaitingLogged {
+                    healthWaitingLogged = true
+                    log("background_health_waiting peer=- 车机 7 通道未建立 / 102 流不存在，不补键、不做 route_reset、不释放常驻热栈（只等待车机连接）")
+                }
+            } else if silence > 10, ProcessInfo.processInfo.systemUptime - lastHealthPlayAt > 30 {
+                // 同源 30 秒最小间隔：原来每 15 秒心跳都发一次，一轮 74 秒发了 5 次（sent=4~8）。
+                lastHealthPlayAt = ProcessInfo.processInfo.systemUptime
+                healthWaitingLogged = false
+                log("background_health_silence real=0 持续 \(Int(silence))s，102 已建但无真实包，补播放键拉回音乐")
+                // v2.2.9（追加单 P0-2c）：只把路由交回 CarAudio，不 setCategory、不释放常驻热栈。
                 BackgroundKeepAlive.restoreAllAfterCapture()
-                log("health_silence_route_reset 已释放常驻热栈并把路由交回 CarAudio，再补播放键")
+                log("health_silence_route_reset 路由交回 CarAudio（常驻热栈保持，不释放）")
                 tryAutoPlayMusic(reason: "health_silence")
             }
         }
@@ -1026,6 +1044,15 @@ final class ProbeModel: NSObject, ObservableObject {
            let profile = profiles.first(where: { $0.id == id }),
            let peer = profile.peer, !peer.isEmpty { return peer }
         return profiles.compactMap(\.peer).first { !$0.isEmpty }
+    }
+
+    /// v2.2.9（追加单 P0-1a）：档案里记着的网关，供探测降级时先做小范围扫描。
+    private var savedWiFiGateway: String? {
+        let profiles = wifiStore.profiles
+        if let id = selectedWiFiProfileID,
+           let profile = profiles.first(where: { $0.id == id }),
+           let saved = profile.gateway, !saved.isEmpty { return saved }
+        return profiles.compactMap(\.gateway).first { !$0.isEmpty }
     }
 
     /// v2.2.7（用户修正单 P0-3）：网关暂缺时用已存档案的 gateway 推导，
@@ -1258,9 +1285,21 @@ final class ProbeModel: NSObject, ObservableObject {
                 // 塞进去当单目标，第一轮探测就打车机，别从 253 个地址里排队找。
                 server.primePreferredPeer(UserDefaults.standard.string(forKey: "carmix.lastPeer")
                                             ?? savedWiFiPeer)
+                // v2.2.9（追加单 P0-1a）：档案里记过的网关也一起喂进去。本轮实测 11:35:19 才拿到
+                // 网关，之前 30 秒里一降级就只能整段扫 253；有档案网关就先做「网关+网段」小范围扫描。
+                server.fallbackGateway = savedWiFiGateway
                 if audioRoute.usesCarLifeAudio {
                     carPlay.audioBridge.setSink { [weak server] lane, bytes, stamp in
                         server?.sendPCM(lane, data: bytes, timestamp: stamp)
+                    }
+                }
+                // v2.2.9（追加单 P0-1b）：单目标探测失败降级时，重新 advertise 一遍配件服务，
+                // 让车机侧有机会重新发现并建 7 通道，不再干等它周期性回连。
+                server.onDiscoveryEscalated = { [weak self] in
+                    DispatchQueue.main.async {
+                        guard let self else { return }
+                        self.carPlay.refreshAdvertisementAfterDiscoveryFailure()
+                        self.log("discovery_escalated_readvertise 已重新广播 CarPlay 配件服务，等车机重建 7 通道")
                     }
                 }
                 try server.start()
@@ -1548,6 +1587,32 @@ final class ProbeModel: NSObject, ObservableObject {
         case .log(let line):
             log(line)
             if let phase = CarLifeHandshakePhase.parse(line) { phaseTitle = CarLifeHandshakePhase.title(phase) }
+            // v2.2.9（追加单 P1）：启动 → 探测 → 降级 → 车机通道连上的分段耗时，单条落盘。
+            // v2.2.9（追加单 P1）：探测失败的原因要用户看得见，不只落在日志里。
+            if let range = line.range(of: "hint="), line.hasPrefix("discovery_hint") {
+                phaseTitle = String(line[range.upperBound...])
+            }
+            if line.hasPrefix("carlife_channel_connected"), line.contains("channel=1") {
+                let now = ProcessInfo.processInfo.systemUptime
+                let toProbe = projectionStartAt > 0 ? Int((now - projectionStartAt) * 1000) : -1
+                log("connect_timeline projection_start→channel_connected ms=\(toProbe)（验收 ≤3000ms，车机在线时）")
+                // v2.2.9（语音补丁 P0-4 新 a）：热栈必须会话级常驻，所以在 7 通道一连上就挂，
+                // 不等 98311 transport_negotiated（本轮实测它根本没来，热栈就一直没 arm）。
+                CarPlayAudio.armVoiceHotStack()
+                log("voice_hotstack_armed_on_channel 车机通道已建立，挂上会话级常驻热栈")
+                healthWaitingLogged = false
+            } else if line.hasPrefix("discovery_escalated") || line.hasPrefix("discovery_unreachable") {
+                let now = ProcessInfo.processInfo.systemUptime
+                let cost = projectionStartAt > 0 ? Int((now - projectionStartAt) * 1000) : -1
+                let evt = line.hasPrefix("discovery_escalated") ? "escalated" : "unreachable"
+                log("connect_timeline projection_start→escalation ms=\(cost) event=\(evt)")
+            } else if line.hasPrefix("carplay_first_real_video") || line.hasPrefix("streaming ") || line.contains("98313") {
+                let now = ProcessInfo.processInfo.systemUptime
+                let cost = projectionStartAt > 0 ? Int((now - projectionStartAt) * 1000) : -1
+                let stage = line.hasPrefix("carplay_first_real_video") ? "first_real_video"
+                    : (line.contains("98313") ? "video_request_98313" : "streaming")
+                log("connect_timeline projection_start→\(stage) ms=\(cost)")
+            }
         case .negotiate(let width, let height, let fps, let frameWidth, let frameHeight):
             guard videoTransport == nil || videoTransport == origin else { return }
             // v2.0.5r26：车机旋转屏幕后如果重新上报（98311 再来一次），这里就能跟上：
@@ -1777,6 +1842,7 @@ final class ProbeModel: NSObject, ObservableObject {
         }
         if carPlay.isReady {
             log("projection_start trigger=\(trigger.rawValue) source=ready")
+            projectionStartAt = ProcessInfo.processInfo.systemUptime
             start()
             return
         }
@@ -1788,6 +1854,7 @@ final class ProbeModel: NSObject, ObservableObject {
         }
         if hasWiFiAddress {
             log("projection_start trigger=\(trigger.rawValue) source=starting")
+            projectionStartAt = ProcessInfo.processInfo.systemUptime
             startLocalCarPlay()
             return
         }
@@ -2148,6 +2215,17 @@ final class ProbeModel: NSObject, ObservableObject {
     /// 门控：iPhone 那边 status=1（正在播）就不发；语音采集与 duck 期间不发；会话级最多 2 次。
     private func tryAutoPlayMusic(reason: String) {
         guard autoPlayAfterConnect, isRunning, audioRoute.usesCarLifeAudio else { return }
+        // v2.2.9（追加单 P0-2a）：前置条件是「车机层真连上 + 102 流真存在 + 路由可用」。
+        // 强制豁免只免配额，不免前置条件 —— 11:34:57~11:35:57 那 5 次补键全打在
+        // 「车机 7 通道没见过、102 流不存在」的空链路上，纯空转。
+        guard videoTransport != nil else {
+            log("play_suppressed reason=no_carlife_session source=\(reason) 车机 7 通道未建立，不补键")
+            return
+        }
+        guard videoSetupAt > 0 else {
+            log("play_suppressed reason=no_media_stream source=\(reason) 102 流不存在，补键无效")
+            return
+        }
         // v2.2.9（P0-3 新 b）：两个兜底源强制豁免 —— 不受配额、不被 suppressed。
         // first_media_audio（102 首个真实音频包到达）与 health_silence（real=0 持续）是唯一
         // 确定有效的发键时刻，这条链不能再被任何去重/配额/退避挡住。
@@ -2596,6 +2674,12 @@ final class ProbeModel: NSObject, ObservableObject {
     private var realAudioTotal: Int { CarLifeDiag.shared.realPacketCount }
     /// v2.2.9（P0-3 新 b）：102 SETUP 后首包超时只补一次，避免心跳里反复催。
     private var firstMediaAudioNudged = false
+    /// v2.2.9（追加单 P0-2）：车机未连时只打一条「等待车机连接」，别每 15 秒刷一遍。
+    private var healthWaitingLogged = false
+    /// v2.2.9（追加单 P0-2a）：health_silence 同源最小间隔（秒）。
+    private var lastHealthPlayAt: Double = 0
+    /// v2.2.9（追加单 P1）：projection_start 的时刻，用于打「启动→探测→降级→连上」分段。
+    private var projectionStartAt: Double = 0
     /// v2.2.6：102 首个真实音频包到达的时刻，用来打 gapFromSetup / 自动续播耗时。
     private var firstMediaAt: Double = 0
     private var videoSetupAt: Double = 0
