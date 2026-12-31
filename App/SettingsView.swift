@@ -100,6 +100,10 @@ struct SettingsView: View {
                     NavigationLink { PCMInfoView() } label: {
                         row("waveform", .teal, "声音格式与音量", detail: nil)
                     }
+                    // v2.3.1（用户 20:50 需求）：对标他截的「上次连接的声音」页。
+                    NavigationLink { LastSoundView() } label: {
+                        row("music.note.list", .green, "上次连接的声音", detail: engine.lastSound?.displayName)
+                    }
                     NavigationLink { CarPlayResetView() } label: {
                         row("arrow.counterclockwise.circle.fill", .red, "重置与恢复", detail: nil)
                     }
@@ -1317,6 +1321,76 @@ struct TrafficView: View {
             }
         }
         .navigationTitle("上网流量统计")
+    }
+}
+
+/// v2.3.1（用户 20:50 截图需求）：上次连接里播放过的声音来源。
+/// 数据来自上次 CarPlay 会话中 iOS 经 0x5001 now playing 下发的 app / 曲名 / 艺人，
+/// 格式那几行是 CarLife 协议固定值。没有音频数据、不占空间。
+struct LastSoundView: View {
+    @EnvironmentObject private var engine: ProbeModel
+    @State private var confirmClear = false
+
+    var body: some View {
+        Form {
+            if let sound = engine.lastSound {
+                Section {
+                    HStack(alignment: .top, spacing: 12) {
+                        Image(systemName: "music.note")
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .frame(width: 30, height: 30)
+                            .background(Color.green, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(sound.displayName).font(.body)
+                            Text("↑ \(sound.sampleText)")
+                                .font(.footnote.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                            Text(sound.detail)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Text(Self.stampText(sound.at))
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.tertiary)
+                        }
+                    }
+                    .padding(.vertical, 2)
+                } header: {
+                    Text("上次连接的声音")
+                } footer: {
+                    Text("来源与曲名是上次连接时 iOS 下发的 now playing 信息（0x5001）；音频格式是 CarLife 单音轨固定值，音乐、导航、微信语音都混在这一路里送。")
+                }
+                Section {
+                    Button(role: .destructive) {
+                        confirmClear = true
+                    } label: {
+                        Text("清除这条记录")
+                    }
+                }
+            } else {
+                Section {
+                    Text("还没有记录。")
+                        .foregroundStyle(.secondary)
+                } footer: {
+                    Text("连上车机、在 CarPlay 里放一次声音后，这里会留下当时的来源、曲名与格式。")
+                }
+            }
+        }
+        .navigationTitle("上次连接的声音")
+        .navigationBarTitleDisplayMode(.inline)
+        .confirmationDialog("清除上次连接的声音记录？", isPresented: $confirmClear, titleVisibility: .visible) {
+            Button("清除", role: .destructive) { engine.clearLastSound() }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("只删这条记录，不影响连接和播放。")
+        }
+    }
+
+    private static func stampText(_ date: Date) -> String {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "zh_CN")
+        f.dateFormat = "yyyy年M月d日 H:mm"
+        return f.string(from: date)
     }
 }
 

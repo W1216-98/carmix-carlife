@@ -20,6 +20,9 @@ final class ProbeModel: NSObject, ObservableObject {
     /// v2.3.0（用户 12:14 需求）：连接过的网关留档在首页「IP 地址」卡下面，可手动删。
     /// 只存非私密信息（网关 IP），密码仍在 Keychain，不在这里。
     @Published private(set) var gatewayHistory: [String] = []
+    /// v2.3.1：上一次连接里播放过的声音来源（首页/设置「上次连接的声音」页读它）。
+    @Published private(set) var lastSound: CarLifeLastSound?
+    private let lastSoundKey = "carmix.lastSound"
     private let gatewayHistoryKey = "carmix.gatewayHistory"
     private static let gatewayHistoryLimit = 6
     private let wifiPath = CarLifeWiFiPathMonitor()
@@ -553,6 +556,10 @@ final class ProbeModel: NSObject, ObservableObject {
             automaticDiscovery = defaults.bool(forKey: "automaticDiscovery")
         }
         gatewayHistory = (defaults.array(forKey: gatewayHistoryKey) as? [String]) ?? []
+        if let data = defaults.data(forKey: lastSoundKey),
+           let record = try? JSONDecoder().decode(CarLifeLastSound.self, from: data) {
+            lastSound = record
+        }
         hotspotSSID = defaults.string(forKey: "hotspotSSID") ?? ""
         // Migrate the old probe's plaintext password once; never log or store a new one in defaults.
         if let legacy = defaults.string(forKey: "hotspotPassword"), !legacy.isEmpty {
@@ -721,6 +728,7 @@ final class ProbeModel: NSObject, ObservableObject {
                 durationMS: state.durationMS)
             guard value != self.mediaMetadata else { return }
             self.mediaMetadata = value
+            self.rememberLastSound(state)
             if self.audioRoute.usesCarLifeAudio { self.restartLyricMarquee() }
         }
         carPlay.onRequestCarUI = { [weak self] in
@@ -1113,6 +1121,31 @@ final class ProbeModel: NSObject, ObservableObject {
         // 刚选中档案也算命中，同样允许自动起（冷启动换网这条路径）。
         triggerWiFiAutoStart(ssid: match.ssid)
     }
+    /// v2.3.1（用户 20:50 需求）：把上次连接里真正播放过的来源留档，供「上次连接的声音」页展示。
+    /// 只在来源有内容时记；空下发（暂停/清空）不覆盖已有记录，否则上次播放的东西会被抹掉。
+    private func rememberLastSound(_ state: IAP2NowPlayingState) {
+        let app = state.app.trimmingCharacters(in: .whitespacesAndNewlines)
+        let title = state.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let artist = state.artist.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !(app.isEmpty && title.isEmpty && artist.isEmpty) else { return }
+        var record = lastSound ?? CarLifeLastSound()
+        let changed = record.app != app || record.title != title || record.artist != artist
+        if !app.isEmpty { record.app = app }
+        if !title.isEmpty { record.title = title }
+        if !artist.isEmpty { record.artist = artist }
+        record.at = Date()
+        lastSound = record
+        if let data = try? JSONEncoder().encode(record) { defaults.set(data, forKey: lastSoundKey) }
+        if changed { log("last_sound_remembered app=\(record.app) title=\(record.title) artist=\(record.artist)") }
+    }
+
+    /// v2.3.1：「上次连接的声音」页的清除按钮。
+    func clearLastSound() {
+        lastSound = nil
+        defaults.removeObject(forKey: lastSoundKey)
+        log("last_sound_cleared 用户清除了上次连接的声音记录")
+    }
+
     /// v2.3.0：把用过的网关记进历史（首页可见、可删）。只收私有局域网 IPv4，去重、最新在前、最多 6 条。
     private func rememberGatewayInHistory(_ value: String) {
         let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2977,4 +3010,26 @@ private final class ProbeTransportObserver: CarLifeServerDelegate {
     func serverDidResumeVideo() { receive(.videoResumed) }
 
 
+}
+
+/// v2.3.1（用户 20:50：「上次连接的声音」）：上一次 CarPlay 会话里，iOS 通过 0x5001
+/// now playing 下发给我们的播放来源。只有 app / 曲名 / 艺人 / 时间，不含任何音频数据。
+struct CarLifeLastSound: Codable, Equatable {
+    var app: String = ""
+    var title: String = ""
+    var artist: String = ""
+    var at: Date = Date()
+    /// 这条音轨的实际参数（CarLife 协议写死的，不从别处读，避免显示与真实不符）。
+    var sampleText: String = "PCM 16-bit · 48 kHz · 立体声 · 1536 kbps"
+    var displayName: String {
+        if !app.isEmpty { return app }
+        if !title.isEmpty { return title }
+        if !artist.isEmpty { return artist }
+        return "未识别来源"
+    }
+    var detail: String {
+        if !title.isEmpty, !artist.isEmpty { return "\(title) — \(artist)" }
+        if !title.isEmpty { return title }
+        return app.isEmpty ? "只拿到来源名，没有曲名" : "只拿到来源名"
+    }
 }
