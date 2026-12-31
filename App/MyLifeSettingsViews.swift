@@ -320,20 +320,24 @@ struct MyLifeFunctionsView: View {
                 Text("打开时把 now playing 的曲名、艺人、时长下发给车机（0x5001）；关掉车机就不显示。")
             }
 
-            Section("MyLife 功能") {
+            Section {
                 Toggle("车机音乐焦点", isOn: $focus)
                 Toggle("快速连接（复用上次配置）", isOn: $fastConnect)
                 Toggle("断线自动恢复（保画面）", isOn: $keepPicture)
                 Toggle("断线自动恢复（全部恢复）", isOn: $fullRestore)
+            } header: {
+                Text("MyLife 功能")
             } footer: {
                 Text("车机音乐焦点：车机切到收音机等自己的声音时，手机音乐继续播、不跟着暂停。后三项决定断线后是只保画面还是整会话一起恢复。")
             }
 
-            Section("配置") {
+            Section {
                 LabeledContent("本机配置版本", value: configVersion == 0 ? "尚未生成" : "v\(configVersion)")
                 LabeledContent("连接开关修订号", value: configRevision == 0 ? "—" : "\(configRevision)")
                 LabeledContent("上次获取时间", value: fetchedAt == 0 ? "尚未获取" : Self.stamp(fetchedAt))
                 Button("重新读取本机配置") { reload() }
+            } header: {
+                Text("配置")
             } footer: {
                 Text("这里读的是这台 iPhone 上当前真正生效的配置快照（分辨率、帧率、方向、音频路由、语音与恢复开关），没有远端签名车型表；点一下重算并更新版本号。")
             }

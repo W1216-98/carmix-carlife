@@ -21,6 +21,15 @@ workflows:
             MARKETING_VERSION="$MARKETING_VERSION" CURRENT_PROJECT_VERSION="$CURRENT_PROJECT_VERSION" \
             build 2>&1 | tee build.log
           APP=build/Build/Products/Release-iphoneos/CarMixCarLife.app
+          # 编译失败时必须立刻失败，绝不打出没有主二进制的残缺包。
+          if ! grep -q "BUILD SUCCEEDED" build.log; then
+            echo "BUILD FAILED：见 build.log，拒绝打包"
+            exit 1
+          fi
+          if [ ! -f "$APP/CarMixCarLife" ]; then
+            echo "缺少主二进制 $APP/CarMixCarLife，拒绝打包"
+            exit 1
+          fi
           rm -rf out && mkdir -p out/Payload
           cp -R "$APP" out/Payload/
           cd out && zip -qry "../CarMix-互联_v${MARKETING_VERSION}_unsigned.ipa" Payload
