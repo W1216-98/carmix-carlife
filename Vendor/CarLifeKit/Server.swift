@@ -83,6 +83,10 @@ final class CarLifeServer: CarLifeSessionHost {
     /// 等于「hold 声明原地保留、转头又催车机连回来」自相矛盾，也是 2~3 秒重建的一部分成因。
     /// 从这个时刻起静默 6 秒：不 poke、不重扫，只看车机自己会不会回来。
     private var holdQuietUntil = Date.distantPast
+    /// v2.3.5（P0-5）：ProbeModel 声明「车机自己关了会话也保持」时，session 结束后不再主动 poke。
+    /// 02:36:08 那一轮 peer_close_hold 打了「不重建、不自动回连」，同秒却又 discovery_resumed +
+    /// discovery_probe targets=.8，两条逻辑互相打架。
+    private var holdPeerCloseWithoutPoke = false
     private var holdQuietSuppressed = 0
     /// v2.2.6：会话已关闭后被丢弃的视频帧数（观察「补帧补到死管道」用）。
     private var videoDroppedClosedCount = 0
@@ -250,10 +254,12 @@ final class CarLifeServer: CarLifeSessionHost {
             notify { $0.serverDidUpdateDiscovery(progress) }
             probeTicks += 1
             if probeTicks == 1 || targets != lastProbeTargets || probeTicks % 15 == 0 {
-                log("discovery_probe mode=\(progress.manual ? "manual" : "automatic") gateway=\(progress.gateway ?? "unknown") fallback=\(gateway == nil ? (effectiveGateway ?? "-") : "-") targets=\(targets) own=\(own) round=\(progress.round) attempted=\(progress.attempted)/\(progress.total)")
+                // v2.3.5（P1-1）：gateway 字段补上落盘来源，顺手记下探测绑的接口，
+                // 以后看一条就知道这轮是「网关+网段」还是「只剩整段扫」。
+                log("discovery_probe mode=\(progress.manual ? "manual" : "automatic") gateway=\(progress.gateway ?? effectiveGateway ?? "unknown") fallback=\(gateway == nil ? (effectiveGateway ?? "-") : "-") iface=\(prober.boundInterface ?? "unbound") source=\(discoveryPlan.lastSource) targets=\(targets) own=\(own) round=\(progress.round) attempted=\(progress.attempted)/\(progress.total)")
                 // v2.2.7（用户修正单 P1）：目标池的来源、过滤掉什么、最终几条、里面有没有回环，
                 // 必须落盘，否则下次还是靠猜（2.2.6 那 12 轮 127.0.0.1 就是这么瞎的）。
-                log("target_pool_validation source=\(discoveryPlan.lastSource) count=\(discoveryPlan.targets.count) rejected=\(discoveryPlan.lastRejected) has_loopback=\(discoveryPlan.targets.contains(where: CarLifeDiscoveryPlan.isLoopbackOrUnspecified)) gateway=\(progress.gateway ?? "unknown") own=\(own)")
+                log("target_pool_validation source=\(discoveryPlan.lastSource) count=\(discoveryPlan.targets.count) rejected=\(discoveryPlan.lastRejected) has_loopback=\(discoveryPlan.targets.contains(where: CarLifeDiscoveryPlan.isLoopbackOrUnspecified)) gateway=\(progress.gateway ?? effectiveGateway ?? "unknown") iface=\(prober.boundInterface ?? "unbound") own=\(own)")
                 lastProbeTargets = targets
             }
             let failed = prober.send(targets: targets)
@@ -406,6 +412,15 @@ final class CarLifeServer: CarLifeSessionHost {
                 self.discoveryPaused = true
                 self.log("discovery_paused reason=return_to_car_ui 车机停在 Android 桌面，不会再自己连回来")
             }
+        }
+    }
+
+    /// v2.3.5（P0-5）：由 ProbeModel 控制，车机自己关会话而 iPhone 侧 CarPlay 还在时，
+    /// 声明「保持」——session 结束后不 poke、不和车机自己的重连抢道。
+    func setHoldOnPeerClose(_ on: Bool) {
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.holdPeerCloseWithoutPoke = on
         }
     }
 
@@ -597,6 +612,9 @@ final class CarLifeServer: CarLifeSessionHost {
                 if Date() < self.holdQuietUntil {
                     self.holdQuietSuppressed += 1
                     self.log("discovery_poked suppressed reason=car_ui_hold count=\(self.holdQuietSuppressed) peer=\(self.peer ?? "none")")
+                } else if self.holdPeerCloseWithoutPoke {
+                    self.holdQuietSuppressed += 1
+                    self.log("discovery_poked suppressed reason=peer_close_hold count=\(self.holdQuietSuppressed) peer=\(self.peer ?? "none") 等车机自己续会话，不抢道")
                 } else {
                     self.probeTicks = 0
                     self.sendProbe()

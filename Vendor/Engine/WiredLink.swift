@@ -55,6 +55,10 @@ final class CarLifeWiredLink: NSObject, StreamDelegate, CarLifeSessionHost {
     var forcedOrientation = "auto"
     /// 「显示 → 帧率上限」手动值；0 = 自动，听对端。
     var preferredFPS = 0
+    /// v2.3.5（P0-4）：有线扫不到配件时把已等待秒数报上去，由 ProbeModel 决定回无线主链。
+    /// 原来 count=0 也照样进 listening，探测池空、epoch 每 2~3 秒涨一次，用户体感「点了没反应」。
+    var onNoAccessory: ((Double) -> Void)?
+    private var emptyScans = 0
     private var startedAt: Double = 0
     private var firstReadHeader = ""
     private var scanFingerprint = ""
@@ -154,10 +158,13 @@ final class CarLifeWiredLink: NSObject, StreamDelegate, CarLifeSessionHost {
         guard let found = accessories.first(where: {
             !CarLifeAccessoryProtocols.matching(declared: declaredProtocols, reported: $0.protocolStrings).isEmpty
         }) else {
+            emptyScans += 1
+            onNoAccessory?(now - startedAt)
             publish(.listening, reason: CarLifeWiredDiagnostics.waitingReason(
                 accessoryCount: accessories.count, hasMatch: false, elapsed: now - startedAt))
             return
         }
+        emptyScans = 0
         if candidateID != found.connectionID { attempts = 0; candidateID = found.connectionID }
         attempts += 1
         let matches = CarLifeAccessoryProtocols.matching(declared: declaredProtocols, reported: found.protocolStrings)

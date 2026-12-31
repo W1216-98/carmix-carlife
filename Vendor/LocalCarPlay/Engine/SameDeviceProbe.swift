@@ -112,7 +112,42 @@ final class SameDeviceProbe {
             deviceID: configuration.deviceID, wifi: wifi))
     }
     private func stage(_ message: String) { onLog?(message); onStage?(message) }
-    private func finish(_ message: String) { onLog?(message); stop(); onFinished?(message) }
+    /// v2.3.5（P1-4）：超时前先落一份分段快照，才分得清是「端口没在听 / 本机 iAP2 没起来 /
+    /// 0x4301 没发出去 / 控制连接没到」。原来只有一句「配件会话超时」，等于什么都没说。
+    func diagnosticsSnapshot() -> String {
+        var parts: [String] = []
+        parts.append("port=\(configuration.map { String($0.port) } ?? "none")")
+        parts.append("active=\(active)")
+        parts.append("linked=\(linked)")
+        parts.append("iap2_authenticated=\(authenticated)")
+        parts.append("identified=\(identified)")
+        parts.append("session_start_0x4301_sent=\(requested)")
+        parts.append("control_connected=\(controlConnected)")
+        parts.append("route_subscribed=\(routeSubscribed)")
+        return parts.joined(separator: " ")
+    }
+
+    /// 分级原因：只报「哪一段没到」，不写「检查 Wi-Fi 名称和密码」这种误导话术。
+    func timeoutDetail() -> String {
+        var reasons: [String] = []
+        if configuration?.port == nil { reasons.append("监听端口未就绪") }
+        if !linked { reasons.append("本机 iAP2 链路未建立") }
+        if !authenticated { reasons.append("iAP2 认证未完成") }
+        if !identified { reasons.append("配件识别未完成") }
+        if !requested { reasons.append("0x4301 未发出") }
+        if !controlConnected { reasons.append("系统本机控制连接未到达") }
+        if reasons.isEmpty {
+            reasons.append("各段均已就绪，仅控制连接未到达；候选原因是同名 Bonjour 重复发布让 iOS 拿到旧记录（待查）")
+        }
+        return reasons.joined(separator: " / ")
+    }
+
+    private func finish(_ message: String) {
+        onLog?("iap2_finish \(message) 快照[\(diagnosticsSnapshot())]")
+        onLog?(message)
+        stop()
+        onFinished?(message)
+    }
     private func ack() throws {
         try transport.send(IAP2Packet(control: 0x40, sequence: sequence, acknowledgement: acknowledgement, session: 0).encoded())
     }

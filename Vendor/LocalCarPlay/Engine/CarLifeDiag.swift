@@ -58,6 +58,16 @@ final class CarLifeDiag: NSObject {
     private var stream102SetupAt: Date?
     private var stream102Timer: DispatchSourceTimer?
     private var stream102RebuildCount = 0
+    /// v2.3.5：重建桩号。每触发一次重建 +1；真实音频包到达时把自己的桩号写上。
+    /// 校验改成「本次重建之后有没有新包」，不再拿累计 realTotal 跟固定基线比。
+    private var rebuildSeq = 0
+    private var lastRealPacketSeq = 0
+    /// v2.3.5 实测口径：02:35:34 SETUP type=102 gapFromTeardownMs=4858，
+    /// 车机重发 102 的 SETUP 实测要 4.858 秒，原 1.2 秒窗口差四倍、每次都必然误判。
+    /// 等待 8 秒（留 3 秒余量），校验 6 秒，重建上限 1 次。
+    static let stream102WaitSeconds: Double = 8.0
+    static let stream102VerifySeconds: Double = 6.0
+    static let stream102MaxRebuilds = 1
 
     // 元数据回归检测
     private var lastTitle: String?
@@ -165,6 +175,7 @@ final class CarLifeDiag: NSObject {
             aggReal += 1
             realTotal += 1
             lastRealAudioDate = Date()
+            lastRealPacketSeq = rebuildSeq
             if !firstPacketLogged {
                 firstPacketLogged = true
                 firstGap = stream102SetupAt.map { Int(Date().timeIntervalSince($0) * 1000) } ?? -1
@@ -206,48 +217,66 @@ final class CarLifeDiag: NSObject {
         dlog("stream", "SETUP type=\(streamType) format=\(format) gapFromTeardownMs=\(gap)")
         if streamType == 102 {
             cancelStream102Watchdog()
-            lock.lock(); firstPacketLogged = false; lock.unlock()
+            lock.lock()
+            firstPacketLogged = false
+            // v2.3.5：这里原来只复位 firstPacketLogged，rebuildCount 一直不清零。
+            // 一旦某次会话用掉额度，这条会话后面 102 再断就再也不重建，直接静音到底且无日志。
+            stream102RebuildCount = 0
+            rebuildSeq = 0
+            lastRealPacketSeq = 0
+            lock.unlock()
+            dlog("stream", "102 重新 SETUP，重建计数归零")
         }
     }
 
     private func armStream102Watchdog() {
         stream102Timer?.cancel()
         let t = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
-        // v2.1.7（用户要求）：阈值 2500ms → 1200ms。
-        t.schedule(deadline: .now() + 1.2)
+        // v2.3.5：1.2 秒 → 8 秒。依据 02:35:34 SETUP type=102 gapFromTeardownMs=4858，
+        // 车机重发要 4.858 秒，窗口比它短就必然把正常换流当掉线，拆掉整条链路。
+        t.schedule(deadline: .now() + CarLifeDiag.stream102WaitSeconds)
         t.setEventHandler { [weak self] in
             guard let self = self, self.enabled else { return }
             self.lock.lock()
             let stillDown = self.stream102SetupAt == nil
             self.lock.unlock()
             guard stillDown else { return }
-            self.triggerStream102Rebuild(reason: "no_resetup_1200ms")
+            self.triggerStream102Rebuild(reason: "no_resetup_8000ms")
         }
         t.resume()
         stream102Timer = t
     }
 
-    /// 重建一次，然后等 1.5 秒看真实音频包有没有回来；没有就再来一次，最多 2 次。
+    /// v2.3.5：重建一次，然后等 6 秒看有没有新的真实音频包；只允许 1 次，第二次失败只等不拆。
     private func triggerStream102Rebuild(reason: String) {
         lock.lock()
-        guard stream102RebuildCount < 2 else { lock.unlock(); return }
+        guard stream102RebuildCount < CarLifeDiag.stream102MaxRebuilds else {
+            lock.unlock()
+            dlog("stream", "102 重建已用完 \(stream102RebuildCount) 次额度，只等不拆（reason=\(reason)）")
+            return
+        }
         stream102RebuildCount += 1
         let attempt = stream102RebuildCount
-        let baseline = realTotal
+        let baselineSeq = rebuildSeq
+        rebuildSeq += 1
+        let packetsBefore = realTotal
         lock.unlock()
-        dlog("stream", "102 重建 attempt=\(attempt) reason=\(reason) realTotal=\(baseline)")
+        dlog("stream", "102 重建 attempt=\(attempt) reason=\(reason) realTotal=\(packetsBefore) 窗口=\(CarLifeDiag.stream102WaitSeconds)s/\(CarLifeDiag.stream102VerifySeconds)s")
         onStream102Rebuild?()
-        // 重建后 1.5 秒校验：真实音频包必须比基线多。
-        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 1.5) { [weak self] in
+        // v2.3.5：校验窗口 1.5 秒 → 6 秒，判据改成「本次重建之后有没有新的真实音频包」。
+        // 原来拿累计 realTotal 跟固定基线比，重建要走 7 通道 + 认证 + SETUP，1.5 秒内不可能出包，
+        // 必然判失败再拆一次（02:35:30 与 02:35:32 那两次就是这么连环出来的）。
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + CarLifeDiag.stream102VerifySeconds) { [weak self] in
             guard let self = self, self.enabled else { return }
             self.lock.lock()
-            let now = self.realTotal
+            let lastSeq = self.lastRealPacketSeq
+            let nowTotal = self.realTotal
             let done = self.stream102RebuildCount
             self.lock.unlock()
-            let grew = now > baseline
-            dlog("stream", "102 重建后校验 attempt=\(attempt) realTotal=\(now) 基线=\(baseline) "
-                 + (grew ? "已恢复" : "仍未恢复"))
-            guard !grew, done < 2 else { return }
+            let recovered = lastSeq > baselineSeq
+            dlog("stream", "102 重建后校验 attempt=\(attempt) 新包=\(recovered) realTotal=\(nowTotal) 重建前=\(packetsBefore) "
+                 + (recovered ? "已恢复" : "仍未恢复，只等不拆"))
+            guard !recovered, done < CarLifeDiag.stream102MaxRebuilds else { return }
             self.triggerStream102Rebuild(reason: "rebuild_verify_failed_\(attempt)")
         }
     }

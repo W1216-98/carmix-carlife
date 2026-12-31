@@ -297,7 +297,11 @@ final class LocalCarPlaySource: ObservableObject {
             probe.onFinished = { [weak self] message in
                 guard let self, self.run == epoch else { return }
                 if message.contains("未收到 CarPlay 控制连接") {
-                    self.stopped(.accessoryTimeout("配件认证已完成，但系统本机连接尚未到达"))
+                    // v2.3.5（P1-4）：不再一句「认证已完成但连接没来」糊过去，按分段报真实卡点。
+                    // 提示文案也由这段决定，别再把用户往「Wi-Fi 名称和密码」上引。
+                    let detail = self.probe.timeoutDetail()
+                    self.onLog?("carplay_accessory_timeout_detail detail=\(detail)")
+                    self.stopped(.accessoryTimeout(detail))
                 } else if message.contains("拒绝了配件") {
                     self.stopped(.accessoryRejected(message))
                 } else { self.stopped(.accessoryFailed(message)) }
@@ -345,6 +349,10 @@ final class LocalCarPlaySource: ObservableObject {
         let message = CarLifeSourceRecoveryPolicy.describe(reason)
         onLog?("carplay_source_stopped reason=\(message)")
         let action = recovery.decide(reason)
+        if case .accessoryTimeout = reason {
+            // v2.3.5（P1-4）：配件会话超时的退避单独一套（0.8→5 秒），不用 12/20 秒的长等。
+            onLog?("carplay_source_backoff reason=accessory_timeout action=\(action)")
+        }
         switch action {
         case .giveUp(let detail):
             fail(detail)

@@ -128,6 +128,17 @@ struct CarLifeSourceRecoveryPolicy {
         return min(maxDelay, firstDelay * pow(2, Double(attempt - 1)))
     }
 
+    /// v2.3.5（P1-4）：配件会话超时不是「源坏了」，是系统那一侧还没把控制连接交上来。
+    /// 这种情况重开 listener 的价值有限，退避要短、次数给够：0.8, 1.6, 3.2, 5, 5, 5 秒。
+    /// 原来用 1.5/3/6/12/20 的长等，超时本身已经 45~50 秒，再加 12/20 秒用户就当它卡死了。
+    static func delay(forAttempt attempt: Int, reason: CarLifeSourceStopReason) -> Double {
+        guard attempt > 0 else { return 0 }
+        if case .accessoryTimeout = reason {
+            return min(5, 0.8 * pow(2, Double(attempt - 1)))
+        }
+        return delay(forAttempt: attempt)
+    }
+
     mutating func decide(_ reason: CarLifeSourceStopReason) -> CarLifeSourceRecoveryAction {
         lastReason = reason
         guard Self.isRecoverable(reason) else { return .giveUp(Self.describe(reason)) }
@@ -135,7 +146,7 @@ struct CarLifeSourceRecoveryPolicy {
             return .giveUp("本机 CarPlay 已自动重试 \(attempts) 次仍失败：\(Self.describe(reason))")
         }
         attempts += 1
-        return .restart(attempt: attempts, delay: Self.delay(forAttempt: attempts))
+        return .restart(attempt: attempts, delay: Self.delay(forAttempt: attempts, reason: reason))
     }
 
     /// Only reasons that a retry can actually change are recoverable. A refused accessory

@@ -248,6 +248,8 @@ final class ProbeModel: NSObject, ObservableObject {
     private let wifiStore: CarLifeWiFiProfileStore
     private var server: CarLifeServer?
     private var wired: CarLifeWiredLink?
+    /// v2.3.5（P0-4）：有线扫不到配件已自动回无线主链，一次启动内只做一次。
+    private var wiredNoAccessoryFallback = false
     private var observer: ProbeTransportObserver?
     /// The USB tethering listener observer, present only while wired mode runs both transports.
     private var listenerObserver: ProbeTransportObserver?
@@ -754,7 +756,14 @@ final class ProbeModel: NSObject, ObservableObject {
                 if let resolved { self.rememberGatewayInHistory(resolved) }
                 self.server?.updateGateway(resolved)
                 self.refreshNetwork()
-                self.log("wifi_gateway_updated address=\(resolved ?? "unknown") discovery=\(self.automaticDiscovery ? "automatic" : "manual")")
+                // v2.3.5（P1-1）：NWPath 每 2 秒回调一次、值一模一样，原来每次都打一条，
+                // 8 分钟日志里 wifi_gateway_updated 45 条 / 43 个不同秒、同秒最多 2 条。
+                // 值没变就不再重复打，只在真正变化时落一条。
+                let shown = resolved ?? "unknown"
+                if self.lastLoggedGateway != shown {
+                    self.lastLoggedGateway = shown
+                    self.log("wifi_gateway_updated address=\(shown) discovery=\(self.automaticDiscovery ? "automatic" : "manual")")
+                }
             }
         }
         carPlay.onLog = { [weak self] in self?.log($0) }
@@ -793,7 +802,10 @@ final class ProbeModel: NSObject, ObservableObject {
                 self.firstMediaAt = nowUp
                 let gap = self.videoSetupAt > 0
                     ? Int((nowUp - self.videoSetupAt) * 1000) : -1
-                self.log("first_media_audio_gap gapFromSetup=\(gap)ms 102 首个真实音频包（验收 <2000ms）")
+                // v2.3.5（P1-3）：实测三档 5.0 / 15.9 / 33.4 秒，不是平均值，
+                // 而且其中一段是「我们催了关键帧、车机十几秒后才发」，责任不在本 App。
+                // 所以这里只记实际值并标出责任分段，不对总时长下「达标/未达标」判定。
+                self.log("first_media_audio_gap gapFromSetup=\(gap)ms 102 首个真实音频包（记录实际值，不设总时长验收线；责任分段：车机侧发首包慢 / App 收到未解码，仅对 App 可控段设限）")
                 self.tryAutoPlayMusic(reason: "first_media_audio")
             }
         }
@@ -810,7 +822,7 @@ final class ProbeModel: NSObject, ObservableObject {
                 guard let self else { return }
                 self.log(line)
                 if line.hasPrefix("carplay_bridge_failed"), self.isRunning {
-                    self.stop()
+                    self.stop(fromInternal: true)
                     self.status = CarLifeStatus(state: .failed, reason: "CarPlay 画面转码启动失败，请分享日志。")
                     self.phaseTitle = "画面转码启动失败"
                 }
@@ -831,7 +843,7 @@ final class ProbeModel: NSObject, ObservableObject {
                     self.log("source_lost_keep_transport auto_reconnect=true")
                     self.armAutoReconnect(reason: "source_lost")
                 } else {
-                    self.stop()
+                    self.stop(fromInternal: true)
                 }
             }
             // Auto-start is the default for a drive; a restart during a drive must not start
@@ -971,7 +983,7 @@ final class ProbeModel: NSObject, ObservableObject {
             let sinceSetup = ProcessInfo.processInfo.systemUptime - videoSetupAt
             if sinceSetup > 2.0 {
                 firstMediaAudioNudged = true
-                log("first_media_audio_late sinceSetup=\(Int(sinceSetup * 1000))ms 102 首包超 2s 未到，立即补键并催关键帧（验收 first_media_audio_gap<2000ms）")
+                log("first_media_audio_late sinceSetup=\(Int(sinceSetup * 1000))ms 102 首包超 2s 未到，立即补键并催关键帧（2s 只是「催」的触发线，不是验收线；验收见 first_media_audio_gap 的责任分段）")
                 tryAutoPlayMusic(reason: "first_media_late")
                 carPlay.requestKeyFrame()
             }
@@ -1296,7 +1308,7 @@ final class ProbeModel: NSObject, ObservableObject {
         }
         lastModeChangeAt = now()
         let restart = isRunning
-        stop()
+        stop(fromInternal: true)
         selection.select(mode)
         defaults.set(mode.rawValue, forKey: "connectionMode")
         log("mode_selected=\(mode.rawValue)")
@@ -1311,6 +1323,7 @@ final class ProbeModel: NSObject, ObservableObject {
         applyAudioBufferTarget()
         guard !isRunning else { return }
         returnedToCarUI = false
+        if selectedMode == .wired { wiredNoAccessoryFallback = false }
         // 用户主动「开始」= 退出保持推送状态，之后真掉线就照常自救。
         carUIHold = false
         guard carPlay.isReady else {
@@ -1343,6 +1356,7 @@ final class ProbeModel: NSObject, ObservableObject {
         }
         self.observer = mode == .wired ? accessoryObserver : listenerObserver
         self.listenerObserver = mode == .wired ? listenerObserver : nil
+        connectionStartedAt = ProcessInfo.processInfo.systemUptime
         log("connection_started mode=\(mode.rawValue) generation=\(generation)")
         do {
             switch mode {
@@ -1365,6 +1379,9 @@ final class ProbeModel: NSObject, ObservableObject {
                 link.forcedOrientation = huOrientationMode
                 link.preferredFPS = outputFrameCap
                 link.delegate = accessoryObserver
+                link.onNoAccessory = { [weak self] elapsed in
+                    Task { @MainActor in self?.handleWiredNoAccessory(elapsed: elapsed) }
+                }
                 wired = link
                 carPlay.audioBridge.setSink { [weak link] lane, bytes, stamp in
                     link?.sendPCM(lane, data: bytes, timestamp: stamp)
@@ -1427,16 +1444,25 @@ final class ProbeModel: NSObject, ObservableObject {
                 #endif
                 let target = targetAddress.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !automaticDiscovery, !CarLifeLocalRouting.isPrivateIPv4(target) {
-                    stop()
+                    stop(fromInternal: true)
                     phaseTitle = "请输入有效的局域网 IPv4 地址，或打开自动寻找车机"
                     return
                 }
                 // 随画面传输要在无线下也出声：车机 7 条 TCP 通道的第 3 条就是音频道。
                 config.usbAudioEnabled = audioRoute.usesCarLifeAudio
-                config.configureDiscovery(automatic: automaticDiscovery, savedAddress: target, gateway: effectiveGatewayAddress)
+                // v2.3.5（P1-1）：effectiveGatewayAddress 是非可选 String，空串会被当成
+                // 「网关已知但为空」，Discovery 的 viablePeerHint 直接把它丢掉，
+                // 于是 discovery_probe / target_pool_validation 全打 gateway=unknown。
+                let startupGateway: String? = effectiveGatewayAddress.isEmpty ? nil : effectiveGatewayAddress
+                config.configureDiscovery(automatic: automaticDiscovery, savedAddress: target, gateway: startupGateway)
                 let server = try CarLifeServer(config: config)
                 server.delegate = listenerObserver
                 self.server = server
+                // v2.3.5（P1-1）：启动瞬间网关已知就先喂进去；档案里记过的网关留作兜底。
+                if let startupGateway { server.updateGateway(startupGateway) }
+                if server.fallbackGateway?.isEmpty ?? true {
+                    server.fallbackGateway = startupGateway ?? savedWiFiGateway
+                }
                 // v2.2.8（最终清单 P0-2a）：先把上轮车机 IP（持久化 lastPeer / 档案 peer）
                 // 塞进去当单目标，第一轮探测就打车机，别从 253 个地址里排队找。
                 var primedPeer = UserDefaults.standard.string(forKey: "carmix.lastPeer") ?? savedWiFiPeer
@@ -1458,7 +1484,7 @@ final class ProbeModel: NSObject, ObservableObject {
                 }
                 // v2.2.9（追加单 P0-1a）：档案里记过的网关也一起喂进去。本轮实测 11:35:19 才拿到
                 // 网关，之前 30 秒里一降级就只能整段扫 253；有档案网关就先做「网关+网段」小范围扫描。
-                server.fallbackGateway = savedWiFiGateway
+                if server.fallbackGateway?.isEmpty ?? true { server.fallbackGateway = savedWiFiGateway }
                 if audioRoute.usesCarLifeAudio {
                     carPlay.audioBridge.setSink { [weak server] lane, bytes, stamp in
                         server?.sendPCM(lane, data: bytes, timestamp: stamp)
@@ -1481,7 +1507,7 @@ final class ProbeModel: NSObject, ObservableObject {
             startNavigationForwarding()
             applyIdleTimer()
         } catch {
-            stop()
+            stop(fromInternal: true)
             status = CarLifeStatus(state: .failed, reason: "启动失败：\(error)")
             log("start_failed mode=\(mode.rawValue) error=\(error)")
         }
@@ -1588,10 +1614,25 @@ final class ProbeModel: NSObject, ObservableObject {
         scheduleAutoReconnectTick()
     }
 
+    /// v2.3.5（P0-4）：有线模式扫不到配件，15 秒就自动回无线主链。
+    /// 02:32:04 / 02:32:19 / 02:32:36 三次 wired_scan count=0，状态机仍在 listening，
+    /// 探测池空、video_epoch 每 2~3 秒涨一次（1→64）、memWarn=1 一直挂着。
+    /// 这是用户体感「点了开始没反应」的真正原因，与实验开关无关（实验开关只跑本地回环测速）。
+    private func handleWiredNoAccessory(elapsed: Double) {
+        guard selectedMode == .wired, isRunning, !wiredNoAccessoryFallback else { return }
+        guard elapsed >= 15 else { return }
+        wiredNoAccessoryFallback = true
+        log("wired_no_accessory_fallback elapsed=\(Int(elapsed))s 有线扫不到配件，自动切回无线主链（count=0 不空转）")
+        // 程序自己切，不受「手点冷却」约束：冷却防的是连续手点，不是防自救。
+        lastModeChangeAt = 0
+        selectMode(.wireless)
+        log("wired_fallback_done mode=wireless")
+    }
+
     /// 只重建车机链路，不动本机 CarPlay 源：会话参数（分辨率、帧率、音频、导航订阅）由重新握手带回。
     private func rebuildTransportKeepingSource() {
         let keepConnecting = connectWhenReady || lastSessionWasLive
-        stop()
+        stop(fromInternal: true)
         connectWhenReady = keepConnecting
         start()
     }
@@ -1612,13 +1653,20 @@ final class ProbeModel: NSObject, ObservableObject {
         rebuildTransportKeepingSource()
     }
 
-    func stop() {
+    func stop(fromInternal: Bool = false) {
         stopAudioRouteGuard()
         stopListeningWatch()
         cancelAutoReconnect()
         cancelProjectionRetry()
-        // v2.2.9（语音补丁 P0-4 新 a）：用户主动停止 = 会话结束，这里才释放常驻热栈。
-        CarPlayAudio.releaseVoiceHotStack(reason: "user_stop")
+        // v2.3.5：只有用户真的按了停止才释放常驻热栈。
+        // 原来这行无条件执行，于是程序自己拆链（102 看门狗重建、换模式、重连）也会被打成
+        // reason=user_stop，热栈被拆掉。02:35:30 user_stop → 02:35:33 arm_reset →
+        // 02:35:35 start_failed，5 秒内三次打击就是这么来的。
+        if fromInternal {
+            log("voice_hotstack_kept reason=internal_stop")
+        } else {
+            CarPlayAudio.releaseVoiceHotStack(reason: "user_stop")
+        }
         // 用户主动「停止」= 退出保持推送状态。
         carUIHold = false
         stopLyricMarquee()
@@ -1663,7 +1711,7 @@ final class ProbeModel: NSObject, ObservableObject {
             return
         }
         lastModeChangeAt = now()
-        stop(); start()
+        stop(fromInternal: true); start()
     }
     private func applyIdleTimer() { UIApplication.shared.isIdleTimerDisabled = keepAwake && (isRunning || carPlay.isActive) }
 
@@ -1686,6 +1734,11 @@ final class ProbeModel: NSObject, ObservableObject {
                 // 之后还要等新 IDR 才变实时 —— 用户体感的定格就是这么来的。
                 if carUIHold, returnCarUIKeepsSession {
                     log("video_epoch_hold epoch=\(videoEpoch) reason=\(status.state) 回桌面保持推送：缓存帧与 epoch 都不作废")
+                } else if idle, (server?.lastProbeTargetsPublic ?? []).isEmpty {
+                    // v2.3.5（P0-4）：探测池空的时候不要空转推进 epoch。
+                    // 02:32:04~02:32:44 这段 epoch 从 1 涨到 18，纯粹是 listening 心跳在空刷，
+                    // 每次都把缓存关键帧作废，等真连上反而要多等一个 IDR。
+                    log("video_epoch_skipped epoch=\(videoEpoch) reason=\(status.state) 探测池为空 count=0，不空转推进")
                 } else {
                     videoEpoch += 1
                     cachedIDR = nil
@@ -1739,6 +1792,9 @@ final class ProbeModel: NSObject, ObservableObject {
                     accessoryStreaming = false
                     lastForwardedTurn = nil
                     if origin == .wired { server?.setExternalAccessoryActive(false) }
+                    // v2.3.5（P0-5）：声明「保持」，Server 侧就不在 session 结束时 poke，
+                    // 避免我们和车机自己的重连同时发起（02:36:08 那一秒的两边抢道）。
+                    server?.setHoldOnPeerClose(true)
                     if carUIHold {
                         discovery = "已返回车机桌面 · 连接与声音保持，点 CarLife 立刻接回"
                         log("car_ui_hold 车机回桌面导致的断开：桥与音频原地保留，不重建、不自动回连（保持推送中）")
@@ -1763,6 +1819,8 @@ final class ProbeModel: NSObject, ObservableObject {
                         : "车机已断开，等待重新回连"
                     if origin == .wired { server?.setExternalAccessoryActive(false) }
                     lastForwardedTurn = nil
+                    // v2.3.5（P0-5）：真掉线这条路要允许 Server 正常 poke，别继承上一条的保持态。
+                    server?.setHoldOnPeerClose(false)
                     // 不是用户主动回桌面，就是真掉线了：立刻开始自救，不用等用户去点开始。
                     if returnedToCarUI {
                         log("auto_reconnect_skipped reason=returned_to_car_ui")
@@ -1784,7 +1842,8 @@ final class ProbeModel: NSObject, ObservableObject {
             if line.hasPrefix("carlife_channel_connected"), line.contains("channel=1") {
                 let now = ProcessInfo.processInfo.systemUptime
                 let toProbe = projectionStartAt > 0 ? Int((now - projectionStartAt) * 1000) : -1
-                log("connect_timeline projection_start→channel_connected ms=\(toProbe)（验收 ≤3000ms，车机在线时）")
+                let fromConn = connectionStartedAt > 0 ? Int((now - connectionStartedAt) * 1000) : -1
+                log("connect_timeline connection_started→channel_connected ms=\(fromConn)（验收 ≤3000ms 指这一口径；projection_start 起算=\(toProbe)ms；exp=\(experimentalEnabled ? 1 : 0)/\(crashResilientReconnect ? 1 : 0)/\(localTransportTest ? 1 : 0) 依次为总开关/闪退重连/本机传输）")
                 if !gatewayAddress.isEmpty { rememberGatewayInHistory(gatewayAddress) }
                 if let range = line.range(of: "peer=") {
                     let value = String(line[range.upperBound...].prefix(while: { $0 != " " }))
@@ -1799,13 +1858,15 @@ final class ProbeModel: NSObject, ObservableObject {
                 let now = ProcessInfo.processInfo.systemUptime
                 let cost = projectionStartAt > 0 ? Int((now - projectionStartAt) * 1000) : -1
                 let evt = line.hasPrefix("discovery_escalated") ? "escalated" : "unreachable"
-                log("connect_timeline projection_start→escalation ms=\(cost) event=\(evt)")
+                let connCost = connectionStartedAt > 0 ? Int((now - connectionStartedAt) * 1000) : -1
+                log("connect_timeline connection_started→escalation ms=\(connCost) event=\(evt)（projection_start 起算=\(cost)ms）")
             } else if line.hasPrefix("carplay_first_real_video") || line.hasPrefix("streaming ") || line.contains("98313") {
                 let now = ProcessInfo.processInfo.systemUptime
                 let cost = projectionStartAt > 0 ? Int((now - projectionStartAt) * 1000) : -1
                 let stage = line.hasPrefix("carplay_first_real_video") ? "first_real_video"
                     : (line.contains("98313") ? "video_request_98313" : "streaming")
-                log("connect_timeline projection_start→\(stage) ms=\(cost)")
+                let connCost2 = connectionStartedAt > 0 ? Int((now - connectionStartedAt) * 1000) : -1
+                log("connect_timeline connection_started→\(stage) ms=\(connCost2)（projection_start 起算=\(cost)ms）")
             }
         case .negotiate(let width, let height, let fps, let frameWidth, let frameHeight):
             guard videoTransport == nil || videoTransport == origin else { return }
@@ -2894,7 +2955,12 @@ final class ProbeModel: NSObject, ObservableObject {
     /// v2.2.9（追加单 P0-2a）：health_silence 同源最小间隔（秒）。
     private var lastHealthPlayAt: Double = 0
     /// v2.2.9（追加单 P1）：projection_start 的时刻，用于打「启动→探测→降级→连上」分段。
+    private var lastLoggedGateway = ""
     private var projectionStartAt: Double = 0
+    /// v2.3.5（P1-2）：connect_timeline 的起点改成 connection_started 那一刻。
+    /// 原来用 projectionStartAt，把上一轮「开始投屏」的时间也算进来，于是同一次连接
+    /// 一会儿 8638ms、一会儿 48483ms、一会儿 84872ms，数值对不上实际秒差。
+    private var connectionStartedAt: Double = 0
     /// v2.2.6：102 首个真实音频包到达的时刻，用来打 gapFromSetup / 自动续播耗时。
     private var firstMediaAt: Double = 0
     private var videoSetupAt: Double = 0
