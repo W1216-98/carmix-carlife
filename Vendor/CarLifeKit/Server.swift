@@ -18,6 +18,8 @@ protocol CarLifeServerDelegate: AnyObject {
     // no-op default when WiredLink/Server held the observer as CarLifeServerDelegate.
     func serverDidRequestDataSubscription(_ modules: [CarLifeDataModule])
     func serverDidChangeDataSubscription(started: Bool, modules: [CarLifeDataModule])
+    /// v2.3.4（补充单 P0-1）：车机真连上来后确认的 peer，交给上层回写档案。
+    func serverDidConfirmPeer(_ peer: String, sameSubnet: Bool, previous: String?)
 }
 
 extension CarLifeServerDelegate {
@@ -26,6 +28,7 @@ extension CarLifeServerDelegate {
     func serverDidUpdateDiscovery(_ progress: CarLifeDiscoveryProgress) {}
     func serverDidRequestDataSubscription(_ modules: [CarLifeDataModule]) {}
     func serverDidChangeDataSubscription(started: Bool, modules: [CarLifeDataModule]) {}
+    func serverDidConfirmPeer(_ peer: String, sameSubnet: Bool, previous: String?) {}
 }
 
 final class CarLifeServer: CarLifeSessionHost {
@@ -527,6 +530,19 @@ final class CarLifeServer: CarLifeSessionHost {
             escalationSeed = []
             let cost = Int(Date().timeIntervalSince(startedAt) * 1000)
             log("carlife_channel_connected channel=\(channel) peer=\(peer) since_server_start_ms=\(cost)")
+            // v2.3.4（补充单 P0-1）：把「档案命中」升级成「同网段主动发现」的可观测口。
+            // 车机回的源 IP 与网关同段 → 同网段命中；与上次落盘的不一样 → peer 变更（.7→.8 这种）。
+            let previousPeer = preferredProbePeer ?? UserDefaults.standard.string(forKey: persistentPeerKey)
+            let peerSubnet = peer.split(separator: ".").prefix(3).joined(separator: ".")
+            let gatewayText = gateway ?? fallbackGateway ?? ""
+            let gatewaySubnet = gatewayText.split(separator: ".").prefix(3).joined(separator: ".")
+            let sameSubnet = !peerSubnet.isEmpty && (gatewaySubnet.isEmpty || peerSubnet == gatewaySubnet)
+            if let previousPeer, previousPeer != peer {
+                log("discovery_peer_changed previous=\(previousPeer) peer=\(peer) subnet=\(peerSubnet) same_subnet=\(sameSubnet) 车机 IP 变了，按新 peer 回写档案")
+            } else if sameSubnet {
+                log("discovery_same_subnet_hit peer=\(peer) subnet=\(peerSubnet) gateway=\(gatewayText.isEmpty ? "-" : gatewayText)")
+            }
+            notify { $0.serverDidConfirmPeer(peer, sameSubnet: sameSubnet, previous: previousPeer) }
             // v2.2.9（最小补丁 P0-2d）：车机一连上就把成功 peer / 接口 / 网关一起落盘，
             // 别等断开才记 —— 断开前被系统杀掉就白连了，下次冷启动又没单目标可探。
             preferredProbePeer = peer

@@ -10,6 +10,10 @@ struct CarLifeWiFiProfile: Codable, Equatable, Identifiable {
     /// 一打开 App 看到 iPhone 在哪个网里，就自动选中对应的预设并自动连 CarLife。
     var gateway: String?
     var localPrefix: String?
+    /// v2.3.4（补充单 P0-2）：网络类型。nil 视同 "wifi"，旧档案不用迁移。
+    /// "hotspot" = iPhone 自己开个人热点、车机连 iPhone 那种（172.20.10.x / 网关 172.20.10.1），
+    /// 它的网关和网段跟普通 Wi-Fi 完全不同，不能套用 CMCC-4444 那套档案。
+    var kind: String?
     /// v2.2.8（最终清单 P0-2a）：这条网络下最后一次成功连上的车机 IP。
     /// 冷启动 / auto_resume 先拿它发单目标探测，别一上来扫 253 个地址（2.2.7 实测首连等了 16 秒）。
     var peer: String?
@@ -87,6 +91,41 @@ final class CarLifeWiFiProfileStore {
         }
         if cleared > 0 { persist() }
         return cleared
+    }
+
+    /// v2.3.4（补充单 P0-2）：热点档案专用。热点没有 SSID 可读、信道也不由用户填，
+    /// 所以只在第一次识别到热点拓扑时建一条，之后按网段复用。
+    @discardableResult
+    func ensureHotspotProfile(gateway: String, prefix: String) -> CarLifeWiFiProfile? {
+        guard !gateway.isEmpty || !prefix.isEmpty else { return nil }
+        if let existing = profiles.first(where: { ($0.kind ?? "wifi") == "hotspot" }) {
+            var updated = existing
+            var changed = false
+            if updated.gateway != gateway, !gateway.isEmpty { updated.gateway = gateway; changed = true }
+            if updated.localPrefix != prefix, !prefix.isEmpty { updated.localPrefix = prefix; changed = true }
+            if changed, let index = profiles.firstIndex(where: { $0.id == existing.id }) {
+                profiles[index] = updated
+                persist()
+            }
+            return updated
+        }
+        var profile = CarLifeWiFiProfile(id: UUID(), ssid: "iPhone 个人热点", channel: 36,
+                                         gateway: gateway.isEmpty ? nil : gateway,
+                                         localPrefix: prefix.isEmpty ? nil : prefix)
+        profile.kind = "hotspot"
+        profiles.append(profile)
+        // 不在这里抢选中：交给 autoMatch 的 select 分支，避免选中态和 hotspotSSID/信道不一致。
+        persist()
+        return profile
+    }
+
+    /// 按网络类型 + 网关 + 网段找对应预设；找不到返回 nil。
+    /// v2.3.4（补充单 P0-2）：先按 kind 分流，热点档案不会被普通 Wi-Fi 顶掉，反过来也一样。
+    func match(gateway: String, prefix: String, kind: String) -> CarLifeWiFiProfile? {
+        let sameKind = profiles.filter { ($0.kind ?? "wifi") == kind }
+        if !gateway.isEmpty, let exact = sameKind.first(where: { $0.gateway == gateway }) { return exact }
+        if !prefix.isEmpty, let byPrefix = sameKind.first(where: { $0.localPrefix == prefix }) { return byPrefix }
+        return nil
     }
 
     /// 按网关 / IP 网段找对应预设；找不到返回 nil。

@@ -1087,6 +1087,15 @@ final class ProbeModel: NSObject, ObservableObject {
         DispatchQueue.main.async { [weak self] in self?.autoMatchWiFiProfile() }
     }
 
+    /// v2.3.4（补充单 P0-2）：当前网络拓扑。
+    /// iPhone 自己开个人热点时，本机地址固定在 172.20.10.x、网关 172.20.10.1，
+    /// 和 CMCC-4444 那种 192.168.x 完全不是一套；也不能拿 192.168.1 的档案去套。
+    var isHotspotTopology: Bool {
+        if localAddress.hasPrefix("172.20.10.") { return true }
+        return addresses.contains { $0.name.hasPrefix("bridge") || $0.name.hasPrefix("ap") }
+    }
+    var topologyKind: String { isHotspotTopology ? "hotspot" : "wifi" }
+
     /// 本机 IP 的前三段，例如 192.168.1。
     private var localPrefix: String {
         let parts = localAddress.split(separator: ".")
@@ -1126,25 +1135,42 @@ final class ProbeModel: NSObject, ObservableObject {
 
     private func autoMatchWiFiProfile() {
         let gateway = gatewayAddress.trimmingCharacters(in: .whitespacesAndNewlines)
+        // v2.3.4（补充单 P0-3 可观测）：先认拓扑，再认档案，最后才校验网段。
+        let kind = topologyKind
+        let iface = addresses.first { $0.address == localAddress }?.name ?? "-"
+        log("network_identify topology=\(kind) gateway=\(gateway.isEmpty ? "unknown" : gateway) prefix=\(localPrefix) iface=\(iface) address=\(localAddress.isEmpty ? "none" : localAddress)")
         guard !gateway.isEmpty else { return }
         // v2.2.7（用户追加单 P0-3）：冷启动 / 刚重开时 SSID 与指纹都还没齐，
         // gateway+prefix 匹配不到就直接判 none，自动起永远不触发（02:53:34 就是这样）。
         // 允许按「当前选中档案 → 上次 SSID 的档案 → 唯一档案」降级命中，同一条触发链。
-        var match = wifiStore.match(gateway: gateway, prefix: localPrefix)
-        if match == nil {
+        var match = wifiStore.match(gateway: gateway, prefix: localPrefix, kind: kind)
+        // v2.3.4（补充单 P0-2）：热点是单独一种档案，第一次遇到就建一条，之后按网段复用。
+        if match == nil, kind == "hotspot" {
+            if let created = wifiStore.ensureHotspotProfile(gateway: gateway, prefix: localPrefix) {
+                wifiProfiles = wifiStore.profiles
+                match = created
+                log("hotspot_profile_created ssid=\(created.ssid) gateway=\(gateway) prefix=\(localPrefix) 已为 iPhone 个人热点单独建档")
+            }
+        }
+        if match == nil, kind != "hotspot" {
             let profiles = wifiStore.profiles
             let bySelected = selectedWiFiProfileID.flatMap { id in profiles.first { $0.id == id } }
             let bySSID = hotspotSSID.isEmpty ? nil : profiles.first { $0.ssid == hotspotSSID }
             let only = profiles.count == 1 ? profiles.first : nil
-            if let picked = bySelected ?? bySSID ?? only {
+            if let picked = bySelected ?? bySSID ?? only, (picked.kind ?? "wifi") == kind {
                 match = picked
                 log("wifi_profile_auto_match fallback_gateway ssid=\(picked.ssid) gateway=\(gateway) prefix=\(localPrefix) profiles=\(profiles.count) 按档案降级命中")
             }
         }
         guard let match else {
-            log("wifi_profile_auto_match none gateway=\(gateway) prefix=\(localPrefix) profiles=\(wifiStore.profiles.count) 无可用降级档案")
+            log("wifi_profile_auto_match none gateway=\(gateway) prefix=\(localPrefix) topology=\(kind) profiles=\(wifiStore.profiles.count) 无可用降级档案")
             return
         }
+        // v2.3.4（补充单 P0-3）：档案类型 + 同网段校验，两种拓扑走同一套门控。
+        let samePrefix = !localPrefix.isEmpty && match.localPrefix == localPrefix
+        let sameGateway = !gateway.isEmpty && match.gateway == gateway
+        log("profile_type kind=\(match.kind ?? "wifi") ssid=\(match.ssid)")
+        log("subnet_check result=\(sameGateway || samePrefix ? "same" : "diff") profile_gateway=\(match.gateway ?? "-") current_gateway=\(gateway) profile_prefix=\(match.localPrefix ?? "-") current_prefix=\(localPrefix)")
         if selectedWiFiProfileID == match.id {
             log("wifi_profile_auto_match hit_current ssid=\(match.ssid) gateway=\(gateway)")
             // v2.2.6（用户收口单）：三元组命中的这一刻就是触发源，不再只用来「事后校验」。
@@ -1157,6 +1183,9 @@ final class ProbeModel: NSObject, ObservableObject {
         hotspotSSID = match.ssid
         hotspotPassword = password
         sourceChannel = String(match.channel)
+        if (match.kind ?? "wifi") == "hotspot" {
+            log("hotspot_profile_selected ssid=\(match.ssid) channel=\(match.channel) 热点模式不报加入 Wi-Fi，信道只作占位")
+        }
         wifiProfileError = false
         wifiProfileStatus = "已按当前网络自动选中「\(match.ssid)」"
         log("wifi_profile_auto_match selected ssid=\(match.ssid) gateway=\(gateway) prefix=\(localPrefix) has_password=\(!password.isEmpty)")
@@ -1410,8 +1439,23 @@ final class ProbeModel: NSObject, ObservableObject {
                 self.server = server
                 // v2.2.8（最终清单 P0-2a）：先把上轮车机 IP（持久化 lastPeer / 档案 peer）
                 // 塞进去当单目标，第一轮探测就打车机，别从 253 个地址里排队找。
-                server.primePreferredPeer(UserDefaults.standard.string(forKey: "carmix.lastPeer")
-                                            ?? savedWiFiPeer)
+                var primedPeer = UserDefaults.standard.string(forKey: "carmix.lastPeer") ?? savedWiFiPeer
+                // v2.3.4（补充单 P0-3）：peer 动态取，不写死。热点拓扑下上次记的 192.168.x 车机
+                // 一定不在当前网段，先打它只会白等；这种情况直接交给网关+网段发现。
+                if let value = primedPeer, !value.isEmpty {
+                    let peerPrefix = value.split(separator: ".").prefix(3).joined(separator: ".")
+                    let prefixChanged = isHotspotTopology && !localPrefix.isEmpty && peerPrefix != localPrefix
+                    if prefixChanged {
+                        log("peer_primed_skipped reason=subnet_mismatch peer=\(value) topology=\(topologyKind) current_prefix=\(localPrefix) 上次车机不在当前网段，改走网段发现")
+                        primedPeer = nil
+                    }
+                }
+                server.primePreferredPeer(primedPeer)
+                if let primedPeer, !primedPeer.isEmpty {
+                    log("peer_source=primed peer=\(primedPeer) topology=\(topologyKind) gateway=\(gatewayAddress.isEmpty ? "unknown" : gatewayAddress) 冷启动先按单目标探测")
+                } else {
+                    log("peer_source=discovery topology=\(topologyKind) gateway=\(gatewayAddress.isEmpty ? "unknown" : gatewayAddress) 无可用单目标，直接按网段发现")
+                }
                 // v2.2.9（追加单 P0-1a）：档案里记过的网关也一起喂进去。本轮实测 11:35:19 才拿到
                 // 网关，之前 30 秒里一降级就只能整段扫 253；有档案网关就先做「网关+网段」小范围扫描。
                 server.fallbackGateway = savedWiFiGateway
@@ -1868,6 +1912,21 @@ final class ProbeModel: NSObject, ObservableObject {
             // 点回已经出画，回桌面期间的缓存刷新到此为止，交回正常推流。
             stopHoldRefresh()
             startEncoding()
+        case .peerConfirmed(let peer, let sameSubnet, let previous):
+            // v2.3.4（补充单 P0-1 / P0-3）：车机连上后，把确认过的 peer 回写档案与探测目标，
+            // 车机换 IP（.7 → .8）时冷启动也不会再打旧地址。
+            guard CarLifeLocalRouting.isPrivateIPv4(peer) else { return }
+            let kind = topologyKind
+            if let id = selectedWiFiProfileID {
+                wifiStore.learnPeer(id: id, peer: peer)
+                wifiProfiles = wifiStore.profiles
+            }
+            rememberPeerInHistory(peer)
+            let changed = previous != nil && previous != peer
+            log("peer_source=discovered peer=\(peer) topology=\(kind) same_subnet=\(sameSubnet) previous=\(previous ?? "-") \(changed ? "peer 已变更，档案按新地址回写" : "档案按本次 peer 回写")")
+            if !sameSubnet {
+                log("discovery_subnet_mismatch peer=\(peer) gateway=\(gatewayAddress.isEmpty ? "-" : gatewayAddress) 车机不在当前网关网段，下次先按网段扫描")
+            }
         case .features(let features): receiverFeatures = features
         case .dataSubscription(let modules):
             guard videoTransport == nil || videoTransport == origin else { return }
@@ -2061,8 +2120,11 @@ final class ProbeModel: NSObject, ObservableObject {
         carPlay.audioRoute = effectiveAudioRoute
         // 互联通道接 CarLife 第 3 条音频道，无线（7 条 TCP 通道）和有线都走这套消息。
         carPlay.interconnectReady = effectiveAudioRoute.usesCarLifeAudio
-        log("carplay_start_mode hotspot=\(phoneActsAsHotspot) iface=\(ReceiverConfiguration.wifiInterfaceName()) address=\(ReceiverConfiguration.wifiIPv4Address() ?? "none") audio=\(effectiveAudioRoute.rawValue)")
-        carPlay.hotspotMode = phoneActsAsHotspot
+        // v2.3.4（补充单 P0-2）：热点路径不再只认手动开关。本机在 172.20.10.x / 有 bridge 口
+        // 就是 iPhone 自己在发热点，此时必须告诉接收端「别再报加入 Wi-Fi」，否则 CarPlay 客户端去连一个连不上的网。
+        let hotspotNow = phoneActsAsHotspot || isHotspotTopology
+        log("carplay_start_mode hotspot=\(hotspotNow) topology=\(topologyKind) manual_hotspot=\(phoneActsAsHotspot) iface=\(ReceiverConfiguration.wifiInterfaceName()) address=\(ReceiverConfiguration.wifiIPv4Address() ?? "none") audio=\(effectiveAudioRoute.rawValue) audio_car_audio=\(effectiveAudioRoute.usesCarLifeAudio)")
+        carPlay.hotspotMode = hotspotNow
         guard let channel = UInt8(sourceChannel), channel > 0 else {
             phaseTitle = "请输入有效的 Wi-Fi 信道，例如 36"; return
         }
@@ -3061,6 +3123,8 @@ private final class ProbeTransportObserver: CarLifeServerDelegate {
         case dataSubscription([CarLifeDataModule])
         case dataSubscriptionChange(Bool, [CarLifeDataModule])
         case videoResumed
+        /// v2.3.4（补充单 P0-1）：车机连上后确认的 peer（含是否同网段、上一个值）。
+        case peerConfirmed(String, Bool, String?)
     }
     let origin: CarLifeConnectionMode
     private let receive: (Event) -> Void
@@ -3090,6 +3154,9 @@ private final class ProbeTransportObserver: CarLifeServerDelegate {
     // 8 秒后车机判黑屏直接 peer_closed，七通道整段重连。这就是每 20 秒重连一次的根。
     func serverDidSendVideo(bytes: Int) { receive(.videoWritten(bytes)) }
     func serverDidResumeVideo() { receive(.videoResumed) }
+    func serverDidConfirmPeer(_ peer: String, sameSubnet: Bool, previous: String?) {
+        receive(.peerConfirmed(peer, sameSubnet, previous))
+    }
 
 
 }
