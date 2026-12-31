@@ -468,6 +468,8 @@ struct MoreSoundSettingsView: View {
     @AppStorage("carmix.sound.startToMyLife") private var startToMyLife = true
     @AppStorage("carmix.sound.notifyCall") private var notifyCall = true
     @AppStorage("carmix.audio.mode") private var audioMode = "auto"
+    /// v2.3.3：从旧「更多声音与车机」页搬进来的独有项（那边其余项这里都有，重复的没搬）。
+    @AppStorage("carmix.reconnect.delay") private var reconnectDelay = 0.8
     @State private var testing = false
     @State private var testResult = ""
 
@@ -549,6 +551,16 @@ struct MoreSoundSettingsView: View {
             }
 
             Section {
+                Stepper(value: $reconnectDelay, in: 0.5...5.0, step: 0.1) {
+                    LabeledContent("断线后第一次回连", value: String(format: "%.1f 秒", reconnectDelay))
+                }
+            } header: {
+                Text("断线重连")
+            } footer: {
+                Text("数字越小回连越快，但车机还没重启好时会白试。")
+            }
+
+            Section {
                 Button("全部恢复推荐设置", role: .destructive) { restoreDefaults(force: true) }
             }
         }
@@ -579,6 +591,7 @@ struct MoreSoundSettingsView: View {
         vMusic = 100; vNav = 100; vPrompt = 100; vSiri = 100; vCall = 100; vSystem = 100; vAssistant = 100
         showSongInfo = true; recommendedOutput = false; startToMyLife = true; notifyCall = true
         audioMode = "auto"
+        reconnectDelay = 0.8
         engine.audioRoute = .bluetooth
         if force { testResult = "已恢复到推荐设置" }
     }

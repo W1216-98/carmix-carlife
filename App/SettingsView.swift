@@ -50,9 +50,7 @@ struct SettingsView: View {
                     NavigationLink { SoundView() } label: {
                         row("speaker.wave.2.fill", .orange, "声音", detail: engine.audioRoute.title)
                     }
-                    NavigationLink { ReferenceAudioView() } label: {
-                        row("dial.high.fill", .pink, "更多声音与车机", detail: nil)
-                    }
+                    // v2.3.3（用户 2027-01-01 定）：「更多声音与车机」已并入「更多声音设置」，旧入口删掉。
                     NavigationLink { DriverSeatView() } label: {
                         row("steeringwheel", .cyan, "驾驶位", detail: "左舵")
                     }
@@ -118,9 +116,7 @@ struct SettingsView: View {
                 }
 
                 Section("声音与互联") {
-                    NavigationLink { SoundOutputView() } label: {
-                        row("speaker.wave.2.fill", .orange, "声音从哪里播放", detail: engine.audioRoute.title)
-                    }
+                    // v2.3.3（用户 2027-01-01 定）：音源出口只在「CarPlay → 声音」里调，这里不再重复一页。
                     NavigationLink { SourceSwitchMusicView() } label: {
                         row("arrow.triangle.branch", .pink, "车机切换音源时的音乐", detail: nil)
                     }
@@ -177,7 +173,7 @@ struct SettingsView: View {
                         row("cup.and.saucer.fill", .orange, "请我喝杯咖啡", detail: nil)
                     }
                     NavigationLink { DiagnosticsView() } label: {
-                        row("stethoscope", .mint, "诊断与实验", detail: nil)
+                        row("stethoscope", .mint, "诊断", detail: nil)
                     }
                     NavigationLink { FeedbackView() } label: {
                         row("bubble.left.and.text.bubble.right.fill", .blue, "反馈与建议", detail: nil)
@@ -633,16 +629,8 @@ struct PictureView: View {
                 NavigationLink("有线车机") { PresetDetailView(kind: .wired) }
                 NavigationLink("无线车机") { PresetDetailView(kind: .wireless) }
             }
-            Section {
-                Picker("CarPlay 图标大小", selection: $engine.carPlayIconMM) {
-                    ForEach(ProbeModel.iconMMChoices, id: \.mm) { item in
-                        Text(item.mm == 0 ? item.label : "\(item.label)（\(item.mm) mm）").tag(item.mm)
-                    }
-                }
-                .pickerStyle(.menu)
-            } footer: {
-                Text("CarPlay 按屏幕物理尺寸决定图标和文字多大，这个值真实下发到 display.widthPhysical：数字越小，图标和文字显示得越大。「自动」= 200 mm，和之前一样。改完重新开始一次投屏生效。")
-            }
+            // v2.3.3（用户 2027-01-01 定）：CarPlay 图标大小只留「画面 → CarPlay 图标大小」那一页（100–600 mm 全档），
+            // 这里原来的 4 档 Picker 删掉，避免同一个值两处入口。
             Section {
                 Picker("本机预览圆角", selection: $corner) {
                     Text("圆角").tag("圆角")

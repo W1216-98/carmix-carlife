@@ -10,20 +10,13 @@ struct OutputDetailView: View {
     var body: some View {
         List {
             Section {
-                Text("分辨率、帧率、码率都能自己调。选「自动」时按对端上报的屏幕（真车机 / 安卓车机端）自动匹配，连上后会按它的原生尺寸重渲染一次。码率是 Wi-Fi 上最管用的一项：画面卡、延迟大就先降码率。")
+                Text("这一页只管码率。帧率上限和分辨率在「画面」里调，不在这里重复。码率是 Wi-Fi 上最管用的一项：画面卡、延迟大就先降码率。")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             }
             Section {
-                NavigationLink { FrameRateView() } label: {
-                    line("gauge.with.dots.needle.33percent", .green, "帧率上限",
-                         engine.outputFrameCap > 0 ? "\(engine.outputFrameCap) fps" : "自动")
-                }
-                NavigationLink { ResolutionView() } label: {
-                    line("rectangle.arrowtriangle.2.outward", .green, "分辨率",
-                         engine.outputWidthOverride > 0
-                            ? "\(engine.outputWidthOverride) × \(engine.outputHeightOverride)" : "自动")
-                }
+                // v2.3.3（用户 2027-01-01 定）：帧率上限、分辨率只保留「画面」里那一处，
+                // 这里不再重复放，免得两处改同一个值、互相盖掉。
                 NavigationLink { BitrateView() } label: {
                     line("waveform.path.ecg", .orange, "码率",
                          engine.outputBitrateMbps > 0 ? "\(engine.outputBitrateMbps) Mbps" : "自动")

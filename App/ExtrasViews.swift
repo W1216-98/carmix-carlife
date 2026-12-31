@@ -125,10 +125,8 @@ struct DiagnosticsView: View {
             }
             Section("连接") {
                 Toggle("有线只走 USB（不开 Wi-Fi 监听）", isOn: $engine.strictWiredOnly)
-                Toggle("自动寻找车机", isOn: $engine.automaticDiscovery)
-                TextField("手动填车机 IP（自动寻找关掉才用）", text: $engine.targetAddress)
-                    .keyboardType(.numbersAndPunctuation)
-                    .autocorrectionDisabled()
+                // v2.3.3（用户 2027-01-01 定）：「自动寻找车机」和「手填 IP」只留在「画面 → 车机」那一页
+                // （那页带连接过的车机记录），这里不再重复放，避免两处改同一个值。
                 Toggle("强制原生 V2 通道", isOn: $engine.forceNativeV2)
             }
             Section("本机手机网络分流") {
@@ -146,7 +144,7 @@ struct DiagnosticsView: View {
                 }
             }
         }
-        .navigationTitle("诊断与实验")
+        .navigationTitle("诊断")
         .navigationBarTitleDisplayMode(.inline)
     }
 }
