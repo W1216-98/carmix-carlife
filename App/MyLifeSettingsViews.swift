@@ -326,7 +326,7 @@ struct MyLifeFunctionsView: View {
                 Toggle("断线自动恢复（保画面）", isOn: $keepPicture)
                 Toggle("断线自动恢复（全部恢复）", isOn: $fullRestore)
             } header: {
-                Text("MyLife 功能")
+                Text("互联会话功能")
             } footer: {
                 Text("车机音乐焦点：车机切到收音机等自己的声音时，手机音乐继续播、不跟着暂停。后三项决定断线后是只保画面还是整会话一起恢复。")
             }
@@ -342,7 +342,7 @@ struct MyLifeFunctionsView: View {
                 Text("这里读的是这台 iPhone 上当前真正生效的配置快照（分辨率、帧率、方向、音频路由、语音与恢复开关），没有远端签名车型表；点一下重算并更新版本号。")
             }
         }
-        .navigationTitle("MyLife 功能")
+        .navigationTitle("互联会话功能")
         .navigationBarTitleDisplayMode(.inline)
     }
 
@@ -384,7 +384,7 @@ struct SoundOutputView: View {
     var body: some View {
         List {
             Section {
-                ForEach([("auto", "自动（推荐）", "按车型选择常用的播放方式"), ("bluetooth", "车机蓝牙", "车机蓝牙可用时，iPhone 通过它播放音乐、导航提示和通话"), ("mylife", "MyLife 通道", "声音和画面都通过 CarLife 送到车机。车机蓝牙没声或被占用时，可以试试")], id: \.0) { item in
+                ForEach([("auto", "自动（推荐）", "按车型选择常用的播放方式"), ("bluetooth", "车机蓝牙", "车机蓝牙可用时，iPhone 通过它播放音乐、导航提示和通话"), ("mylife", "CarMix 通道", "声音和画面都通过 CarLife 送到车机。车机蓝牙没声或被占用时，可以试试")], id: \.0) { item in
                     Button {
                         mode = item.0
                         switch item.0 {
@@ -407,7 +407,7 @@ struct SoundOutputView: View {
             } header: {
                 Text("声音从哪里播放")
             } footer: {
-                Text("下次连接起生效。自动＝优先原厂蓝牙，蓝牙没声时再切 MyLife 通道。")
+                Text("下次连接起生效。自动＝优先车机蓝牙，蓝牙没声时再走 CarMix 通道。")
             }
         }
         .navigationTitle("声音从哪里播放")
@@ -517,7 +517,7 @@ struct MoreSoundSettingsView: View {
                 Picker("USB 播放音乐", selection: $audioMode) {
                     Text("自动，推荐").tag("auto")
                     Text("车机蓝牙").tag("bluetooth")
-                    Text("MyLife 通道").tag("mylife")
+                    Text("CarMix 通道").tag("mylife")
                 }
                 .pickerStyle(.menu)
                 .onChange(of: audioMode) { _, value in
@@ -540,12 +540,12 @@ struct MoreSoundSettingsView: View {
             Section {
                 Toggle("各类声音使用推荐出口", isOn: $recommendedOutput)
                 Toggle("车机上显示的歌曲信息", isOn: $showSongInfo)
-                Toggle("开始播歌时切到 MyLife", isOn: $startToMyLife)
+                Toggle("开始播歌时切到 CarMix", isOn: $startToMyLife)
                 Toggle("通话开始或结束时通知车机", isOn: $notifyCall)
             } header: {
                 Text("长城 哈弗 M6")
             } footer: {
-                Text("自定义。通常保留默认。开始播歌时切到 MyLife 关掉后，App 不再自动补播放键、也不自动切音源，由你在车机上自己选。通话通知这项当前只在本机记录，CarLife 单音轨下没有独立的通话通道可发。")
+                Text("自定义。通常保留默认。开始播歌时切到 CarMix 关掉后，App 不再自动补播放键、也不自动切音源，由你在车机上自己选。通话通知这项当前只在本机记录，CarLife 单音轨下没有独立的通话通道可发。")
             }
 
             Section {
@@ -559,7 +559,7 @@ struct MoreSoundSettingsView: View {
     private var audioModeHint: String {
         switch audioMode {
         case "bluetooth": return "当前出口：车机蓝牙。"
-        case "mylife": return "当前出口：MyLife 通道。"
+        case "mylife": return "当前出口：CarMix 通道。"
         default: return "当前出口：自动（优先车机蓝牙）。"
         }
     }
@@ -588,7 +588,7 @@ struct MoreSoundSettingsView: View {
         testing = true
         CarMixAudioPolicy.shared.playTestTone { ok in
             testing = false
-            testResult = ok ? "试听已播放。" : "试听没出声：先确认车机音源选在蓝牙或 MyLife。"
+            testResult = ok ? "试听已播放。" : "试听没出声：先确认车机音源选在蓝牙或 CarMix。"
         }
     }
 

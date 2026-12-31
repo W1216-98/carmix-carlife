@@ -117,7 +117,7 @@ struct SettingsView: View {
                     }
                 }
 
-                Section("声音与 MyLife") {
+                Section("声音与互联") {
                     NavigationLink { SoundOutputView() } label: {
                         row("speaker.wave.2.fill", .orange, "声音从哪里播放", detail: engine.audioRoute.title)
                     }
@@ -128,7 +128,7 @@ struct SettingsView: View {
                         row("slider.horizontal.3", .teal, "更多声音设置", detail: nil)
                     }
                     NavigationLink { MyLifeFunctionsView() } label: {
-                        row("wand.and.stars", .green, "MyLife 功能", detail: nil)
+                        row("wand.and.stars", .green, "互联会话功能", detail: nil)
                     }
                 }
 
@@ -1243,7 +1243,7 @@ struct ReferenceAudioView: View {
             } header: {
                 Text("分类音量")
             } footer: {
-                Text("对应 OpenXPlay「声音 → 分类音量」。音乐与导航两档直接参与本机混音增益，其余四档先保存，等 iOS 允许第三方接收端分别控制时再生效。")
+                Text("音乐与导航两档直接参与本机混音增益，其余四档先保存，等 iOS 允许第三方接收端分别控制时再生效。")
             }
 
             Section {
@@ -1259,14 +1259,14 @@ struct ReferenceAudioView: View {
             }
 
             Section {
-                Toggle("车机音乐焦点（自动）", isOn: $mylifeFocus)
-                Toggle("快速连接（448 版）", isOn: $mylifeFastConnect)
-                Toggle("断线自动恢复（Keep the picture）", isOn: $mylifeKeepPicture)
-                Toggle("断线自动恢复（全部恢复自动）", isOn: $mylifeFullRestore)
+                Toggle("车机切音源时音乐继续", isOn: $mylifeFocus)
+                Toggle("快速连接（复用上次配置）", isOn: $mylifeFastConnect)
+                Toggle("断线保画面", isOn: $mylifeKeepPicture)
+                Toggle("断线整会话恢复", isOn: $mylifeFullRestore)
             } header: {
-                Text("MyLife 功能")
+                Text("互联会话功能")
             } footer: {
-                Text("对应 OpenXPlay「更多 MyLife / MyLife 功能」。前两项下发到 CarLife 会话参数，后两项决定断线后是只保画面还是整会话一起恢复；现在按本机默认值保存，重启投屏生效。")
+                Text("前两项下发到 CarLife 会话参数，后两项决定断线后是只保画面还是整会话一起恢复；现在按本机默认值保存，重启投屏生效。")
             }
 
             Section {
@@ -1274,7 +1274,7 @@ struct ReferenceAudioView: View {
                     LabeledContent("断线后第一次回连", value: String(format: "%.1f 秒", reconnectDelay))
                 }
             } footer: {
-                Text("对应 OpenXPlay「重连间隔 2s」。数字越小回连越快，但车机还没重启好时会白试。")
+                Text("数字越小回连越快，但车机还没重启好时会白试。")
             }
         }
         .navigationTitle("更多声音与车机")
