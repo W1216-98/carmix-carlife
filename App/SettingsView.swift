@@ -93,6 +93,45 @@ struct SettingsView: View {
                     }
                 }
 
+                Section("画面") {
+                    NavigationLink { MyLifeFrameRateView() } label: {
+                        row("gauge.with.dots.needle.67percent", .indigo, "帧率上限", detail: engine.outputFrameCap == 0 ? "自动" : "\(engine.outputFrameCap) fps")
+                    }
+                    NavigationLink { MyLifeResolutionView() } label: {
+                        row("rectangle.inset.filled", .green, "分辨率", detail: nil)
+                    }
+                    NavigationLink { MyLifeHeadUnitView() } label: {
+                        row("car.side.fill", .blue, "车机", detail: engine.status.peer ?? "自动寻找")
+                    }
+                    NavigationLink { MyLifeScreenOrientationView() } label: {
+                        row("rectangle.landscape.rotate", .mint, "屏幕方向", detail: nil)
+                    }
+                    NavigationLink { MyLifeCanvasSizeView() } label: {
+                        row("aspectratio", .cyan, "画面尺寸", detail: engine.outputWidthOverride > 0 ? "\(engine.outputWidthOverride) × \(engine.outputHeightOverride)" : "自动")
+                    }
+                    NavigationLink { CarPlayIconSizeView() } label: {
+                        row("app.badge", .purple, "CarPlay 图标大小", detail: nil)
+                    }
+                    NavigationLink { MyLifeCarPlayFunctionsView() } label: {
+                        row("carplay", .orange, "CarPlay 功能", detail: nil)
+                    }
+                }
+
+                Section("声音与 MyLife") {
+                    NavigationLink { SoundOutputView() } label: {
+                        row("speaker.wave.2.fill", .orange, "声音从哪里播放", detail: engine.audioRoute.title)
+                    }
+                    NavigationLink { SourceSwitchMusicView() } label: {
+                        row("arrow.triangle.branch", .pink, "车机切换音源时的音乐", detail: nil)
+                    }
+                    NavigationLink { MoreSoundSettingsView() } label: {
+                        row("slider.horizontal.3", .teal, "更多声音设置", detail: nil)
+                    }
+                    NavigationLink { MyLifeFunctionsView() } label: {
+                        row("wand.and.stars", .green, "MyLife 功能", detail: nil)
+                    }
+                }
+
                 Section("统计与重置") {
                     NavigationLink { TrafficView() } label: {
                         row("chart.bar.fill", .blue, "上网流量统计", detail: nil)

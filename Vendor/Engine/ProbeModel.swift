@@ -20,6 +20,9 @@ final class ProbeModel: NSObject, ObservableObject {
     /// v2.3.0（用户 12:14 需求）：连接过的网关留档在首页「IP 地址」卡下面，可手动删。
     /// 只存非私密信息（网关 IP），密码仍在 Keychain，不在这里。
     @Published private(set) var gatewayHistory: [String] = []
+    /// v2.3.2：连接过的车机 IP，供「车机」页选固定目标。
+    @Published private(set) var peerHistory: [String] = []
+    private let peerHistoryKey = "carmix.peerHistory"
     /// v2.3.1：上一次连接里播放过的声音来源（首页/设置「上次连接的声音」页读它）。
     @Published private(set) var lastSound: CarLifeLastSound?
     private let lastSoundKey = "carmix.lastSound"
@@ -556,6 +559,7 @@ final class ProbeModel: NSObject, ObservableObject {
             automaticDiscovery = defaults.bool(forKey: "automaticDiscovery")
         }
         gatewayHistory = (defaults.array(forKey: gatewayHistoryKey) as? [String]) ?? []
+        peerHistory = (defaults.array(forKey: peerHistoryKey) as? [String]) ?? []
         if let data = defaults.data(forKey: lastSoundKey),
            let record = try? JSONDecoder().decode(CarLifeLastSound.self, from: data) {
             lastSound = record
@@ -1121,6 +1125,20 @@ final class ProbeModel: NSObject, ObservableObject {
         // 刚选中档案也算命中，同样允许自动起（冷启动换网这条路径）。
         triggerWiFiAutoStart(ssid: match.ssid)
     }
+    /// v2.3.2：「车机」页里可以选连接过的车机。去重、最新在前、最多 6 条。
+    private func rememberPeerInHistory(_ value: String) {
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard CarLifeLocalRouting.isPrivateIPv4(trimmed),
+              !CarLifeDiscoveryPlan.isLoopbackOrUnspecified(trimmed) else { return }
+        guard peerHistory.first != trimmed else { return }
+        var next = peerHistory.filter { $0 != trimmed }
+        next.insert(trimmed, at: 0)
+        if next.count > 6 { next = Array(next.prefix(6)) }
+        peerHistory = next
+        defaults.set(next, forKey: peerHistoryKey)
+        log("peer_history_added value=\(trimmed) count=\(next.count)")
+    }
+
     /// v2.3.1（用户 20:50 需求）：把上次连接里真正播放过的来源留档，供「上次连接的声音」页展示。
     /// 只在来源有内容时记；空下发（暂停/清空）不覆盖已有记录，否则上次播放的东西会被抹掉。
     private func rememberLastSound(_ state: IAP2NowPlayingState) {
@@ -1667,6 +1685,10 @@ final class ProbeModel: NSObject, ObservableObject {
                 let toProbe = projectionStartAt > 0 ? Int((now - projectionStartAt) * 1000) : -1
                 log("connect_timeline projection_start→channel_connected ms=\(toProbe)（验收 ≤3000ms，车机在线时）")
                 if !gatewayAddress.isEmpty { rememberGatewayInHistory(gatewayAddress) }
+                if let range = line.range(of: "peer=") {
+                    let value = String(line[range.upperBound...].prefix(while: { $0 != " " }))
+                    rememberPeerInHistory(value)
+                }
                 // v2.2.9（语音补丁 P0-4 新 a）：热栈必须会话级常驻，所以在 7 通道一连上就挂，
                 // 不等 98311 transport_negotiated（本轮实测它根本没来，热栈就一直没 arm）。
                 CarPlayAudio.armVoiceHotStack()
@@ -2286,6 +2308,9 @@ final class ProbeModel: NSObject, ObservableObject {
     /// 门控：iPhone 那边 status=1（正在播）就不发；语音采集与 duck 期间不发；会话级最多 2 次。
     private func tryAutoPlayMusic(reason: String) {
         guard autoPlayAfterConnect, isRunning, audioRoute.usesCarLifeAudio else { return }
+        // v2.3.2（设置项「开始播歌时切到 MyLife」）：关掉就不再自动补键/切音源，
+        // 由用户自己在车机上选音源。
+        guard (UserDefaults.standard.object(forKey: "carmix.sound.startToMyLife") as? Bool) ?? true else { return }
         // v2.2.9（追加单 P0-2a）：前置条件是「车机层真连上 + 102 流真存在 + 路由可用」。
         // 强制豁免只免配额，不免前置条件 —— 11:34:57~11:35:57 那 5 次补键全打在
         // 「车机 7 通道没见过、102 流不存在」的空链路上，纯空转。

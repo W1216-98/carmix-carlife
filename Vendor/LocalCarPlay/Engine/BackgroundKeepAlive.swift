@@ -33,6 +33,9 @@ final class BackgroundKeepAlive {
     private var active = false
     /// v2.2.6（用户收口单）：被前台 App override 抢走的时刻，恢复时用来打「override → 恢复」耗时。
     private var yieldedAt: Double = 0
+    /// v2.3.2（用户设置项「车机切换音源时的音乐 = 切走就暂停」）：这次中断是车机切源引起的，
+    /// 记下来，中断结束时不要自动接回，等用户自己点播放。
+    private var pausedForSourceSwitch = false
     /// v2.0.5r8：麦克风要拿音频 I/O 时临时让出，让出来以后再接回。
     private var paused = false
     var isRunning: Bool { onQueue { self.active && self.silentIsPlaying } }
@@ -115,6 +118,17 @@ final class BackgroundKeepAlive {
                     // v2.2.5（用户 01:48 日志）：01:48:32/34/37 出现 background_yield 与
                     // mic_avcapture_failed 交替 —— 我们自己正在采麦时被判成「被前台抢」，
                     // 让位动作反而把刚起来的采集栈拆掉。采集中直接忽略这次抢占。
+                    // v2.3.2：用户在「车机切换音源时的音乐」里选了「切走就暂停」时，
+                    // 车机切到收音机/蓝牙这类抢会话，按设置停在暂停，不自动接回。
+                    if (UserDefaults.standard.string(forKey: "carmix.music.onSourceSwitch") ?? "auto") == "pause" {
+                        self?.queue.async { [weak self] in
+                            guard let self else { return }
+                            self.pausedForSourceSwitch = true
+                            self.onLog?("source_switch_music_paused 车机切走音源，按设置暂停音乐，等用户手动播放")
+                            self.pauseForYield()
+                        }
+                        return
+                    }
                     if CarPlayAudio.voiceCapturingNow {
                         self?.queue.async { [weak self] in
                             self?.onLog?("background_yield_skip 语音采集进行中，忽略这次抢占（不让位）")
@@ -139,6 +153,11 @@ final class BackgroundKeepAlive {
                         guard let self else { return }
                         // v2.2.6：中断一结束就主动把路由和音乐拉回 CarAudio（不等 0.5 秒巡检）。
                         self.reportRouteRecovery(reason: "音频中断结束")
+                        if self.pausedForSourceSwitch {
+                            self.pausedForSourceSwitch = false
+                            self.onLog?("source_switch_music_hold 切源暂停模式：中断结束也不自动接回，等用户点播放")
+                            return
+                        }
                         self.revive(reason: CWL("音频中断结束"))
                     }
                 }
