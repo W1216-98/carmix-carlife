@@ -17,6 +17,11 @@ final class ProbeModel: NSObject, ObservableObject {
     @Published private(set) var stats = CarLifeTelemetrySnapshot()
     @Published private(set) var localAddress = ""
     @Published private(set) var gatewayAddress = ""
+    /// v2.3.0（用户 12:14 需求）：连接过的网关留档在首页「IP 地址」卡下面，可手动删。
+    /// 只存非私密信息（网关 IP），密码仍在 Keychain，不在这里。
+    @Published private(set) var gatewayHistory: [String] = []
+    private let gatewayHistoryKey = "carmix.gatewayHistory"
+    private static let gatewayHistoryLimit = 6
     private let wifiPath = CarLifeWiFiPathMonitor()
     @Published private(set) var addresses: [(name: String, address: String)] = []
     @Published private(set) var discovery = "未启动"
@@ -547,6 +552,7 @@ final class ProbeModel: NSObject, ObservableObject {
         if defaults.object(forKey: "automaticDiscovery") != nil {
             automaticDiscovery = defaults.bool(forKey: "automaticDiscovery")
         }
+        gatewayHistory = (defaults.array(forKey: gatewayHistoryKey) as? [String]) ?? []
         hotspotSSID = defaults.string(forKey: "hotspotSSID") ?? ""
         // Migrate the old probe's plaintext password once; never log or store a new one in defaults.
         if let legacy = defaults.string(forKey: "hotspotPassword"), !legacy.isEmpty {
@@ -696,6 +702,7 @@ final class ProbeModel: NSObject, ObservableObject {
                     }
                 }
                 self.gatewayAddress = resolved ?? ""
+                if let resolved { self.rememberGatewayInHistory(resolved) }
                 self.server?.updateGateway(resolved)
                 self.refreshNetwork()
                 self.log("wifi_gateway_updated address=\(resolved ?? "unknown") discovery=\(self.automaticDiscovery ? "automatic" : "manual")")
@@ -1106,12 +1113,42 @@ final class ProbeModel: NSObject, ObservableObject {
         // 刚选中档案也算命中，同样允许自动起（冷启动换网这条路径）。
         triggerWiFiAutoStart(ssid: match.ssid)
     }
+    /// v2.3.0：把用过的网关记进历史（首页可见、可删）。只收私有局域网 IPv4，去重、最新在前、最多 6 条。
+    private func rememberGatewayInHistory(_ value: String) {
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard CarLifeLocalRouting.isPrivateIPv4(trimmed),
+              !CarLifeDiscoveryPlan.isLoopbackOrUnspecified(trimmed) else { return }
+        var next = gatewayHistory.filter { $0 != trimmed }
+        guard next.first != trimmed else { return }
+        next.insert(trimmed, at: 0)
+        if next.count > Self.gatewayHistoryLimit { next = Array(next.prefix(Self.gatewayHistoryLimit)) }
+        guard next != gatewayHistory else { return }
+        gatewayHistory = next
+        defaults.set(next, forKey: gatewayHistoryKey)
+        log("gateway_history_added value=\(trimmed) count=\(next.count)")
+    }
+
+    /// v2.3.0：用户在首页删掉一条历史网关。只删这条记录，不动当前实际网络、也不断开连接；
+    /// 但档案里记着的同值网关一并清掉，免得探测降级时还拿它兜底。
+    func forgetGatewayHistory(_ value: String) {
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let next = gatewayHistory.filter { $0 != trimmed }
+        guard next != gatewayHistory else { return }
+        gatewayHistory = next
+        defaults.set(next, forKey: gatewayHistoryKey)
+        let cleared = wifiStore.forgetGateway(trimmed)
+        wifiProfiles = wifiStore.profiles
+        log("gateway_history_removed value=\(trimmed) profiles_cleared=\(cleared) 只删这条记录，不影响当前连接")
+    }
+
     /// 记下当前选中预设对应的网络指纹，下次靠它认网。
     private func rememberNetworkFingerprint() {
         guard let id = selectedWiFiProfileID else { return }
         let gateway = gatewayAddress.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !gateway.isEmpty else { return }
         wifiStore.learnNetwork(id: id, gateway: gateway, prefix: localPrefix)
+        rememberGatewayInHistory(gateway)
         // v2.2.8（最终清单 P0-2a）：这台车机的 IP 也记进档案。冷启动时 lastPeer 可能被清过，
         // 档案里的 peer 还在，就能一发单目标探测直接戳到车机。
         if let known = status.peer, !known.isEmpty {
@@ -1596,6 +1633,7 @@ final class ProbeModel: NSObject, ObservableObject {
                 let now = ProcessInfo.processInfo.systemUptime
                 let toProbe = projectionStartAt > 0 ? Int((now - projectionStartAt) * 1000) : -1
                 log("connect_timeline projection_start→channel_connected ms=\(toProbe)（验收 ≤3000ms，车机在线时）")
+                if !gatewayAddress.isEmpty { rememberGatewayInHistory(gatewayAddress) }
                 // v2.2.9（语音补丁 P0-4 新 a）：热栈必须会话级常驻，所以在 7 通道一连上就挂，
                 // 不等 98311 transport_negotiated（本轮实测它根本没来，热栈就一直没 arm）。
                 CarPlayAudio.armVoiceHotStack()

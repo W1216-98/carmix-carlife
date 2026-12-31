@@ -316,10 +316,55 @@ struct HomeView: View {
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
                 .minimumScaleFactor(0.7)
+            gatewayHistoryRow
         }
         .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+    }
+
+    /// v2.3.0：连接过的网关留在这里（IP 地址卡下面），可逐条手动删除。
+    private var gatewayHistoryRow: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Text("历史网关").font(.footnote).foregroundStyle(.secondary)
+                if !engine.gatewayHistory.isEmpty {
+                    Text("\(engine.gatewayHistory.count)").font(.caption2.monospacedDigit()).foregroundStyle(.tertiary)
+                }
+                Spacer()
+            }
+            if engine.gatewayHistory.isEmpty {
+                Text("连上过一次车机后，这里会留下网关，可手动删除")
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+                    .lineLimit(2)
+            } else {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(engine.gatewayHistory, id: \.self) { gateway in
+                            HStack(spacing: 6) {
+                                Text(gateway).font(.footnote.monospacedDigit())
+                                Button {
+                                    engine.forgetGatewayHistory(gateway)
+                                } label: {
+                                    Image(systemName: "xmark.circle.fill")
+                                        .font(.footnote)
+                                        .foregroundStyle(.secondary)
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel("删除网关 \(gateway)")
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(Color(uiColor: .tertiarySystemGroupedBackground), in: Capsule())
+                        }
+                    }
+                    .padding(.vertical, 1)
+                }
+                .frame(height: 32)
+            }
+        }
+        .padding(.top, 4)
     }
 
     private var connectionHint: String {

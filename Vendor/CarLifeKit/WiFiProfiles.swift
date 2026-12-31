@@ -75,6 +75,20 @@ final class CarLifeWiFiProfileStore {
         profiles[index].peer = peer
         persist()
     }
+    /// v2.3.0：用户手动删掉某个历史网关时，档案里记着的同值也要清掉，
+    /// 否则「探测降级用它兜底」这条路径还会继续打那个地址。返回清掉的档案数。
+    @discardableResult func forgetGateway(_ value: String) -> Int {
+        let target = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !target.isEmpty else { return 0 }
+        var cleared = 0
+        for index in profiles.indices where profiles[index].gateway == target {
+            profiles[index].gateway = nil
+            cleared += 1
+        }
+        if cleared > 0 { persist() }
+        return cleared
+    }
+
     /// 按网关 / IP 网段找对应预设；找不到返回 nil。
     func match(gateway: String, prefix: String) -> CarLifeWiFiProfile? {
         guard !gateway.isEmpty else { return nil }
