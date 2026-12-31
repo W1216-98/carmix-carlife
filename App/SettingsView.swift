@@ -163,6 +163,12 @@ struct SettingsView: View {
                     }
                 }
 
+                Section("实验性") {
+                    NavigationLink { ExperimentalSettingsView() } label: {
+                        row("flask.fill", .purple, "实验性功能", detail: engine.experimentalEnabled ? "开" : "关")
+                    }
+                }
+
                 Section("支持") {
                     NavigationLink { AuthorView() } label: {
                         row("heart.fill", .red, "关注作者", detail: "仓库")

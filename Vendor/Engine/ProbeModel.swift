@@ -424,6 +424,37 @@ final class ProbeModel: NSObject, ObservableObject {
             if isRunning { log("carplay_icon_mm value=\(carPlayIconMM)（重新开始投屏后生效）") }
         }
     }
+    // MARK: - 实验性功能（v2.3.3，默认全关）
+    // 用户口径：默认关闭、可单独关、可一键全关回到主链；
+    // 关着的时候行为必须和主链完全一致（不改探测顺序、不新增 session_closed、不重建热栈）。
+
+    /// 实验性功能总开关。
+    @Published var experimentalEnabled = false {
+        didSet {
+            defaults.set(experimentalEnabled, forKey: "carmix.exp.enabled")
+            log("exp_master_toggled on=\(experimentalEnabled)")
+        }
+    }
+
+    /// 「提高闪退重连后的稳定性」：只在总开关一起打开、且上次是异常退出时才生效。
+    @Published var crashResilientReconnect = false {
+        didSet {
+            defaults.set(crashResilientReconnect, forKey: "carmix.exp.crashResilient")
+            log("exp_crash_resilient_toggled on=\(crashResilientReconnect) last_exit_abnormal=\(lastExitWasAbnormal)")
+        }
+    }
+
+    /// 「测试本机传输能力」：只解锁本机回环测速入口与结果落盘，不改任何连接行为。
+    @Published var localTransportTest = false {
+        didSet {
+            defaults.set(localTransportTest, forKey: "carmix.exp.localTransport")
+            log("exp_local_transport_toggled on=\(localTransportTest)")
+        }
+    }
+
+    /// 上次进程是不是异常退出（投屏中被系统杀掉/闪退），init 里从 sessionAliveNow 读出来。
+    private(set) var lastExitWasAbnormal = false
+
     static let iconMMChoices: [(label: String, mm: Int)] = [
         ("自动（标准）", 0), ("大图标", 150), ("标准", 200), ("小图标", 250)
     ]
@@ -596,7 +627,14 @@ final class ProbeModel: NSObject, ObservableObject {
         // v2.0.1：上次进程是不是在投屏中被系统杀掉/崩溃，靠这个标记判断。
         // 2.0.0 实测里 03:40:53、03:45:41 两次冷启动，日志看不出是崩溃还是用户自己重启，加这条才能分清。
         if defaults.bool(forKey: "carmix.sessionAliveNow") {
+            lastExitWasAbnormal = true
             log("last_exit=abnormal 上次进程在投屏中被杀掉/崩溃（没有走正常停止）")
+        }
+        experimentalEnabled = defaults.bool(forKey: "carmix.exp.enabled")
+        crashResilientReconnect = defaults.bool(forKey: "carmix.exp.crashResilient")
+        localTransportTest = defaults.bool(forKey: "carmix.exp.localTransport")
+        if experimentalEnabled {
+            log("exp_master_on crash_resilient=\(crashResilientReconnect) local_transport=\(localTransportTest) last_exit_abnormal=\(lastExitWasAbnormal)")
         }
         defaults.set(false, forKey: "carmix.sessionAliveNow")
         autoStartOnLaunch = defaults.object(forKey: "autoStartOnLaunch") == nil
@@ -1336,6 +1374,7 @@ final class ProbeModel: NSObject, ObservableObject {
                     server.delegate = listenerObserver
                     self.server = server
                     try server.start()
+                    applyExperimentalBootstrapIfNeeded(server, mode: "wired")
                 } catch {
                     self.server?.delegate = nil
                     self.server?.stop()
@@ -1391,6 +1430,7 @@ final class ProbeModel: NSObject, ObservableObject {
                     }
                 }
                 try server.start()
+                applyExperimentalBootstrapIfNeeded(server, mode: "wireless")
                 refreshNetwork()
                 discovery = config.targetAddress.map { "手动单播 \($0)" } ?? "自动寻找车机，无需填写 IP"
             }
@@ -1404,6 +1444,23 @@ final class ProbeModel: NSObject, ObservableObject {
     }
 
     // MARK: - CarMix 加的：断连自动回连 + 恢复上一次会话
+
+    /// 实验性「提高闪退重连后的稳定性」。
+    /// 只在总开关 + 子开关都开、且上次是异常退出时生效：
+    /// 用已经落盘的车机 / 网关立刻补一轮单目标探测（不等 gateway 事件、不等 2 秒周期），
+    /// 并把自动回连直接打开，省掉用户再点一次「开始」。
+    /// 不做的事：不改探测优先级、不新增 session_closed、不重建热栈、不动 1920x720 直通。
+    private func applyExperimentalBootstrapIfNeeded(_ server: CarLifeServer, mode: String) {
+        guard experimentalEnabled, crashResilientReconnect else { return }
+        guard lastExitWasAbnormal else {
+            log("exp_crash_resilient_skip mode=\(mode) 上次是正常停止，不做额外动作")
+            return
+        }
+        connectWhenReady = true
+        server.resumeDiscovery(reason: "exp_crash_resilient")
+        server.pokeDiscovery(reason: "exp_crash_resilient")
+        log("exp_crash_resilient_applied mode=\(mode) peer=\(UserDefaults.standard.string(forKey: "carmix.lastPeer") ?? "-") gateway=\(savedWiFiGateway ?? "-") 已按落盘目标立刻补探测并打开自动回连")
+    }
 
     /// 会话真正跑到 streaming 才算"上一次是活的"，供回前台/冷启动恢复判断。
     private func markSessionLive() {
