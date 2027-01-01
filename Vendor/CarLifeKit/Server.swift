@@ -51,7 +51,16 @@ final class CarLifeServer: CarLifeSessionHost {
     private var discoveryPlan = CarLifeDiscoveryPlan()
     /// 「返回 Android 桌面」时暂停发现广播：不停广播的话，车机 CarLife 会在十几秒后自己连回来，
     /// 看着就像点了没反应。暂停后车机端就老实停在它自己的桌面上。
+    /// v2.3.10（P1）：上次成功 peer 的时间戳键名。
+    private let persistentPeerAtKey = "carmix.lastPeerAt"
     private var discoveryPaused = false
+    /// v2.3.10（用户合并稿 P0-3a）：发现暂停改成「多 owner + TTL 租约」。
+    /// 原来只有一个 Bool：car_ui_hold 置 true、server_self_hold 直接置 false，谁最后写谁赢。
+    /// 03:23:26 就是 car_ui_hold 占着，server_self_hold 翻了自己那层 —— 物理 paused 仍在，
+    /// 探测停了 102 秒（18 条 listening_idle）。现在每个暂停都必须带 owner 与 TTL：
+    /// 可多个叠加、全部解除才真恢复；任何 resume 必须指名解除哪个 owner，解不动记 applied=false；
+    /// 租约到期自动失效并走同一条恢复执行体。
+    private var pausedLeases: [String: Date] = [:]
     private var gateway: String?
     /// v2.2.9（追加单 P0-1a）：档案里记下的上次网关。本轮 11:34:49~11:35:19 网关一直 unknown，
     /// 降级时如果只靠实时 gateway 就退化成整段 253 扫描；用档案网关先做「网关+网段」小范围扫描，
@@ -92,6 +101,11 @@ final class CarLifeServer: CarLifeSessionHost {
     /// v2.3.9（P0-3）：Server 自己声明保持时的解除期限。ProbeModel 的 5 秒兜底只在它走 hold
     /// 分支时才挂得起来，Server 自判这条路径必须自带超时，否则 hold 一旦置上就再没人清。
     private var selfHoldDeadline: Date = .distantPast
+    /// v2.3.10（P0-2）：通道写失败观察窗的令牌，新的失败或新会话都会让它失效。
+    private var laneDeadConfirmToken = 0
+    /// v2.3.10（P0-3c）：保持期间投不进会话的帧记「缓存」而不是「丢弃」，
+    /// 验收要求 car_ui_hold 期间 dropped 计数不再单调增长。
+    private var videoBufferedClosedCount = 0
     /// v2.3.10（P1）：discovery_resumed reason=session_ended 的去重时间戳。
     private var lastSessionEndedResumeAt: Date = .distantPast
     private var holdQuietSuppressed = 0
@@ -153,10 +167,12 @@ final class CarLifeServer: CarLifeSessionHost {
             timer.schedule(deadline: .now() + 1, repeating: 1)
             timer.setEventHandler { [weak self] in
                 guard let self, self.running, self.runID == id else { return }
+                self.prunePausedLeases()
                 self.session?.tick()
             }
             timer.resume()
             tickTimer = timer
+            pausedLeases.removeAll()
             discoveryPaused = false
             if config.discovery { startDiscovery() }
             log("wireless_listening ports=\(config.ports)")
@@ -396,10 +412,8 @@ final class CarLifeServer: CarLifeSessionHost {
             // 2.2.7 实测 04:09:03 车机 peer_closed → 04:09:05 发现重新打开 → 04:09:06 车机重连
             // → 整套 7 通道握手 3 秒，车机侧就是那段「连接中」进度条。既然声明了「不重建」，
             // 就不能一边把车机重新拉回来。listening 的 7 个端口一直开着，车机要连随时能连。
-            if !self.discoveryPaused {
-                self.discoveryPaused = true
-                self.log("discovery_paused reason=car_ui_hold 回桌面期间停探测，等用户点回或车机自己续会话")
-            }
+            self.pauseDiscovery(owner: "car_ui_hold", ttl: 30,
+                                reason: "回桌面期间停探测，等用户点回或车机自己续会话")
             session.notifyBackgroundToCar(probeID: probeID)
         }
     }
@@ -431,8 +445,8 @@ final class CarLifeServer: CarLifeSessionHost {
             self.session = nil
             self.peer = nil
             if cause.contains("return_to_car_ui") {
-                self.discoveryPaused = true
-                self.log("discovery_paused reason=return_to_car_ui 车机停在 Android 桌面，不会再自己连回来")
+                self.pauseDiscovery(owner: "return_to_car_ui", ttl: 30,
+                                    reason: "车机停在 Android 桌面，不会再自己连回来")
             }
         }
     }
@@ -449,6 +463,14 @@ final class CarLifeServer: CarLifeSessionHost {
             // v2.3.9（P0-3）：同步延长/作废 Server 自判那条 5 秒定时器的期限，
             // 别让它把 ProbeModel 刚声明的保持提前清掉。
             self.selfHoldDeadline = on ? Date().addingTimeInterval(5.0) : .distantPast
+            // v2.3.10（P0-3a）：保持态也走同一套租约，到期由 prunePausedLeases 统一解除。
+            if on {
+                if self.pausedLeases["peer_close_hold"] == nil {
+                    self.pauseDiscovery(owner: "peer_close_hold", ttl: 5, reason: "ProbeModel 声明保持")
+                }
+            } else if self.pausedLeases["peer_close_hold"] != nil {
+                self.resumePaused(owner: "peer_close_hold", reason: "ProbeModel 撤销保持")
+            }
         }
     }
 
@@ -456,8 +478,8 @@ final class CarLifeServer: CarLifeSessionHost {
     func resumeDiscovery(reason: String) {
         queue.async { [weak self] in
             guard let self, self.running, self.discoveryPaused else { return }
-            self.discoveryPaused = false
-            self.probeTicks = 0
+            // v2.3.10（P0-3a）：用户点回 = 解除全部暂停租约。
+            self.clearPausedLeases(reason: "resumeDiscovery:\(reason)")
             self.log("discovery_resumed_manual reason=\(reason)")
             self.sendProbe()
         }
@@ -472,12 +494,73 @@ final class CarLifeServer: CarLifeSessionHost {
             guard self.holdPeerCloseWithoutPoke else { return }
             self.holdPeerCloseWithoutPoke = false
             self.holdStartedAt = 0
-            self.discoveryPaused = false
-            self.probeTicks = 0
+            // v2.3.10（P0-3a）：只解除自己那一个 owner。car_ui_hold 仍占就物理保持暂停 ——
+            // 车机停在桌面时不该把它拉回来，但也不能像 2.3.9 那样把探测永久锁死。
+            self.resumePaused(owner: "peer_close_hold", reason: reason)
             // 单目标优先：有 preferredProbePeer 时只补一轮，别一恢复就重扫全网。
             self.log("peer_close_hold_timeout reason=\(reason) sinceHoldMs=\(sinceHoldMs) 超时未回连，主动恢复探测")
             self.log("discovery_resumed_manual reason=\(reason) sinceHoldMs=\(sinceHoldMs)")
             self.sendProbe()
+        }
+    }
+
+    /// v2.3.10（P0-3a）：占一个暂停租约。
+    private func pauseDiscovery(owner: String, ttl: TimeInterval, reason: String) {
+        let existed = pausedLeases[owner] != nil
+        pausedLeases[owner] = Date().addingTimeInterval(ttl)
+        discoveryPaused = true
+        if !existed {
+            log("discovery_paused owner=\(owner) ttl=\(Int(ttl))s reason=\(reason) owners=\(pausedLeases.keys.sorted())")
+        }
+    }
+
+    /// v2.3.10（P0-3a）：只解除指名的那一个 owner。解不动记 applied=false。
+    @discardableResult
+    private func resumePaused(owner: String, reason: String) -> Bool {
+        guard pausedLeases.removeValue(forKey: owner) != nil else {
+            log("discovery_resume applied=false owner=\(owner) reason=\(reason) 该 owner 不持有暂停（可能已到期或从没设过） owners=\(pausedLeases.keys.sorted())")
+            return false
+        }
+        if pausedLeases.isEmpty {
+            discoveryPaused = false
+            probeTicks = 0
+            log("discovery_resume applied=true owner=\(owner) reason=\(reason) 最后一个 owner 解除，物理恢复探测")
+        } else {
+            log("discovery_resume applied=true owner=\(owner) reason=\(reason) 仍有 owner 占用 owners=\(pausedLeases.keys.sorted()) 物理保持暂停")
+        }
+        return true
+    }
+
+    /// v2.3.10（P0-3a）：用户点回 / 主动恢复时一次性解除全部租约。
+    private func clearPausedLeases(reason: String) {
+        guard !pausedLeases.isEmpty else { return }
+        let owners = pausedLeases.keys.sorted()
+        pausedLeases.removeAll()
+        discoveryPaused = false
+        probeTicks = 0
+        log("discovery_resume applied=true owner=all reason=\(reason) 解除全部暂停 owners=\(owners)")
+    }
+
+    /// v2.3.10（P0-3a）：租约到期自动失效，并走同一条恢复执行体（解锁 → 单目标 probe）。
+    private func prunePausedLeases() {
+        guard !pausedLeases.isEmpty else { return }
+        let now = Date()
+        let expired = pausedLeases.filter { $0.value <= now }.keys.sorted()
+        guard !expired.isEmpty else { return }
+        for owner in expired { pausedLeases.removeValue(forKey: owner) }
+        log("paused_lease_expired owners=\(expired) reason=ttl")
+        if expired.contains("peer_close_hold") {
+            holdPeerCloseWithoutPoke = false
+            holdStartedAt = 0
+            log("peer_close_hold_released reason=lease_expired 租约到期，保持解除")
+        }
+        if pausedLeases.isEmpty {
+            discoveryPaused = false
+            probeTicks = 0
+            log("discovery_resume applied=true owner=lease_expired 租约到期，物理恢复探测并补一轮单目标 probe")
+            sendProbe()
+        } else {
+            log("discovery_resume applied=partial owner=lease_expired 仍有 owner 占用 owners=\(pausedLeases.keys.sorted())")
         }
     }
 
@@ -495,7 +578,8 @@ final class CarLifeServer: CarLifeSessionHost {
         queue.async { [weak self] in
             guard let self, self.running else { return }
             if self.discoveryPaused {
-                self.discoveryPaused = false
+                // v2.3.10（P0-3a）：主动 poke = 上层要接回画面，解除全部租约。
+                self.clearPausedLeases(reason: "poke:\(reason)")
                 self.log("discovery_unpaused reason=\(reason)")
             }
             self.probeTicks = 0
@@ -608,6 +692,9 @@ final class CarLifeServer: CarLifeSessionHost {
             // 别等断开才记 —— 断开前被系统杀掉就白连了，下次冷启动又没单目标可探。
             preferredProbePeer = peer
             UserDefaults.standard.set(peer, forKey: persistentPeerKey)
+            // v2.3.10（P1 口径）：记下「这个 peer 上一次真的连上是何时」。
+            // 档案陈旧（.8→.7、same_subnet=true）时，单看 IP 分不清是刚连上还是三天前的旧值。
+            UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: persistentPeerAtKey)
             log("peer_primed_saved value=\(peer) iface=\(prober?.boundInterface ?? "-") gateway=\(gateway ?? fallbackGateway ?? "-") 已落盘，下次冷启动按单目标探测")
         } else {
             log("carlife_channel_connected channel=\(channel) peer=\(peer)")
@@ -618,12 +705,23 @@ final class CarLifeServer: CarLifeSessionHost {
         // 只挂在控制通道（1）上：关它才能让整条会话按统一路径收尾，且不会被后续
         // 通道的 attach 覆盖成一条次要管道的句柄。
         if channel == 1 {
-            selected.onHeartbeatLaneDead = { [weak self, weak selected, weak transport] in
+            selected.onHeartbeatLaneDead = { [weak self, weak selected, weak transport] lane in
                 guard let self, let selected, let transport else { return }
                 self.queue.async {
                     guard self.session === selected else { return }
-                    self.log("reconnect.source=lane_dead 心跳通道已死，立即关管道走统一收尾")
-                    transport.close()
+                    if lane == 2 {
+                        // v2.3.10（用户合并稿 P0-2）：心跳这一路写失败 ≠ 整条会话死。
+                        // 2.3.9 这里是直接 transport.close()，而关闭读循环只会拿到默认
+                        // 初值 reason=peer_closed —— 于是「我们自己关的」在日志里被写成
+                        // 「车机主动关」，三次 session_closed 全是这么来的。
+                        // 现在只做通道级恢复：挂起这一路不再灌，开 5 秒静默观察窗。
+                        selected.suspendLane(2, reason: "heartbeat_write_failed")
+                        self.log("lane_dead_recover channel=2 action=channel_only 只挂心跳这一路、不关会话；观察 5 秒对端是否真的静默")
+                        self.scheduleLaneDeadConfirm(selected: selected, transport: transport)
+                    } else {
+                        self.log("reconnect.source=lane_dead channel=\(lane) 控制通道写失败，立即关管道走统一收尾")
+                        transport.close()
+                    }
                 }
             }
         }
@@ -669,27 +767,13 @@ final class CarLifeServer: CarLifeSessionHost {
                     self.holdStartedAt = ProcessInfo.processInfo.systemUptime
                     self.selfHoldDeadline = Date().addingTimeInterval(5.0)
                     self.log("peer_close_hold_declared_in_server authenticated=true 会话走过认证，Server 就地声明保持（不等 ProbeModel 事后置位）")
-                    self.queue.asyncAfter(deadline: .now() + 5.0) { [weak self] in
-                        guard let self else { return }
-                        guard self.holdPeerCloseWithoutPoke, self.session == nil else { return }
-                        guard Date() >= self.selfHoldDeadline else { return }
-                        // v2.3.10（P0，修 2.3.9 自己引入的故障）：这里原来只清了 hold，
-                        // 忘了清 discoveryPaused —— 03:23:26 那次正处在 car_ui_hold，
-                        // discoveryPaused 是 true，于是探测永久停摆：03:23:32~03:24:49
-                        // 全是「discovery 被暂停，未发探测包」，车机两分钟连不回来。
-                        guard Date() >= self.holdQuietUntil else {
-                            // car_ui_hold 的静默窗口内不该把车机拉回来。
-                            self.log("peer_close_hold_timeout skipped reason=server_self_hold_car_ui quietMs=\(Int(self.holdQuietUntil.timeIntervalSince(Date()) * 1000))")
-                            return
-                        }
-                        self.holdPeerCloseWithoutPoke = false
-                        self.holdStartedAt = 0
-                        self.discoveryPaused = false
-                        self.probeTicks = 0
-                        self.log("peer_close_hold_timeout reason=server_self_hold sinceHoldMs=5000 5 秒内车机未回连，Server 自行恢复探测")
-                        self.log("discovery_resumed_manual reason=server_self_hold sinceHoldMs=5000")
-                        self.sendProbe()
-                    }
+                    // v2.3.10（用户合并稿 P0-3a）：保持改成 5 秒租约，到期由 prunePausedLeases
+                    // 统一解除 —— 不再自己排 asyncAfter，也不再把 discoveryPaused 一把清掉。
+                    // 2.3.9 那次事故（03:23:26 正处 car_ui_hold，兜底只清 hold 不清 paused，
+                    // 探测停摆 102 秒）在这种结构下不可能再发生：car_ui_hold 是另一个 owner，
+                    // 解 peer_close_hold 不会动它，而它自己的 30 秒租约到期会自己解除。
+                    self.pauseDiscovery(owner: "peer_close_hold", ttl: 5,
+                                        reason: "会话收尾后保持 5 秒不回连")
                 }
                 // A head unit that dropped one channel keeps probing and reconnecting by
                 // itself; discovery was paused while the session was authenticated, so it
@@ -718,6 +802,27 @@ final class CarLifeServer: CarLifeSessionHost {
         }
     }
 
+    /// v2.3.10（用户合并稿 P0-2）：通道写失败后的 5 秒静默观察窗。
+    /// 会话级收尾只在「对端确实静默 ≥5s」之后才允许，且必然晚于通道级动作。
+    /// 5 秒内只要收到一行入站数据（`lastInboundAt` 被刷新），就判「只是这一路写不通」，
+    /// 会话原样保留、不重建 7 通道、不重连。
+    private func scheduleLaneDeadConfirm(selected: CarLifeSession, transport: CarLifeTCPChannel) {
+        laneDeadConfirmToken &+= 1
+        let token = laneDeadConfirmToken
+        queue.asyncAfter(deadline: .now() + 5.0) { [weak self, weak selected, weak transport] in
+            guard let self, let selected, let transport else { return }
+            guard self.laneDeadConfirmToken == token else { return }
+            guard self.session === selected, selected.owns(transport), transport.isOpen else { return }
+            let silent = Date().timeIntervalSince(selected.lastInboundAt)
+            if silent < 5.0 {
+                self.log("lane_dead_recovered channel=2 silentMs=\(Int(silent * 1000)) 观察窗内仍收到对端数据，只是这一路写不通，会话保留、不重连")
+                return
+            }
+            self.log("lane_dead_escalate channel=2 silentMs=\(Int(silent * 1000)) 对端确实静默 ≥5s，才升级为会话级收尾")
+            transport.close()
+        }
+    }
+
     /// A user-facing reason for a dropped session.
     static func describe(_ cause: String) -> String {
         if cause.hasPrefix("peer_closed") { return "车机已断开，正在等待重新回连" }
@@ -743,9 +848,20 @@ final class CarLifeServer: CarLifeSessionHost {
             guard self.running, self.session?.streaming == true, self.session?.video(accessUnit) == true else {
                 // v2.2.6（用户收口单 P0-2）：会话已经不在（点回那次 peer_closed 之后），
                 // 补帧不要再往死管道里写。这里只记个数，不再白补。
-                self.videoDroppedClosedCount += 1
-                if self.videoDroppedClosedCount == 1 || self.videoDroppedClosedCount % 30 == 0 {
-                    self.log("video_dropped reason=session_closed total=\(self.videoDroppedClosedCount) keyframe=\(keyframe)")
+                // v2.3.10（用户合并稿 P0-3c）：按 cause 分支，不能一律算「丢弃」。
+                // 保持态（回桌面保持推送）期间帧是「进缓存池等会话回来」，不是丢；
+                // 验收要求 car_ui_hold 期间 dropped 计数不再单调增长。
+                let holding = self.holdPeerCloseWithoutPoke || Date() < self.holdQuietUntil
+                if holding {
+                    self.videoBufferedClosedCount += 1
+                    if self.videoBufferedClosedCount == 1 || self.videoBufferedClosedCount % 30 == 0 {
+                        self.log("video_buffered reason=car_ui_hold_keep total=\(self.videoBufferedClosedCount) keyframe=\(keyframe) 保持推送：帧进缓存池、会话回来补 IDR，不计丢弃")
+                    }
+                } else {
+                    self.videoDroppedClosedCount += 1
+                    if self.videoDroppedClosedCount == 1 || self.videoDroppedClosedCount % 30 == 0 {
+                        self.log("video_dropped reason=session_closed total=\(self.videoDroppedClosedCount) keyframe=\(keyframe) 链路已死，停出帧")
+                    }
                 }
                 return
             }

@@ -100,7 +100,19 @@ final class CarLifeSession {
     private var keepaliveWatchdog = CarLifeKeepaliveWatchdog()
     /// v2.3.9（P0-2）：心跳通道（channel=2）第一次写失败就等于管道已死。抛给 Server 立刻
     /// 收尾，不再继续 streaming 白送 —— 02:52:02 判死之后还照送了 8 秒帧才等到 peer_closed。
-    var onHeartbeatLaneDead: (() -> Void)?
+    /// v2.3.10（用户合并稿 P0-2）：带上是哪条通道写失败。心跳这一路写失败 ≠ 整条会话死，
+    /// Server 要先做通道级恢复，会话级收尾只在「对端确实静默 ≥5s」之后才允许。
+    var onHeartbeatLaneDead: ((Int) -> Void)?
+    /// v2.3.10（用户合并稿 P0-2）：本会话最近一次「真的收到对端数据」的时刻。
+    /// 原来 `session_closed cause=peer_closed` 里的 peer_closed 只是读循环的默认初值，
+    /// 本端 transport.close() 让读循环读到 EOF 也报 peer_closed —— 于是「我们关的」和
+    /// 「车机关」在日志里长得一模一样。有这一条才分得清。
+    private(set) var lastInboundAt: Date = Date()
+    /// v2.3.10（P0-2）：只把某条通道挂起（停灌），不动会话本身。
+    func suspendLane(_ lane: Int, reason: String) {
+        guard suspectLanes.insert(lane).inserted else { return }
+        diagnostic("lane_suspended channel=\(lane) reason=\(reason) 只停这一路，会话保留")
+    }
     private var lastKeyframeRequestAt: Int64
     // build142 keeps two clocks independent of normal video/control writes. A continuous
     // stream must not starve these packets, and neither is sent before VIDEO_START.
@@ -274,6 +286,8 @@ final class CarLifeSession {
     // MARK: - Receive
 
     func receive(_ wire: CarLifeMessage) {
+        // v2.3.10（P0-2）：任何一行入站数据都算对端还活着，用于区分「本端关的」和「车机关」。
+        lastInboundAt = Date()
         guard isActive else { return }
         let message: CarLifeMessage
         do { message = try crypto.transform(wire, encrypt: false) }
@@ -1132,7 +1146,7 @@ final class CarLifeSession {
                     // 队列（那条路会再加锁），所以先抛到主队列，由 Server 关管道走统一收尾。
                     diagnostic("reconnect.source=lane_dead channel=2 心跳通道写失败，就地进入恢复（不等 8 秒 peer_closed）")
                     let deadHandler = onHeartbeatLaneDead
-                    DispatchQueue.main.async { deadHandler?() }
+                    DispatchQueue.main.async { deadHandler?(2) }
                 } else {
                     suspectLanes.insert(lane)
                     diagnostic("audio_lane_suspect channel=\(lane) id=\(source.id) count=1 当刻停灌，观察窗内由心跳通道判决（观察窗不是继续灌的宽容期）")

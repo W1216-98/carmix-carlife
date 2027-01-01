@@ -435,7 +435,7 @@ final class CarPlayMediaSession {
         if types.contains(102) {
             holdToken &+= 1
             let token = holdToken
-            let holdStartedAt = Date()
+            let teardownStartedAt = Date()
             queue.asyncAfter(deadline: .now() + 2.5) { [weak self] in
                 guard let self, self.holdToken == token else { return }
                 self.onLog?("teardown_hold_timeout 2.5 秒内没等到 102 重新 SETUP，画面继续用缓存帧，不重建链路")
@@ -448,7 +448,7 @@ final class CarPlayMediaSession {
                 // 最多 3 次（累计约 32 秒）；到上限打一条 escalate，明确「已到上报上限、仍无源侧
                 // SETUP、画面继续用缓存帧、不重建链路」，让日志能一眼区分「短暂拆一下」和
                 // 「一直没回来」——69264ms 那种空窗以前就是这样被埋掉的。
-                self.scheduleTeardownHoldReport(token: token, attempt: 1, startedAt: holdStartedAt)
+                self.scheduleTeardownHoldReport(token: token, attempt: 1, startedAt: teardownStartedAt)
             }
         }
         onLog?(CWL("carplay_teardown_hold 收到 TEARDOWN types={1}：画面保留，等 iPhone 重新 SETUP 复用解码器", [String(describing: types)]))

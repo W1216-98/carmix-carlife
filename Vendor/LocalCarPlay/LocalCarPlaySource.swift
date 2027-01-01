@@ -122,12 +122,22 @@ final class LocalCarPlaySource: ObservableObject {
             self.audioBridge.resumeMusicNow(reason: "录音结束")
             // v2.2.9（P0-3 新 b）：录音结束不再直发播放键，统一交给状态机按 status / real 门控。
             self.onAutoPlayRequest?("voice_end")
+            // v2.3.10（P0-1 兜底档）：2 秒后仍无 102 真实音频再补一次。
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
+                self?.audioBridge.voiceEndFallbackIfStillSilent()
+            }
+        }
+        audioBridge.onFallbackPlayRequest = { [weak self] in
+            self?.onAutoPlayRequest?("voice_end_fallback")
         }
         // 麦克风静音判定「这句录完了」：结束让位 + 给 iPhone 补播放键，两条路都兜住。
         receiver.onVoiceFinished = { [weak self] in
             guard let self else { return }
             self.audioBridge.resumeMusicNow(reason: "麦克风静音判定录完")
             self.onAutoPlayRequest?("voice_end_silence")
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
+                self?.audioBridge.voiceEndFallbackIfStillSilent()
+            }
         }
         receiver.onDuckAudio = { [weak self] gain, ms in
             self?.audioBridge.applyDuck(gain: gain, milliseconds: ms)

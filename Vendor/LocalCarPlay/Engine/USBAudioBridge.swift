@@ -122,6 +122,8 @@ final class CarLifeUSBAudioBridge {
     var onLog: ((String) -> Void)?
     /// 录音结束（voice_hold 由开变关）时回调，用来给 iPhone 补一个「播放」键把音乐拉回来。
     var onVoiceEnded: (() -> Void)?
+    /// v2.3.10（P0-1 兜底档）：2 秒仍无 102 真实音频时的一次性请求出口。
+    var onFallbackPlayRequest: (() -> Void)?
     /// v2.2.6（用户收口单）：102 首个「真实音频包」到达时回调一次。
     /// 自动续播必须以「真的收到声音」为触发点，不能用「102 流已就绪」——
     /// 02:36:32 发播放键时 102 还没建立，白等 13 秒才出声，就是这条判据错了。
@@ -781,6 +783,23 @@ final class CarLifeUSBAudioBridge {
         mixer.reset()
         startMicros = nil; nextFrame = 0; stopTicker()
         sink?(.music, nil, 0)
+    }
+
+    /// v2.3.10（用户合并稿 P0-1 兜底档）：voice_end 后 2 秒仍没有 102 真实音频时补一次请求。
+    /// 「推断成功 ≤1s」走 102 不动这条路；这一条只兜「源侧还是把 102 拆了」的情况，
+    /// 让音乐最晚 2 秒回来。是否真的发播放键由上层状态机按 status/real 门控，
+    /// 连续无效不占额度（`play_auto_trigger` 已有该项）。
+    func voiceEndFallbackIfStillSilent() {
+        queue.async { [weak self] in
+            guard let self else { return }
+            let since = ProcessInfo.processInfo.systemUptime - self.lastMediaAt
+            guard since >= 2.0 else {
+                self.onLog?("voice_end_fallback_skip sinceMediaMs=\(Int(since * 1000)) 102 已有真实音频，不占播放键额度")
+                return
+            }
+            self.onLog?("voice_end_fallback_trigger sinceMediaMs=\(Int(since * 1000)) voice_end 后 2 秒仍无 102 真实音频，补一次兜底请求")
+            self.onFallbackPlayRequest?()
+        }
     }
 
     /// 麦克风静音判定「这句录完了」时由上层调用：马上结束让位、音乐接回。
