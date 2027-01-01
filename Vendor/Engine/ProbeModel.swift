@@ -681,6 +681,15 @@ final class ProbeModel: NSObject, ObservableObject {
         outputBitrateMbps = defaults.integer(forKey: "carmix.output.bitrateMbps")
         outputWidthOverride = defaults.integer(forKey: "carmix.output.width")
         outputHeightOverride = defaults.integer(forKey: "carmix.output.height")
+        // v2.3.7（用户 2027-01-01「这三个帮我调成自动」）：这三档以前只要点过「套用」就会把
+        // 1280×720 写进 defaults 并一直留着，改代码回不到自动。这里按 schema 号迁移一次，
+        // 三个值一起归零；之后再手动固定不会被清（标记已落盘）。
+        if defaults.integer(forKey: "carmix.output.autoSchema") < 1 {
+            outputFrameCap = 0
+            outputWidthOverride = 0
+            outputHeightOverride = 0
+            defaults.set(1, forKey: "carmix.output.autoSchema")
+        }
         usbLyricScroll = defaults.object(forKey: "usbLyric.scroll") == nil
             ? true : defaults.bool(forKey: "usbLyric.scroll")
         let savedLyricWidth = defaults.integer(forKey: "usbLyric.width")

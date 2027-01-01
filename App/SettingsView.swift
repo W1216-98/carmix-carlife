@@ -622,12 +622,40 @@ struct PictureView: View {
     @EnvironmentObject private var engine: ProbeModel
     @AppStorage("carmix.carplay.corner") private var corner = "圆角"
 
+    /// v2.3.7：现在生效的输出值，自动时显示「自动」。
+    private var outputStatusText: String {
+        guard engine.outputWidthOverride > 0, engine.outputHeightOverride > 0 else { return "自动" }
+        var text = "\(engine.outputWidthOverride)×\(engine.outputHeightOverride)"
+        if engine.outputFrameCap > 0 { text += "@\(engine.outputFrameCap)" }
+        return text
+    }
+
+    private func presetRow(_ title: String, _ kind: PresetKind) -> some View {
+        NavigationLink {
+            PresetDetailView(kind: kind)
+        } label: {
+            HStack {
+                Text(title)
+                Spacer()
+                Text(kind.matches(engine) ? "\(outputStatusText)（这一档）" : outputStatusText)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
     var body: some View {
         List {
-            Section("按设备调") {
-                NavigationLink("浏览器") { PresetDetailView(kind: .browser) }
-                NavigationLink("有线车机") { PresetDetailView(kind: .wired) }
-                NavigationLink("无线车机") { PresetDetailView(kind: .wireless) }
+            Section {
+                presetRow("浏览器", .browser)
+                presetRow("有线车机", .wired)
+                presetRow("无线车机", .wireless)
+            } header: {
+                Text("按设备调")
+            } footer: {
+                // v2.3.7（用户 2027-01-01）：这三档共用同一组输出参数，改任意一档另外两档跟着变，
+                // 以前页面不说，看起来像三套独立配置。现在右侧直接显示当前生效值。
+                Text("三档共用同一组输出参数：改任意一档，另外两档跟着变。右侧是现在生效的值。")
             }
             // v2.3.3（用户 2027-01-01 定）：CarPlay 图标大小只留「画面 → CarPlay 图标大小」那一页（100–600 mm 全档），
             // 这里原来的 4 档 Picker 删掉，避免同一个值两处入口。
@@ -687,27 +715,66 @@ enum PresetKind {
         case .wireless: return "Wi-Fi 波动大，出现掉帧就把帧率上限调到 30。"
         }
     }
+    /// v2.3.7：这一档的固定值是否正在生效。
+    func matches(_ engine: ProbeModel) -> Bool {
+        engine.outputWidthOverride == width
+            && engine.outputHeightOverride == height
+            && engine.outputFrameCap == fps
+    }
 }
 
 struct PresetDetailView: View {
     @EnvironmentObject private var engine: ProbeModel
     let kind: PresetKind
 
+    private var isAuto: Bool {
+        engine.outputWidthOverride == 0 && engine.outputFrameCap == 0
+    }
+
     var body: some View {
         List {
-            Section("这个预设") {
-                LabeledContent("分辨率", value: "\(kind.width) × \(kind.height)")
-                LabeledContent("帧率上限", value: "\(kind.fps) fps")
-                Text(kind.note).font(.footnote).foregroundStyle(.secondary)
+            // v2.3.7（用户 2027-01-01）：这一页原来只有「套用」，想回自动得跑去「设置 → 显示」，
+            // 用户要的就是在这一页直接看见并切到自动。现在自动是这一页的第一选项。
+            Section("现在生效") {
+                LabeledContent("分辨率", value: engine.outputWidthOverride > 0 && engine.outputHeightOverride > 0
+                    ? "\(engine.outputWidthOverride) × \(engine.outputHeightOverride)"
+                    : "自动（跟随车机）")
+                LabeledContent("帧率上限", value: engine.outputFrameCap > 0
+                    ? "\(engine.outputFrameCap) fps"
+                    : "自动（跟随车机）")
+            } footer: {
+                Text("三档共用这一组值，改这里另外两档一起变。")
             }
             Section {
-                Button("套用到输出设置") {
+                Button {
+                    engine.outputWidthOverride = 0
+                    engine.outputHeightOverride = 0
+                    engine.outputFrameCap = 0
+                } label: {
+                    HStack {
+                        Text("自动（跟随车机）").foregroundStyle(.primary)
+                        Spacer()
+                        if isAuto { Image(systemName: "checkmark").foregroundStyle(Color.accentColor) }
+                    }
+                }
+            } footer: {
+                Text("清掉固定值，按车机协商的分辨率和帧率跑。点一下三个档位一起回自动。")
+            }
+            Section("按这一档固定") {
+                Button {
                     engine.outputWidthOverride = kind.width
                     engine.outputHeightOverride = kind.height
                     engine.outputFrameCap = kind.fps
+                } label: {
+                    HStack {
+                        Text("\(kind.width) × \(kind.height) · \(kind.fps) fps").foregroundStyle(.primary)
+                        Spacer()
+                        if kind.matches(engine) { Image(systemName: "checkmark").foregroundStyle(Color.accentColor) }
+                    }
                 }
+                Text(kind.note).font(.footnote).foregroundStyle(.secondary)
             } footer: {
-                Text("套用后回首页重新点开始才生效；想恢复自动，去「设置 → 显示 → 分辨率」选「自动（跟随 Android）」。")
+                Text("套用后回首页重新点开始才生效。")
             }
         }
         .navigationTitle(kind.title)
