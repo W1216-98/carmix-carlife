@@ -1847,9 +1847,13 @@ final class ProbeModel: NSObject, ObservableObject {
                 } else {
                     videoTransport = nil
                     accessoryStreaming = false
-                    // v2.2.9（语音补丁 P0-4 新 a）：只有会话真结束才释放常驻热栈；
-                    // 语音收尾一律不释放，否则下一句又回到「切类别 + 起栈」的 1~2 秒空窗。
-                    CarPlayAudio.releaseVoiceHotStack(reason: "session_ended")
+                    // v2.3.9（P0-4）：这里原来在 CarLife 会话结束时释放语音热栈，结果 CarPlay
+                    // 侧在会话恢复后每秒一发 SETUP 100，每一轮都只能冷启动重建 —— 02:52:43~46
+                    // mic_ready_ms 1629/827/968/815，采集设备还退成了「CarPlay车载」。
+                    // 热栈是「会话级常驻」，指的是 CarPlay 会话，不是 CarLife 会话：
+                    // CarLife 断开不该动它。真正该释放的只有用户主动停止（user_stop）
+                    // 和 CarPlay 断开这两处。
+                    CarPlayAudio.keepVoiceHotStackForSessionEnded()
                     stopVideo(); negotiated = "未协商"; actualFPS = 0
                     // 是我们自己让车机回桌面导致的断开：别报成故障，等它点 CarLife 回来即可。
                     discovery = returnedToCarUI

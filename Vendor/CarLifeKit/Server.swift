@@ -89,6 +89,9 @@ final class CarLifeServer: CarLifeSessionHost {
     private var holdPeerCloseWithoutPoke = false
     /// v2.3.6（P0-A）：hold 起点，用来算 sinceHoldMs —— 秒级时间戳撑不住「≤5s」验收。
     private var holdStartedAt: TimeInterval = 0
+    /// v2.3.9（P0-3）：Server 自己声明保持时的解除期限。ProbeModel 的 5 秒兜底只在它走 hold
+    /// 分支时才挂得起来，Server 自判这条路径必须自带超时，否则 hold 一旦置上就再没人清。
+    private var selfHoldDeadline: Date = .distantPast
     private var holdQuietSuppressed = 0
     /// v2.2.6：会话已关闭后被丢弃的视频帧数（观察「补帧补到死管道」用）。
     private var videoDroppedClosedCount = 0
@@ -433,6 +436,9 @@ final class CarLifeServer: CarLifeSessionHost {
                 self.holdStartedAt = on ? ProcessInfo.processInfo.systemUptime : 0
             }
             self.holdPeerCloseWithoutPoke = on
+            // v2.3.9（P0-3）：同步延长/作废 Server 自判那条 5 秒定时器的期限，
+            // 别让它把 ProbeModel 刚声明的保持提前清掉。
+            self.selfHoldDeadline = on ? Date().addingTimeInterval(5.0) : .distantPast
         }
     }
 
@@ -597,6 +603,20 @@ final class CarLifeServer: CarLifeSessionHost {
             log("carlife_channel_connected channel=\(channel) peer=\(peer)")
         }
         selected.attach(transport)
+        // v2.3.9（P0-2）：心跳通道判死后立刻关管道，让读循环走同一条收尾路径
+        // （hold 判定 / poke / publish），而不是继续 streaming 白送 8 秒帧。
+        // 只挂在控制通道（1）上：关它才能让整条会话按统一路径收尾，且不会被后续
+        // 通道的 attach 覆盖成一条次要管道的句柄。
+        if channel == 1 {
+            selected.onHeartbeatLaneDead = { [weak self, weak selected, weak transport] in
+                guard let self, let selected, let transport else { return }
+                self.queue.async {
+                    guard self.session === selected else { return }
+                    self.log("reconnect.source=lane_dead 心跳通道已死，立即关管道走统一收尾")
+                    transport.close()
+                }
+            }
+        }
         // The old implementation did this blocking read on `queue`, preventing channels 2..7,
         // tick() and sendVideo from ever running while channel 1 stayed open.
         DispatchQueue.global().async { [weak self] in
@@ -630,6 +650,26 @@ final class CarLifeServer: CarLifeSessionHost {
                 }
                 self.session = nil
                 self.peer = nil
+                // v2.3.9（P0-3）：保持态由 Server 就地判定。ProbeModel 的 setHoldOnPeerClose
+                // 是事后跨队列设置，02:52:10 这条日志打出来时它还没到 —— 结果 hold=0，
+                // 紧接着 discovery_poked 没被抑制，第一轮 poke 就这么漏出去了。
+                // 会话真走过认证 = iPhone 侧 CarPlay 还在、是车机自己关的会话，就该保持。
+                if selected.reachedAuthenticated {
+                    self.holdPeerCloseWithoutPoke = true
+                    self.holdStartedAt = ProcessInfo.processInfo.systemUptime
+                    self.selfHoldDeadline = Date().addingTimeInterval(5.0)
+                    self.log("peer_close_hold_declared_in_server authenticated=true 会话走过认证，Server 就地声明保持（不等 ProbeModel 事后置位）")
+                    self.queue.asyncAfter(deadline: .now() + 5.0) { [weak self] in
+                        guard let self else { return }
+                        guard self.holdPeerCloseWithoutPoke, self.session == nil else { return }
+                        guard Date() >= self.selfHoldDeadline else { return }
+                        self.holdPeerCloseWithoutPoke = false
+                        self.holdStartedAt = 0
+                        self.log("peer_close_hold_timeout reason=server_self_hold sinceHoldMs=5000 5 秒内车机未回连，Server 自行恢复探测")
+                        self.log("discovery_resumed_manual reason=server_self_hold sinceHoldMs=5000")
+                        self.sendProbe()
+                    }
+                }
                 // A head unit that dropped one channel keeps probing and reconnecting by
                 // itself; discovery was paused while the session was authenticated, so it
                 // resumes here rather than leaving the UI waiting forever.

@@ -943,6 +943,13 @@ private final class NativeMicrophone: NSObject, AVCaptureAudioDataOutputSampleBu
             let dev = session.inputs.compactMap { ($0 as? AVCaptureDeviceInput)?.device.localizedName }.first ?? "-"
             onLog?(CWL("mic_avcapture_running device={1} attempt={2} waited={3}ms format=48k/1ch/16bit", [
                 dev, String(attempt), String(waited)]))
+            // v2.3.9（P0-4）：CarPlay 会话激活时 AVCaptureDevice.default(.builtInMicrophone)
+            // 会把车机的虚拟音频口一起报成「内置麦」—— 02:51:34 拿到的就是「CarPlay车载」。
+            // 这里只做判定与标注，不改选设备的顺序：能不能拿到真内置麦取决于 iOS 有没有
+            // 把麦让出来，得按实测日志判断，不能在代码里硬猜。
+            if Self.looksLikeAccessoryMic(dev) {
+                onLog?(CWL("mic_device_is_accessory device={1} 这不是 iPhone 内置麦，采到的多半是静音", [dev]))
+            }
             CarLifeDiag.shared.micStage("running", error: nil, device: dev,
                                         format: "48k/1ch/16bit waited=\(waited)ms attempt=\(attempt)")
             return true
@@ -971,6 +978,14 @@ private final class NativeMicrophone: NSObject, AVCaptureAudioDataOutputSampleBu
                                                          mediaType: .audio,
                                                          position: .unspecified)
         return discovery.devices.first
+    }
+
+    /// v2.3.9（P0-4）：车机/配件路由的虚拟麦在设备名里带这些字样，iPhone 内置麦不会带。
+    /// 只用来在日志里标注，不参与选设备 —— 强行过滤掉配件麦会让「取不到真麦」变成
+    /// 「完全没有麦」，那是一个更糟的故障。
+    static func looksLikeAccessoryMic(_ name: String) -> Bool {
+        let blocked = ["CarPlay", "CarAudio", "车载", "车机", "Head Unit", "AirPlay"]
+        return blocked.contains { name.localizedCaseInsensitiveContains($0) }
     }
 
     /// 拆掉当前采集栈。AVCapture 的 start/stop 必须在同一条串行队列上，否则会直接抛
@@ -1077,7 +1092,7 @@ private final class NativeMicrophone: NSObject, AVCaptureAudioDataOutputSampleBu
         hotQueue = DispatchQueue(label: "carmix.mic.hotstack")
         let route = session.currentRoute.outputs.map { $0.portType.rawValue }.joined(separator: "/")
         let inputs = session.availableInputs?.count ?? -1
-        log?("voice_hotstack_armed category=\(session.category.rawValue) route=\(route) ins=\(inputs) 常驻可采音，等 100 到来")
+        log?("voice_hotstack_armed category=\(session.category.rawValue) route=\(route) ins=\(inputs) mic=\(device.localizedName) accessory=\(looksLikeAccessoryMic(device.localizedName) ? 1 : 0) 常驻可采音，等 100 到来")
     }
 
     /// 只在 CarPlay 断开 / 会话结束 / 进后台被系统回收时调用；语音收尾不调它。
@@ -1288,6 +1303,15 @@ extension CarPlayAudio {
     }
     static func releaseVoiceHotStack(reason: String) {
         NativeMicrophone.releaseHotStack(reason: reason)
+    }
+    /// v2.3.9（P0-4）：CarLife 会话结束时**不**释放语音热栈，只落一条说明。
+    /// 热栈是挂在 CarPlay 会话上的「会话级常驻」：CarLife 断开时 CarPlay 侧可能还在反复要麦，
+    /// 这时候把栈拆了，下一轮就得重新切类别 + 起栈（02:52:43~46 实测 800~1600ms，
+    /// 采集设备还会退成配件麦）。真正该释放的只有用户主动停止和 CarPlay 断开两处。
+    static func keepVoiceHotStackForSessionEnded() {
+        if NativeMicrophone.hotStackRunning {
+            NativeMicrophone.onHotLog?("voice_hotstack_kept reason=carlife_session_ended 会话级常驻，CarLife 断开不拆栈")
+        }
     }
     static var hotLog: ((String) -> Void)? {
         get { NativeMicrophone.onHotLog }

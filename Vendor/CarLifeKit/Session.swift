@@ -98,6 +98,9 @@ final class CarLifeSession {
     /// Three refused keepalives in a row mean the head unit is gone, so a link that only looks
     /// alive is closed instead of waiting for the kernel's default two-hour probe.
     private var keepaliveWatchdog = CarLifeKeepaliveWatchdog()
+    /// v2.3.9（P0-2）：心跳通道（channel=2）第一次写失败就等于管道已死。抛给 Server 立刻
+    /// 收尾，不再继续 streaming 白送 —— 02:52:02 判死之后还照送了 8 秒帧才等到 peer_closed。
+    var onHeartbeatLaneDead: (() -> Void)?
     private var lastKeyframeRequestAt: Int64
     // build142 keeps two clocks independent of normal video/control writes. A continuous
     // stream must not starve these packets, and neither is sent before VIDEO_START.
@@ -1125,6 +1128,11 @@ final class CarLifeSession {
                 if lane == 2 {
                     // 心跳通道一写就失败 = 链路级死亡，不等 keepalive 攒够三次。
                     diagnostic("audio_lane_dead channel=2 reason=write_failed count=1 心跳通道写失败，链路已死")
+                    // v2.3.9（P0-2）：判死即进恢复。这里已经握着 writeLock，不能就地进 Server
+                    // 队列（那条路会再加锁），所以先抛到主队列，由 Server 关管道走统一收尾。
+                    diagnostic("reconnect.source=lane_dead channel=2 心跳通道写失败，就地进入恢复（不等 8 秒 peer_closed）")
+                    let deadHandler = onHeartbeatLaneDead
+                    DispatchQueue.main.async { deadHandler?() }
                 } else {
                     suspectLanes.insert(lane)
                     diagnostic("audio_lane_suspect channel=\(lane) id=\(source.id) count=1 当刻停灌，观察窗内由心跳通道判决（观察窗不是继续灌的宽容期）")

@@ -438,6 +438,11 @@ final class CarPlayMediaSession {
             queue.asyncAfter(deadline: .now() + 2.5) { [weak self] in
                 guard let self, self.holdToken == token else { return }
                 self.onLog?("teardown_hold_timeout 2.5 秒内没等到 102 重新 SETUP，画面继续用缓存帧，不重建链路")
+                // v2.3.9（P0-1）：这里不能"催 102" —— App 是 RTSP 接收端，SETUP 只能由
+                // iPhone 源侧发起（同一条路径上 `carplay_teardown_hold ... 等 iPhone 重新 SETUP`
+                // 就是原话）。能做的是把「还在等」这件事如实上报，让上层与日志都看得见，
+                // 而不是只留一行 timeout 就没了下文。
+                self.onLog?("teardown_hold_timeout action=report_still_waiting 102 由源侧发起，接收端无法主动催，如实上报在等")
             }
         }
         onLog?(CWL("carplay_teardown_hold 收到 TEARDOWN types={1}：画面保留，等 iPhone 重新 SETUP 复用解码器", [String(describing: types)]))

@@ -275,6 +275,17 @@ final class BackgroundKeepAlive {
             if reason == nil {
                 onLog?(CWL("后台保持准备：类别 {1}，模式 {2}，选项 {3}，路由 {4}", [String(describing: session.category.rawValue), String(describing: session.mode.rawValue), String(describing: session.categoryOptions.rawValue), String(describing: session.currentRoute.outputs.map { $0.portType.rawValue }.joined(separator: ","))]))
             }
+            // v2.3.9（P0-1/P0-4）：语音期间类别是 playAndRecord（热栈会话级常驻）。这个类别下
+            // AVAudioPlayer 必被系统拒绝 —— 02:51:15/18/23/29/36 连续 5 次「系统拒绝播放」，
+            // 而每次失败都要 setActive + setCategory 重新抢一次音频会话，同一时段 CarPlay 的
+            // 102 流被拆了两次（gapFromTeardownMs=5742 / 25119），录完 25 秒才回来。
+            // 音频会话本来就活着（常驻可采音），静音保活在这里没有任何意义：直接跳过、不碰会话。
+            if session.category == .playAndRecord {
+                if reason == nil || restarts <= 5 {
+                    onLog?(CWL("后台保持跳过 reason=play_and_record_active 语音类别常驻、会话已活着，不抢会话", []))
+                }
+                return true
+            }
             if session.category != .playback && session.category != .playAndRecord {
                 // CarMix：静音保活只要 mixWithOthers，不去碰 A2DP。
                 // 参考同类软件：App 自己的路由停在扬声器（Speaker），音乐由系统直接交给车机蓝牙即可。
