@@ -663,8 +663,19 @@ final class CarLifeServer: CarLifeSessionHost {
                         guard let self else { return }
                         guard self.holdPeerCloseWithoutPoke, self.session == nil else { return }
                         guard Date() >= self.selfHoldDeadline else { return }
+                        // v2.3.10（P0，修 2.3.9 自己引入的故障）：这里原来只清了 hold，
+                        // 忘了清 discoveryPaused —— 03:23:26 那次正处在 car_ui_hold，
+                        // discoveryPaused 是 true，于是探测永久停摆：03:23:32~03:24:49
+                        // 全是「discovery 被暂停，未发探测包」，车机两分钟连不回来。
+                        guard Date() >= self.holdQuietUntil else {
+                            // car_ui_hold 的静默窗口内不该把车机拉回来。
+                            self.log("peer_close_hold_timeout skipped reason=server_self_hold_car_ui quietMs=\(Int(self.holdQuietUntil.timeIntervalSince(Date()) * 1000))")
+                            return
+                        }
                         self.holdPeerCloseWithoutPoke = false
                         self.holdStartedAt = 0
+                        self.discoveryPaused = false
+                        self.probeTicks = 0
                         self.log("peer_close_hold_timeout reason=server_self_hold sinceHoldMs=5000 5 秒内车机未回连，Server 自行恢复探测")
                         self.log("discovery_resumed_manual reason=server_self_hold sinceHoldMs=5000")
                         self.sendProbe()

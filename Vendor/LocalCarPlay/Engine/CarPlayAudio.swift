@@ -818,7 +818,12 @@ private final class NativeMicrophone: NSObject, AVCaptureAudioDataOutputSampleBu
         // 不等就会出现「类别是 PlayAndRecord 但 ins=[]」，AVCapture 依旧起不来。
         try? session.setActive(true)
         Thread.sleep(forTimeInterval: 0.1)
-        if let port = session.availableInputs?.first(where: { $0.portType == .builtInMic }) {
+        // v2.3.10（P0）：只把「真内置麦」设为首选输入。原来这里按 portType 取第一个，
+        // 车机口与内置麦在某些排列下都会被报成 builtInMic，一旦选中车机口就把
+        // 车机音频输入占死，102 直接被拆（03:22:09→03:23:18，69264ms）。
+        if let port = session.availableInputs?.first(where: {
+            $0.portType == .builtInMic && !Self.looksLikeAccessoryMic($0.portName)
+        }) {
             try? session.setPreferredInput(port)
         }
         NativeMicrophone.voiceCapturingNow = true
@@ -971,18 +976,49 @@ private final class NativeMicrophone: NSObject, AVCaptureAudioDataOutputSampleBu
     /// CarPlay 配件的 CarAudio 输入（日志里 ins=[CarPlay车载|CarAudio]），这种虚拟输入
     /// 既采不到人声，还会让 AVCaptureSession 起不来。用户要求「微信语音让 iPhone 自己录」。
     static func preferredBuiltInMic() -> AVCaptureDevice? {
-        if let device = AVCaptureDevice.default(.builtInMicrophone, for: .audio, position: .unspecified) {
-            return device
+        // v2.3.10（P0）：原来这里是「default 拿第一个就返回」，而 CarPlay 会话激活时
+        // `AVCaptureDevice.default(.builtInMicrophone)` 报回来的正是车机的虚拟口
+        // 「CarPlay车载」—— 03:22:16 热栈装的就是它，把车机音频输入占死，
+        // 102 从 03:22:09 一直拆到 03:23:18（gapFromTeardownMs=69264），
+        // 而同一秒的路由快照里 `ins=2` 说明系统同时给了两路输入：
+        //   ins=[iPhone麦克风|MicrophoneBuiltIn] / ins=[CarPlay车载|CarAudio]
+        // 所以不再「取第一个」，而是列全部候选、剔掉配件口、只认真内置麦。
+        // 拿不到真麦时返回 nil（上层不装栈、不起采集），宁可这一句没声，
+        // 也绝不占车机口把画面拆了。
+        let candidates = builtInMicCandidates()
+        let names = candidates.map { $0.localizedName }.joined(separator: "/")
+        onHotLog?("mic_candidates count=\(candidates.count) names=[\(names)]")
+        guard let real = candidates.first(where: { !looksLikeAccessoryMic($0.localizedName) }) else {
+            // v2.3.10：区分两种失败 —— 系统有没有把内置麦作为「端口」给出来。
+            // sessionPortHasBuiltin=1 但 AVCaptureDevice 拿不到，说明是 AVCapture 层被占；
+            // =0 说明 iOS 连端口都没让出来，那只能等通话/录音结束后再说。
+            let sessionPortHasBuiltin = (AVAudioSession.sharedInstance().availableInputs ?? [])
+                .contains { $0.portType == .builtInMic && !looksLikeAccessoryMic($0.portName) }
+            onHotLog?("mic_candidates_no_real 候选里没有 iPhone 内置麦，只有配件口：[\(names)] sessionPortHasBuiltin=\(sessionPortHasBuiltin ? 1 : 0) 不装栈、不占车机口")
+            return nil
         }
+        if looksLikeAccessoryMic(candidates.first?.localizedName ?? "") {
+            onHotLog?("mic_candidates_pick_builtin skipped=[\(candidates.first?.localizedName ?? "-")] pick=\(real.localizedName)")
+        }
+        return real
+    }
+
+    /// 列出所有 builtInMicrophone 候选，去重。默认设备与 DiscoverySession 各报一份时合并。
+    static func builtInMicCandidates() -> [AVCaptureDevice] {
+        var result: [AVCaptureDevice] = []
         let discovery = AVCaptureDevice.DiscoverySession(deviceTypes: [.builtInMicrophone],
                                                          mediaType: .audio,
                                                          position: .unspecified)
-        return discovery.devices.first
+        for device in discovery.devices { result.append(device) }
+        if let def = AVCaptureDevice.default(.builtInMicrophone, for: .audio, position: .unspecified),
+           !result.contains(where: { $0.uniqueID == def.uniqueID }) {
+            result.insert(def, at: 0)
+        }
+        return result
     }
 
     /// v2.3.9（P0-4）：车机/配件路由的虚拟麦在设备名里带这些字样，iPhone 内置麦不会带。
-    /// 只用来在日志里标注，不参与选设备 —— 强行过滤掉配件麦会让「取不到真麦」变成
-    /// 「完全没有麦」，那是一个更糟的故障。
+    /// v2.3.10 起参与选设备：只在「真内置麦」里挑，选不到就不装栈。
     static func looksLikeAccessoryMic(_ name: String) -> Bool {
         let blocked = ["CarPlay", "CarAudio", "车载", "车机", "Head Unit", "AirPlay"]
         return blocked.contains { name.localizedCaseInsensitiveContains($0) }
@@ -1045,6 +1081,14 @@ private final class NativeMicrophone: NSObject, AVCaptureAudioDataOutputSampleBu
             return
         }
         releaseHotStack(reason: "arm_reset")
+        // v2.3.10（P0）：先确认「能拿到 iPhone 内置麦」再动音频会话。
+        // 拿不到就整段放弃：不切类别、不装栈、不占车机口 —— 保画面优先。
+        // 原来顺序反了（先切 playAndRecord 再找麦），找不到麦时类别已经挂在
+        // playAndRecord 上却没输入，既采不到音又搅乱路由。
+        guard let device = preferredBuiltInMic() else {
+            log?("voice_hotstack_no_real_mic 没有 iPhone 内置麦可达，不切类别、不装栈、不占车机口（画面优先）")
+            return
+        }
         let session = AVAudioSession.sharedInstance()
         try? session.setActive(true)
         if session.category != .playAndRecord {
@@ -1052,12 +1096,11 @@ private final class NativeMicrophone: NSObject, AVCaptureAudioDataOutputSampleBu
                                   options: [.mixWithOthers, .allowBluetoothA2DP], log: log)
         }
         try? session.setActive(true)
-        if let port = session.availableInputs?.first(where: { $0.portType == .builtInMic }) {
+        // v2.3.10（P0）：同 startMicCapture —— 首选输入只认真内置麦，别选到车机口。
+        if let port = session.availableInputs?.first(where: {
+            $0.portType == .builtInMic && !looksLikeAccessoryMic($0.portName)
+        }) {
             try? session.setPreferredInput(port)
-        }
-        guard let device = preferredBuiltInMic() else {
-            log?("voice_hotstack_no_mic 找不到内置麦，语音来时再按旧路径起")
-            return
         }
         guard let input = try? AVCaptureDeviceInput(device: device) else {
             log?("voice_hotstack_input_failed 内置麦装不进去")
