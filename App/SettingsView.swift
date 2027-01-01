@@ -716,7 +716,9 @@ enum PresetKind {
         }
     }
     /// v2.3.7：这一档的固定值是否正在生效。
-    func matches(_ engine: ProbeModel) -> Bool {
+    /// 必须标 @MainActor：ProbeModel 的输出参数是主 actor 隔离的，
+    /// LabeledContent 的 value 是逃逸 autoclosure，非隔离上下文会编译不过。
+    @MainActor func matches(_ engine: ProbeModel) -> Bool {
         engine.outputWidthOverride == width
             && engine.outputHeightOverride == height
             && engine.outputFrameCap == fps
@@ -727,21 +729,25 @@ struct PresetDetailView: View {
     @EnvironmentObject private var engine: ProbeModel
     let kind: PresetKind
 
-    private var isAuto: Bool {
-        engine.outputWidthOverride == 0 && engine.outputFrameCap == 0
-    }
-
     var body: some View {
-        List {
+        // v2.3.7：这些值先在 body 内求好再交给 LabeledContent ——
+        // 它的 value 是 @autoclosure，直接写三元会跨 actor 取主隔离属性而编译失败。
+        let hasFixedSize = engine.outputWidthOverride > 0 && engine.outputHeightOverride > 0
+        let sizeText = hasFixedSize
+            ? "\(engine.outputWidthOverride) × \(engine.outputHeightOverride)"
+            : "自动（跟随车机）"
+        let fpsText = engine.outputFrameCap > 0
+            ? "\(engine.outputFrameCap) fps"
+            : "自动（跟随车机）"
+        let isAuto = engine.outputWidthOverride == 0 && engine.outputFrameCap == 0
+        return List {
             // v2.3.7（用户 2027-01-01）：这一页原来只有「套用」，想回自动得跑去「设置 → 显示」，
             // 用户要的就是在这一页直接看见并切到自动。现在自动是这一页的第一选项。
-            Section("现在生效") {
-                LabeledContent("分辨率", value: engine.outputWidthOverride > 0 && engine.outputHeightOverride > 0
-                    ? "\(engine.outputWidthOverride) × \(engine.outputHeightOverride)"
-                    : "自动（跟随车机）")
-                LabeledContent("帧率上限", value: engine.outputFrameCap > 0
-                    ? "\(engine.outputFrameCap) fps"
-                    : "自动（跟随车机）")
+            Section {
+                LabeledContent("分辨率", value: sizeText)
+                LabeledContent("帧率上限", value: fpsText)
+            } header: {
+                Text("现在生效")
             } footer: {
                 Text("三档共用这一组值，改这里另外两档一起变。")
             }
@@ -760,7 +766,7 @@ struct PresetDetailView: View {
             } footer: {
                 Text("清掉固定值，按车机协商的分辨率和帧率跑。点一下三个档位一起回自动。")
             }
-            Section("按这一档固定") {
+            Section {
                 Button {
                     engine.outputWidthOverride = kind.width
                     engine.outputHeightOverride = kind.height
@@ -773,6 +779,8 @@ struct PresetDetailView: View {
                     }
                 }
                 Text(kind.note).font(.footnote).foregroundStyle(.secondary)
+            } header: {
+                Text("按这一档固定")
             } footer: {
                 Text("套用后回首页重新点开始才生效。")
             }
