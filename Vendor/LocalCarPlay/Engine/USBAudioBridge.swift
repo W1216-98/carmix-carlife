@@ -625,16 +625,21 @@ final class CarLifeUSBAudioBridge {
             onLog?("audio_duck off gain=1.00（导航声音一过立刻抬回音乐）")
         }
         if voiceHold {
-            // v2.0.3r7：0.5 秒太短。微信录完后 100 流还会继续开合几轮，
-            // 2.0.3 日志里就是这样 0.5 秒一断、音乐反复推。
-            // 真说过话的，给 3 秒句间停顿；一次都没收到真实采样的（麦克风没起来），0.8 秒就放开。
-            let limit = voiceHeard ? 3.0 : 0.8
+            // v2.3.10（用户点名）：一条微信语音里只要人还在说，音乐就不许插回来。
+            // 2.3.9 的 3 秒判据会把一句 62 秒的语音切成两截 ——
+            // xingge 7.log：03:22:49 on → 03:22:56 「3.0 秒无真实声音」off(heldMs=6785)
+            // → 03:22:58 又 on → 03:23:03 又 off(heldMs=5518) → 03:23:18 才 carplay_voice_end。
+            // 一条语音里音乐被停两次、接回两次，听感就是「卡卡的」。
+            // 真正的结束信号是 100 流被 TEARDOWN（见 endOnQueue 的 voice_hold off 录音结束），
+            // 这里只留「防 100 流不结束」的兜底：句间停顿放宽到 8 秒，硬上限放到 60 秒
+            // （一条微信语音的物理上限），让正常长语音永远走不到硬超时。
+            let limit = voiceHeard ? 8.0 : 0.8
             let heldFor = now - voiceHoldStartedAt
             // v2.3.6（P1-5）：释放与打点写在同一处，不许出现「打了 off 点但状态没释放」
-            // 或「状态释放了但没打点」。硬超时 12 秒兜住 lastVoiceAt 被持续续期的情况。
-            if now - lastVoiceAt > limit || heldFor > 12.0 {
-                let reason = heldFor > 12.0
-                    ? "硬超时 \(String(format: "%.0f", heldFor)) 秒强制恢复（lastVoiceAt 一直续期、软超时永不触发）"
+            // 或「状态释放了但没打点」。硬超时兜住 lastVoiceAt 被持续续期的情况。
+            if now - lastVoiceAt > limit || heldFor > 60.0 {
+                let reason = heldFor > 60.0
+                    ? "硬超时 \(String(format: "%.0f", heldFor)) 秒强制恢复（60 秒整段语音上限）"
                     : "\(String(format: "%.1f", limit)) 秒无真实声音，音乐接回"
                 voiceHold = false
                 voiceHeard = false
