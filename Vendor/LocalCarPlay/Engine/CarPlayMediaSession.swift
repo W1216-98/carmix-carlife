@@ -435,6 +435,7 @@ final class CarPlayMediaSession {
         if types.contains(102) {
             holdToken &+= 1
             let token = holdToken
+            let holdStartedAt = Date()
             queue.asyncAfter(deadline: .now() + 2.5) { [weak self] in
                 guard let self, self.holdToken == token else { return }
                 self.onLog?("teardown_hold_timeout 2.5 秒内没等到 102 重新 SETUP，画面继续用缓存帧，不重建链路")
@@ -443,10 +444,34 @@ final class CarPlayMediaSession {
                 // 就是原话）。能做的是把「还在等」这件事如实上报，让上层与日志都看得见，
                 // 而不是只留一行 timeout 就没了下文。
                 self.onLog?("teardown_hold_timeout action=report_still_waiting 102 由源侧发起，接收端无法主动催，如实上报在等")
+                // v2.3.10（P0-1 后半）：不能只有一条「还在等」就断线。之后每 10 秒再报一次，
+                // 最多 3 次（累计约 32 秒）；到上限打一条 escalate，明确「已到上报上限、仍无源侧
+                // SETUP、画面继续用缓存帧、不重建链路」，让日志能一眼区分「短暂拆一下」和
+                // 「一直没回来」——69264ms 那种空窗以前就是这样被埋掉的。
+                self.scheduleTeardownHoldReport(token: token, attempt: 1, startedAt: holdStartedAt)
             }
         }
         onLog?(CWL("carplay_teardown_hold 收到 TEARDOWN types={1}：画面保留，等 iPhone 重新 SETUP 复用解码器", [String(describing: types)]))
         return false
+    }
+
+    /// v2.3.10（P0-1 后半）：102 被拆后的「还在等」要有节奏、有上限地报出来。
+    /// 每 10 秒一次，第 1~2 次报进度，第 3 次升级成 escalate 并停止再报
+    /// （累计约 32 秒）。`holdToken` 一旦被新的 SETUP 或下一轮 TEARDOWN 递增，
+    /// 这里就自动失效 —— 102 回来了不留下过期噪音。
+    private func scheduleTeardownHoldReport(token: Int, attempt: Int, startedAt: Date) {
+        queue.asyncAfter(deadline: .now() + 10.0) { [weak self] in
+            guard let self, self.holdToken == token else { return }
+            let gapMs = Int(Date().timeIntervalSince(startedAt) * 1000)
+            if attempt < 3 {
+                self.onLog?(CWL("teardown_hold_report attempt={1} gapMs={2} 102 仍未 SETUP，画面继续用缓存帧、不重建链路",
+                                [String(attempt), String(gapMs)]))
+                self.scheduleTeardownHoldReport(token: token, attempt: attempt + 1, startedAt: startedAt)
+            } else {
+                self.onLog?(CWL("teardown_hold_escalate gapMs={1} action=keep_cached_and_wait 已到上报上限，102 仍无源侧 SETUP：不重建链路、不改尺寸，画面保持缓存帧直到 SETUP 回来",
+                                [String(gapMs)]))
+            }
+        }
     }
 
     /// A stream-specific teardown must not terminate the other live streams.

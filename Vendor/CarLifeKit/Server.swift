@@ -92,6 +92,8 @@ final class CarLifeServer: CarLifeSessionHost {
     /// v2.3.9（P0-3）：Server 自己声明保持时的解除期限。ProbeModel 的 5 秒兜底只在它走 hold
     /// 分支时才挂得起来，Server 自判这条路径必须自带超时，否则 hold 一旦置上就再没人清。
     private var selfHoldDeadline: Date = .distantPast
+    /// v2.3.10（P1）：discovery_resumed reason=session_ended 的去重时间戳。
+    private var lastSessionEndedResumeAt: Date = .distantPast
     private var holdQuietSuppressed = 0
     /// v2.2.6：会话已关闭后被丢弃的视频帧数（观察「补帧补到死管道」用）。
     private var videoDroppedClosedCount = 0
@@ -312,7 +314,15 @@ final class CarLifeServer: CarLifeSessionHost {
         // discoveryPaused（car_ui_hold），peer_close_hold 这条路照样打 resumed，
         // 日志和实际行为互相打架。
         if session == nil, wasAuthenticated, !discoveryPaused, !holdPeerCloseWithoutPoke {
-            log("discovery_resumed reason=session_ended")
+            // v2.3.10（P1 去重）：xingge 7.log 里这一条在超时恢复后又重复出现 2 次，
+            // 看着像「恢复了两次」。同一次会话收尾只应该有一条，8 秒内去重。
+            let now = Date()
+            if now.timeIntervalSince(lastSessionEndedResumeAt) > 8.0 {
+                lastSessionEndedResumeAt = now
+                log("discovery_resumed reason=session_ended")
+            } else {
+                log("discovery_resumed_dedup reason=session_ended sinceMs=\(Int(now.timeIntervalSince(lastSessionEndedResumeAt) * 1000))")
+            }
         }
         wasAuthenticated = session?.authenticated == true
         if !discoveryPaused, let responder {

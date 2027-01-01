@@ -1325,7 +1325,13 @@ private final class NativeMicrophone: NSObject, AVCaptureAudioDataOutputSampleBu
         engine.stop(); connection.cancel(); converter = nil; pending.removeAll()
         NativeMicrophone.voiceCapturingNow = false
         #if os(iOS)
-        onLog?(CWL("mic_uplink_paused 收尾只停上行，采集栈与类别保持（会话级常驻）"))
+        // v2.3.10（P1 口径统一）：xingge 7.log 03:23:18 同秒既有「类别退回播放」又有本行
+        // 「类别保持」，两句话互相打架。现在如实上报三件事：只停了上行编码、
+        // 会话类别有没有动、采集栈还在不在。热栈在跑就照实说在跑。
+        let hotAlive = NativeMicrophone.hotStackRunning
+        let cat = AVAudioSession.sharedInstance().category.rawValue
+        onLog?(CWL("mic_uplink_paused 收尾只停上行：category={1} hotstack={2} 类别未切换、AVCapture 未拆",
+                   [cat, hotAlive ? "running" : "idle"]))
         BackgroundKeepAlive.restoreAllAfterCapture()
         #endif
     }
