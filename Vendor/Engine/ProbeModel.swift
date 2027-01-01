@@ -335,6 +335,9 @@ final class ProbeModel: NSObject, ObservableObject {
     /// 音频通道就两条：由 iPhone 输出、随画面传输（CarLife 音频道，有线无线都能送）。
     /// 点了车辆按钮回到车机桌面后，CarPlay 仍连着，只等用户恢复推画面。
     @Published private(set) var returnedToCarUI = false
+    /// v2.4.0（P0-2）：车机点回 CarLife 之后的 10 秒窗口。
+    /// 窗口内不挂保持、不拆链路 —— 点回那一枪必须当场把回桌面租约解掉。
+    var carUIReenterGraceUntil = Date.distantPast
     /// v1.9.1：点过车辆图标后进入「保持推送」状态，**没有时限**。
     /// 车机为了回自己的桌面会把旧 TCP 关掉，那是我们自己造成的，不能当成掉线：
     /// 不拆视频桥、不发起自动回连，等它点 CarLife 回来继续用同一座桥。
@@ -1686,6 +1689,13 @@ final class ProbeModel: NSObject, ObservableObject {
             log("diag_rebuild_skipped 语音采集进行中，不重建链路")
             return
         }
+        // v2.4.0（P0-3）：保持态 / 点回窗口内不拆链路。
+        // 2.3.10 里 102 看门狗会在点回后 8 秒拆整条 7 通道（xingge 8.log 06:49:50 / 06:49:56
+        // 两轮），而那时缓存 IDR 还新鲜、会话也刚回，拆了反而把用户送去 37 秒干等。
+        if returnedToCarUI || Date() < carUIReenterGraceUntil {
+            log("diag_rebuild_skipped 保持态/点回窗口内不拆链路 returnedToCarUI=\(returnedToCarUI) graceRemainMs=\(Int(carUIReenterGraceUntil.timeIntervalSinceNow * 1000))")
+            return
+        }
         log("diag_rebuild 102 看门狗触发：重建车机链路（保 CarPlay 源）")
         rebuildTransportKeepingSource()
     }
@@ -2001,6 +2011,14 @@ final class ProbeModel: NSObject, ObservableObject {
             guard videoTransport == nil || videoTransport == origin else { return }
             log("car_ui_reenter 车机点回 CarLife：重播编码信息 + 重新起编码（强制 IDR）")
             returnedToCarUI = false
+            // v2.4.0（P0-2）：车机点回 = 回桌面那个保持窗口到此结束，租约必须当场解掉。
+            // 2.3.9 之前 car_ui_hold 只是 6 秒的 poke 抑制；2.3.10 把它升级成 30 秒 discovery
+            // 租约，却没在点回这条路上接解除动作 —— 恢复时延从 6 秒变成 29 秒：
+            // xingge 8.log 06:50:05 点回首帧 ms=2，06:50:33 租约到期，06:50:34 才 channel_connected。
+            carUIReenterGraceUntil = Date().addingTimeInterval(10)
+            CarLifeDiag.shared.setRebuildGate(nil)
+            server?.resumeDiscoveryAfterCarUIReenter()
+            log("car_ui_reenter_grace window=10s 点回当刻解除回桌面租约，窗口内不保持、不拆链路")
             phaseTitle = "车机已回到 CarPlay 画面（连接一直没断）"
             server?.reannounceVideoInfo()
             wired?.reannounceVideoInfo()
@@ -2418,6 +2436,9 @@ final class ProbeModel: NSObject, ObservableObject {
         // 于是 stopVideo + 自动回连，桥跟着重建 —— 用户看到的就是 3 秒黑屏过渡。
         // 这里改用独立的状态位，不再依赖那个会被提前清掉的标志，也不再按时限失效。
         carUIHold = true
+        // v2.4.0（P0-3）：回桌面保持期间不许 102 看门狗拆整条链路，点回时再放闸。
+        carUIReenterGraceUntil = Date.distantPast
+        CarLifeDiag.shared.setRebuildGate("car_ui_hold")
         // v2.2.6（用户收口单 P0-1 a）：回桌面期间低频刷新 cachedIDR。
         // 桥、编码器原地保留（car_ui_hold 就是干这个的），这段时间里每 1.5 秒要一个关键帧，
         // 缓存的就一直是「刚刚的画面」而不是回桌面那一刻的定格 —— 点回时补的那一帧才接近实时。

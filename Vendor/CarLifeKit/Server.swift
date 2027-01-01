@@ -92,6 +92,10 @@ final class CarLifeServer: CarLifeSessionHost {
     /// 等于「hold 声明原地保留、转头又催车机连回来」自相矛盾，也是 2~3 秒重建的一部分成因。
     /// 从这个时刻起静默 6 秒：不 poke、不重扫，只看车机自己会不会回来。
     private var holdQuietUntil = Date.distantPast
+    /// v2.4.0（P0-2）：车机点回 CarLife 之后的 10 秒窗口。
+    /// 窗口内：不再挂 peer_close_hold、不抑制 poke —— 用户已经点回来了，
+    /// 这时再保持 5 秒只是让他多等 5 秒。
+    private var reenterGraceUntil = Date.distantPast
     /// v2.3.5（P0-5）：ProbeModel 声明「车机自己关了会话也保持」时，session 结束后不再主动 poke。
     /// 02:36:08 那一轮 peer_close_hold 打了「不重建、不自动回连」，同秒却又 discovery_resumed +
     /// discovery_probe targets=.8，两条逻辑互相打架。
@@ -412,7 +416,7 @@ final class CarLifeServer: CarLifeSessionHost {
             // 2.2.7 实测 04:09:03 车机 peer_closed → 04:09:05 发现重新打开 → 04:09:06 车机重连
             // → 整套 7 通道握手 3 秒，车机侧就是那段「连接中」进度条。既然声明了「不重建」，
             // 就不能一边把车机重新拉回来。listening 的 7 个端口一直开着，车机要连随时能连。
-            self.pauseDiscovery(owner: "car_ui_hold", ttl: 30,
+            self.pauseDiscovery(owner: "car_ui_hold", ttl: 8,
                                 reason: "回桌面期间停探测，等用户点回或车机自己续会话")
             session.notifyBackgroundToCar(probeID: probeID)
         }
@@ -422,8 +426,39 @@ final class CarLifeServer: CarLifeSessionHost {
     func notifyCarForeground() {
         queue.async { [weak self] in
             guard let self else { return }
+            // v2.4.0（P0-2）：App 内点「回到 CarPlay 画面」这条路，同样要解回桌面租约。
+            // 2.3.10 把 car_ui_hold 升级成 30 秒租约后，这里只发了 65563 帧、没解租约，
+            // 于是一次点回要等 30 秒才恢复探测。
+            self.reenterGraceUntil = Date().addingTimeInterval(10)
+            self.holdQuietUntil = .distantPast
+            self.resumePaused(owner: "car_ui_hold", reason: "car_ui_foreground")
             guard self.running, let session = self.session else { return }
             session.notifyForegroundToCar()
+        }
+    }
+
+    /// v2.4.0（P0-2）：车机在它自己桌面点 CarLife 图标、我们收到 98313 那一刻调用。
+    /// 与 resumeDiscovery 的区别：它不受 discoveryPaused 的 guard 限制 —— 点回时
+    /// 真正持有暂停的是 owner=car_ui_hold 那张租约，而会话很可能在同秒就被车机关掉了。
+    func resumeDiscoveryAfterCarUIReenter() {
+        queue.async { [weak self] in
+            guard let self, self.running else { return }
+            self.reenterGraceUntil = Date().addingTimeInterval(10)
+            self.holdQuietUntil = .distantPast
+            let unlocked = self.resumePaused(owner: "car_ui_hold", reason: "car_ui_reenter")
+            // 若点回当晚会话已断、peer_close_hold 那张 5 秒租约已经挂上，一并解掉。
+            // 用户已经点回来了，这时候再「等车机自己续会话」只是让他多等 5 秒。
+            if self.pausedLeases["peer_close_hold"] != nil {
+                self.holdPeerCloseWithoutPoke = false
+                self.holdStartedAt = 0
+                self.resumePaused(owner: "peer_close_hold", reason: "car_ui_reenter")
+            }
+            self.log("discovery_resume_after_reenter applied=\(unlocked) 点回即解除回桌面租约 owners=\(self.pausedLeases.keys.sorted()) grace=10s")
+            if self.session == nil {
+                self.probeTicks = 0
+                self.sendProbe()
+                self.log("discovery_resume_after_reenter_probe reason=car_ui_reenter 会话已断，点回当刻补一轮单目标探测")
+            }
         }
     }
 
@@ -762,7 +797,8 @@ final class CarLifeServer: CarLifeSessionHost {
                 // 是事后跨队列设置，02:52:10 这条日志打出来时它还没到 —— 结果 hold=0，
                 // 紧接着 discovery_poked 没被抑制，第一轮 poke 就这么漏出去了。
                 // 会话真走过认证 = iPhone 侧 CarPlay 还在、是车机自己关的会话，就该保持。
-                if selected.reachedAuthenticated {
+                let inReenterGrace = Date() < self.reenterGraceUntil
+                if selected.reachedAuthenticated, !inReenterGrace {
                     self.holdPeerCloseWithoutPoke = true
                     self.holdStartedAt = ProcessInfo.processInfo.systemUptime
                     self.selfHoldDeadline = Date().addingTimeInterval(5.0)
@@ -771,9 +807,14 @@ final class CarLifeServer: CarLifeSessionHost {
                     // 统一解除 —— 不再自己排 asyncAfter，也不再把 discoveryPaused 一把清掉。
                     // 2.3.9 那次事故（03:23:26 正处 car_ui_hold，兜底只清 hold 不清 paused，
                     // 探测停摆 102 秒）在这种结构下不可能再发生：car_ui_hold 是另一个 owner，
-                    // 解 peer_close_hold 不会动它，而它自己的 30 秒租约到期会自己解除。
+                    // 解 peer_close_hold 不会动它，而它自己的租约到期会自己解除（2.4.0 起 8 秒）。
                     self.pauseDiscovery(owner: "peer_close_hold", ttl: 5,
                                         reason: "会话收尾后保持 5 秒不回连")
+                } else if inReenterGrace {
+                    // v2.4.0（P0-2）：车机刚点回 CarLife 就断（它点图标时会重启自己的 CarLife）。
+                    // 这时候还按「等车机自己续会话」保持 5 秒，用户就得多等 5 秒才看到连上。
+                    // 点回窗口内一律不保持，让下面那条分支当刻补一轮单目标探测。
+                    self.log("peer_close_hold_skipped reason=car_ui_reenter 点回窗口内不保持、不抑制 poke，当刻补探测")
                 }
                 // A head unit that dropped one channel keeps probing and reconnecting by
                 // itself; discovery was paused while the session was authenticated, so it

@@ -78,6 +78,22 @@ final class CarLifeDiag: NSObject {
     static let stream102VerifySeconds: Double = 6.0
     static let stream102MaxRebuilds = 1
 
+    /// v2.4.0（P0-3）：保持态 / 点回窗口内一律不拆整条链路，只等。
+    /// 由 ProbeModel 在「回桌面保持」与「点回后 10 秒」两个窗口设置，清空即恢复。
+    /// 06:49:50 与 06:49:56 那两轮 diag_rebuild 就是没有这道闸，把还能顶的会话拆了。
+    private var rebuildSuppressedReason: String?
+
+    /// v2.4.0（P0-3）：设置 / 清除「不许拆链路」闸门。传 nil 表示恢复允许重建。
+    func setRebuildGate(_ reason: String?) {
+        lock.lock()
+        let old = rebuildSuppressedReason
+        rebuildSuppressedReason = reason
+        lock.unlock()
+        if old != reason {
+            dlog("stream", "102_rebuild_gate now=\(reason ?? "clear") was=\(old ?? "clear")")
+        }
+    }
+
     // 元数据回归检测
     private var lastTitle: String?
     private var lastArtist: String?
@@ -253,10 +269,13 @@ final class CarLifeDiag: NSObject {
             // v2.3.5：这里原来只复位 firstPacketLogged，rebuildCount 一直不清零。
             // 一旦某次会话用掉额度，这条会话后面 102 再断就再也不重建，直接静音到底且无日志。
             stream102RebuildCount = 0
-            rebuildSeq = 0
-            lastRealPacketSeq = 0
+            // v2.4.0（P0-1）：rebuildSeq / lastRealPacketSeq 不再清零。
+            // 2.3.5-2.3.10 这两行把桩号抹平，重建后的校验就变成 0 > 0 恒假 ——
+            // xingge 8.log 实测：06:49:52 首个真实音频包已到、06:49:54 解码 #100 real=51
+            // 确实恢复了，06:49:56 仍判「新包=false 仍未恢复」，接着第二次 diag_rebuild 白拆一遍。
+            // 桩号只增不减，校验才有意义。
             lock.unlock()
-            dlog("stream", "102 重新 SETUP，重建计数归零")
+            dlog("stream", "102 重新 SETUP，重建额度复位（桩号保留 seq=\(rebuildSeq) lastReal=\(lastRealPacketSeq)）")
         }
     }
 
@@ -281,6 +300,13 @@ final class CarLifeDiag: NSObject {
     /// v2.3.5：重建一次，然后等 6 秒看有没有新的真实音频包；只允许 1 次，第二次失败只等不拆。
     private func triggerStream102Rebuild(reason: String) {
         lock.lock()
+        // v2.4.0（P0-3）：保持态 / 点回窗口内不拆链路。缓存 IDR 还新鲜、会话可能刚回，
+        // 拆了只会把用户送进「等重连」——比 102 静音本身更难接受。
+        if let gate = rebuildSuppressedReason {
+            lock.unlock()
+            dlog("stream", "102 重建跳过 reason=\(reason) gate=\(gate) 保持态/点回窗口内不拆链路")
+            return
+        }
         guard stream102RebuildCount < CarLifeDiag.stream102MaxRebuilds else {
             lock.unlock()
             dlog("stream", "102 重建已用完 \(stream102RebuildCount) 次额度，只等不拆（reason=\(reason)）")
@@ -304,7 +330,10 @@ final class CarLifeDiag: NSObject {
             let nowTotal = self.realTotal
             let done = self.stream102RebuildCount
             self.lock.unlock()
-            let recovered = lastSeq > baselineSeq
+            // v2.4.0（P0-1）：判据改成「重建后真实音频包增量 > 0」，桩号只作辅证。
+            // realTotal 是累加的、不随 SETUP 归零，重建前后两个数一比就判得出；
+            // 06:50:02 那轮 realTotal 2318 vs 重建前 2063 正是这个口径。
+            let recovered = nowTotal > packetsBefore || lastSeq > baselineSeq
             dlog("stream", "102 重建后校验 attempt=\(attempt) 新包=\(recovered) realTotal=\(nowTotal) 重建前=\(packetsBefore) "
                  + (recovered ? "已恢复" : "仍未恢复，只等不拆"))
             guard !recovered, done < CarLifeDiag.stream102MaxRebuilds else { return }
