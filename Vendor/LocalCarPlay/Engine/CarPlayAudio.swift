@@ -159,6 +159,8 @@ final class CarPlayAudio {
     /// v2.1.9：语音采集是否进行中（给 102 看门狗守卫用）。
     /// NativeMicrophone 是文件内 private，跨文件只能从这个入口问。
     static var voiceCapturingNow: Bool { NativeMicrophone.voiceCapturingNow }
+    /// v2.3.6（P0-B 3a）：区分「真语音采集中」与「热栈待命」。
+    static var voiceCaptureHasAudio: Bool { NativeMicrophone.voiceCaptureHasAudio }
 
     static func standDownPlaybackForCapture(reason: String) {
         registryLock.lock()
@@ -642,6 +644,15 @@ private final class NativeMicrophone: NSObject, AVCaptureAudioDataOutputSampleBu
     /// v2.0.5r28：这次语音是否已经把会话切到采集模式（用于「先彻底停用」那一步）。
     /// v2.1.9：给 ProbeModel 的 102 看门狗用 —— 语音采集期间不许重建整条链路。
     static var voiceCapturingNow = false
+    /// v2.3.6（P0-B 3a）：最近一次「真的有声音」的上行时刻。
+    /// 热栈待命（100 流挂着、没人说话）不算语音采集中 —— 2.3.5 把两者混成一个
+    /// voiceCapturingNow，于是 03:24:56 一 SETUP 就恒真，11 次代播全被它压掉。
+    fileprivate static var lastLoudUplinkAt: TimeInterval = 0
+    /// 上行有真实语音才算「采集中」。3 秒内没响过就当作热栈待命。
+    static var voiceCaptureHasAudio: Bool {
+        guard voiceCapturingNow, lastLoudUplinkAt > 0 else { return false }
+        return ProcessInfo.processInfo.systemUptime - lastLoudUplinkAt < 3.0
+    }
     private var micModeActive = false
     private var avSession: AVCaptureSession?
     /// v2.2.6：每次 startMicCapture 自增，用来作废上一条语音留下的延时拆栈/退回动作。
@@ -1227,7 +1238,19 @@ private final class NativeMicrophone: NSObject, AVCaptureAudioDataOutputSampleBu
             if value > peak { peak = value }
         }
         let now = ProcessInfo.processInfo.systemUptime
-        if peak > 0.004 { lastLoudAt = now; return }
+        if peak > 0.004 { lastLoudAt = now; NativeMicrophone.lastLoudUplinkAt = now; return }
+        // v2.3.6（P0-B 3b）：100 流一路挂着却没人说话 —— 主动收上行。
+        // 本轮 mic_udp 从 50 包涨到 11500 包 / 1.02MB，全段没有任何真实语音判定，
+        // 100 流从 03:24:56 挂到 03:28:49 不结束，voiceCapturingNow 就永远为真。
+        // 判据用「SETUP 之后连续 45 秒没有真实声音」，不是「没包」（静音包一直在发）。
+        if let setup = NativeMicrophone.voiceSetupAt, now - setup > 45,
+           now - lastLoudAt > 45 {
+            onLog?(CWL("mic_uplink_idle sinceSetupMs={1} 连续 45 秒无真实语音，主动收上行（热栈保留）",
+                       [String(Int((now - setup) * 1000))]))
+            NativeMicrophone.lastLoudUplinkAt = 0
+            stop()
+            return
+        }
         // v2.0.5r11：这里原来「连续 1.2 秒没声音就停麦」——微信里说话中间停顿是常态，
         // 18:10:37 日志就是 mic_udp 刚发 50 包、紧接着 mic_silence_stop 把麦停掉，
         // 后半句直接被吞。现在只在日志里记「安静」，不再停麦；停麦只由 iOS 关流决定。

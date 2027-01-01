@@ -98,6 +98,10 @@ final class CarLifeUSBAudioBridge {
     /// 只往车机送静音块把 PCM 时钟顶住，一个音乐采样都不发。
     /// 这是照 OpenXPlay 的做法（它语音时 IsPlayingOutput=NO、说完立刻 YES）。
     private var voiceHold = false
+    /// v2.3.6（P1-5）：voice_hold 的起点。3 秒软超时靠 lastVoiceAt 续期，一旦
+    /// 100 流一直有包进来，软超时永远不触发（本轮 voice_hold 只有 on 没有 off）。
+    /// 加一个硬上限兜底：无论 lastVoiceAt 怎么动，超过 12 秒必释放。
+    private var voiceHoldStartedAt: TimeInterval = 0
     private var lastVoiceAt: Double = 0
     /// v2.0.3r7：这一轮让位里有没有真的收到过语音采样。
     /// 2026-12-29 01:29:47 日志里 100 流反复 SETUP，麦克风又起不来，
@@ -271,7 +275,10 @@ final class CarLifeUSBAudioBridge {
                         if voiced, !self.voiceHold {
                             self.voiceHold = true
                             self.voiceHeard = false
-                            self.onLog?("voice_hold on 录音开始：音乐先停，录完自动继续播（102 流保留不重建）")
+                            self.voiceHoldStartedAt = nowUp
+                            // v2.3.6：on 锚在首个真实语音包（此刻），不是 SETUP 100 那一刻 ——
+                            // 03:24:56 的 32 字节包是握手包，不是人声。
+                            self.onLog?("voice_hold on 录音开始：音乐先停，录完自动继续播（102 流保留不重建）sinceFirstPacketMs=\(Int(nowUp * 1000) % 100000)")
                         }
                         // v2.0.3r6（2026-12-29 日志定位）：只有「真的有声音的 100 包」才算还在说话。
                         // 上一版在这里无条件 lastVoiceAt = now，而微信录完之后 100 流会一直开着、
@@ -622,10 +629,17 @@ final class CarLifeUSBAudioBridge {
             // 2.0.3 日志里就是这样 0.5 秒一断、音乐反复推。
             // 真说过话的，给 3 秒句间停顿；一次都没收到真实采样的（麦克风没起来），0.8 秒就放开。
             let limit = voiceHeard ? 3.0 : 0.8
-            if now - lastVoiceAt > limit {
+            let heldFor = now - voiceHoldStartedAt
+            // v2.3.6（P1-5）：释放与打点写在同一处，不许出现「打了 off 点但状态没释放」
+            // 或「状态释放了但没打点」。硬超时 12 秒兜住 lastVoiceAt 被持续续期的情况。
+            if now - lastVoiceAt > limit || heldFor > 12.0 {
+                let reason = heldFor > 12.0
+                    ? "硬超时 \(String(format: "%.0f", heldFor)) 秒强制恢复（lastVoiceAt 一直续期、软超时永不触发）"
+                    : "\(String(format: "%.1f", limit)) 秒无真实声音，音乐接回"
                 voiceHold = false
                 voiceHeard = false
-                onLog?("voice_hold off 语音流 \(String(format: "%.1f", limit)) 秒无真实声音，音乐接回")
+                voiceHoldStartedAt = 0
+                onLog?("voice_hold off \(reason) heldMs=\(Int(heldFor * 1000)) heldReleased=true")
                 onVoiceEnded?()
             }
         }

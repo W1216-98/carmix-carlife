@@ -56,6 +56,15 @@ final class CarLifeDiag: NSObject {
     // 流102 看门狗
     private var stream102TeardownAt: Date?
     private var stream102SetupAt: Date?
+    /// v2.3.6（P0-4）：车机这台机器整段只发 SETUP type=110 和 type=100，**从不发 102**，
+    /// 但 102 音频包一直在到（real=50）。所以 stream102SetupAt 永远 nil，
+    /// first_media_audio_gap 按现有代码永远打不出来（-1 → 不打）。这里补一条 100 流时基，
+    /// 让「首个真实音频包距音频流 SETUP 多久」有个能落地的时间基准。
+    private var stream100SetupAt: Date?
+    private var stream102SetupAtType = -1
+    /// 102 缺 SETUP 只报一次。
+    private var audioNoSetupLogged = false
+    private var firstGapBasis = "none"
     private var stream102Timer: DispatchSourceTimer?
     private var stream102RebuildCount = 0
     /// v2.3.5：重建桩号。每触发一次重建 +1；真实音频包到达时把自己的桩号写上。
@@ -178,14 +187,34 @@ final class CarLifeDiag: NSObject {
             lastRealPacketSeq = rebuildSeq
             if !firstPacketLogged {
                 firstPacketLogged = true
-                firstGap = stream102SetupAt.map { Int(Date().timeIntervalSince($0) * 1000) } ?? -1
+                if let base = stream102SetupAt {
+                    firstGap = Int(Date().timeIntervalSince(base) * 1000)
+                    firstGapBasis = "stream102"
+                } else if let base = stream100SetupAt {
+                    // v2.3.6：车机不发 102 SETUP，用 100 流 SETUP 当时基，并标明 basis。
+                    firstGap = Int(Date().timeIntervalSince(base) * 1000)
+                    firstGapBasis = "stream100"
+                } else {
+                    firstGap = -1
+                    firstGapBasis = "none"
+                }
             }
         }
         aggPeak = max(aggPeak, peak)
         aggMaxBytes = max(aggMaxBytes, bytes)
         lock.unlock()
+        // v2.3.6（P0-4）：协议上「102 从未 SETUP、音频包却在到」这件事本身必须留痕，
+        // 否则下轮没人看得出来是车机没发 102，只会怀疑打点没落地。
+        var needNoSetupLog = false
+        if !isSilentFill, !audioNoSetupLogged, stream102SetupAt == nil {
+            lock.lock(); audioNoSetupLogged = true; lock.unlock()
+            needNoSetupLog = true
+        }
+        if needNoSetupLog {
+            dlog("stream", "audio_102_no_setup stream=\(streamType) 车机未发 SETUP 102，但音频包已到达（时序基准改用 100 流）")
+        }
         if firstGap >= 0 {
-            dlog("audio", "首个音频包到达 gapFromSetup=\(firstGap)ms bytes=\(bytes) stream=\(streamType)")
+            dlog("audio", "首个音频包到达 gapFromSetup=\(firstGap)ms bytes=\(bytes) stream=\(streamType) basis=\(firstGapBasis)")
         }
     }
 
@@ -213,6 +242,8 @@ final class CarLifeDiag: NSObject {
         lock.lock()
         let gap = stream102TeardownAt.map { Int(Date().timeIntervalSince($0) * 1000) } ?? -1
         stream102SetupAt = Date()
+        stream102SetupAtType = streamType
+        if streamType == 100 { stream100SetupAt = Date() }
         lock.unlock()
         dlog("stream", "SETUP type=\(streamType) format=\(format) gapFromTeardownMs=\(gap)")
         if streamType == 102 {

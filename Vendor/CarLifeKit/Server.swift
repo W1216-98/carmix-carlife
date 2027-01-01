@@ -87,6 +87,8 @@ final class CarLifeServer: CarLifeSessionHost {
     /// 02:36:08 那一轮 peer_close_hold 打了「不重建、不自动回连」，同秒却又 discovery_resumed +
     /// discovery_probe targets=.8，两条逻辑互相打架。
     private var holdPeerCloseWithoutPoke = false
+    /// v2.3.6（P0-A）：hold 起点，用来算 sinceHoldMs —— 秒级时间戳撑不住「≤5s」验收。
+    private var holdStartedAt: TimeInterval = 0
     private var holdQuietSuppressed = 0
     /// v2.2.6：会话已关闭后被丢弃的视频帧数（观察「补帧补到死管道」用）。
     private var videoDroppedClosedCount = 0
@@ -207,7 +209,11 @@ final class CarLifeServer: CarLifeSessionHost {
     }
 
     private func sendProbe() {
-        guard running, !externalAccessoryActive, !discoveryPaused, let prober else { return }
+        // v2.3.6（P0-A）：hold 期间真的停探测。2.3.5 只挡住了"多补一发"和两条日志，
+        // 2 秒周期的 sendProbe 照发 —— 前三轮 hold→accept 只要 1/3/1 秒，正是我们自己的
+        // 广播把车机拉回来的，不是它自己找回来的。要验"不抢道"，这里必须停。
+        guard running, !externalAccessoryActive, !discoveryPaused,
+              !holdPeerCloseWithoutPoke, let prober else { return }
         let own = CarLifeDiscovery.interfaceAddresses().map(\.address)
         // v2.2.5：车机一有会话就停探测（原来要等 authenticated，中间那几百毫秒还在扫 253 个地址）。
         if session == nil, peer == nil {
@@ -299,7 +305,10 @@ final class CarLifeServer: CarLifeSessionHost {
         // drive that dropped one channel shows the probes restarting rather than a dead UI.
         // v2.2.8（最终清单 P0-1a）：回桌面保持推送（discoveryPaused=car_ui_hold）期间
         // 连这条「发现恢复」也不再声明，否则日志和实际行为互相打架。
-        if session == nil, wasAuthenticated, !discoveryPaused {
+        // v2.3.6（P0-A）：hold 期间连"发现恢复"也不声明。2.3.5 这里只检查了
+        // discoveryPaused（car_ui_hold），peer_close_hold 这条路照样打 resumed，
+        // 日志和实际行为互相打架。
+        if session == nil, wasAuthenticated, !discoveryPaused, !holdPeerCloseWithoutPoke {
             log("discovery_resumed reason=session_ended")
         }
         wasAuthenticated = session?.authenticated == true
@@ -420,6 +429,9 @@ final class CarLifeServer: CarLifeSessionHost {
     func setHoldOnPeerClose(_ on: Bool) {
         queue.async { [weak self] in
             guard let self else { return }
+            if on != self.holdPeerCloseWithoutPoke {
+                self.holdStartedAt = on ? ProcessInfo.processInfo.systemUptime : 0
+            }
             self.holdPeerCloseWithoutPoke = on
         }
     }
@@ -431,6 +443,24 @@ final class CarLifeServer: CarLifeSessionHost {
             self.discoveryPaused = false
             self.probeTicks = 0
             self.log("discovery_resumed_manual reason=\(reason)")
+            self.sendProbe()
+        }
+    }
+
+    /// v2.3.6（P0-A）：hold ≤5 秒仍没连上时的主动恢复出口。
+    /// 不能复用 resumeDiscovery —— 它的 guard 是 discoveryPaused，而 peer_close_hold
+    /// 走的是另一个闸门（holdPeerCloseWithoutPoke），直接调会空转什么都不做。
+    func resumeFromHold(reason: String, sinceHoldMs: Int) {
+        queue.async { [weak self] in
+            guard let self, self.running else { return }
+            guard self.holdPeerCloseWithoutPoke else { return }
+            self.holdPeerCloseWithoutPoke = false
+            self.holdStartedAt = 0
+            self.discoveryPaused = false
+            self.probeTicks = 0
+            // 单目标优先：有 preferredProbePeer 时只补一轮，别一恢复就重扫全网。
+            self.log("peer_close_hold_timeout reason=\(reason) sinceHoldMs=\(sinceHoldMs) 超时未回连，主动恢复探测")
+            self.log("discovery_resumed_manual reason=\(reason) sinceHoldMs=\(sinceHoldMs)")
             self.sendProbe()
         }
     }
@@ -604,7 +634,10 @@ final class CarLifeServer: CarLifeSessionHost {
                 // itself; discovery was paused while the session was authenticated, so it
                 // resumes here rather than leaving the UI waiting forever.
                 self.publish(CarLifeStatus(state: .listening, reason: Self.describe(cause)))
-                self.log("carlife_session_ended cause=\(cause) discovery_resumed=true")
+                // v2.3.6（P0-A）：这句原来是硬编码 discovery_resumed=true，不管 hold 有没有
+                // 生效都写 true —— 改日志文案就能"过验收"，是假修。现在按真实闸门输出。
+                let willPoke = !self.holdPeerCloseWithoutPoke && Date() >= self.holdQuietUntil
+                self.log("carlife_session_ended cause=\(cause) discovery_resumed=\(willPoke ? "true" : "false") hold=\(self.holdPeerCloseWithoutPoke ? 1 : 0)")
                 // 掉线立刻补一轮探测，不等下一个 2 秒周期，车机才能马上发现我们。
                 // v2.2.6：从「返回车机桌面」算起 6 秒内的这一次 poke 不算数 —— 那正是
                 // car_ui_hold 声明「不自动回连」的窗口，催探测只会把车机过早拉回来、

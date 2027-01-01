@@ -1074,8 +1074,17 @@ final class CarLifeSession {
         host?.sessionDidTouch(CarLifeTouchEvent(contacts: []))
     }
 
-    // v2.2.4：tx_refused 限流用的累计计数（P1）。
-    private var txRefusedCount = 0
+    // v2.3.6（P0-1）：tx_refused 改成按通道独立计数，任意通道写成功只清自己的计数，
+    // 互不清零。2.3.5 之前是全段一个 txRefusedCount，音频通道死了会被别的通道一次
+    // 成功写就清零，于是"通道 3 死了"永远报不出来。
+    private var txRefusedByChannel: [Int: Int] = [:]
+    /// 疑似死掉的通道：置位后该通道不再灌数据（停灌 ≠ 重建，重建交给上层）。
+    private var suspectLanes: Set<Int> = []
+    /// 停灌后主动丢掉的包数 —— 这才是"真的没再灌"的证据。
+    /// v2.3.6 说明：pcm_lane_sent 是全局计数且每 500 条才打一条，用它验停灌会假阳性。
+    private var droppedByChannel: [Int: Int] = [:]
+    /// 只读，供上层/SelfCheck 查某通道是否已被判疑似死。
+    var suspectChannels: [Int] { Array(suspectLanes).sorted() }
 
     @discardableResult
     private func send(_ channel: Int, _ id: Int, _ payload: Data = Data()) -> Bool {
@@ -1098,16 +1107,40 @@ final class CarLifeSession {
         }
         writeLock.lock()
         defer { writeLock.unlock() }
-        guard transport.write(message) else {
-            // v2.2.4（用户修改单 P1）：00:27:19 同一秒刷了几百行 tx_refused，
-            // 现在只记首次和每 200 次一条，并带上累计次数，日志能看趋势但不刷屏。
-            txRefusedCount += 1
-            if txRefusedCount == 1 || txRefusedCount % 200 == 0 {
-                diagnostic("tx_refused channel=\(source.channel) id=\(source.id) count=\(txRefusedCount)")
+        let lane = source.channel
+        // v2.3.6（P0-1）：该通道已判疑似死 —— 直接丢，不再往里灌。
+        // 心跳通道 2 例外：它本身就是判决器，停了就测不出"链路还活着吗"。
+        if lane != 2, suspectLanes.contains(lane) {
+            let dropped = (droppedByChannel[lane] ?? 0) + 1
+            droppedByChannel[lane] = dropped
+            if dropped == 1 || dropped % 100 == 0 {
+                diagnostic("pcm_lane_dropped channel=\(lane) id=\(source.id) count=\(dropped) reason=suspect 该通道已停灌")
             }
             return false
         }
-        txRefusedCount = 0
+        guard transport.write(message) else {
+            let n = (txRefusedByChannel[lane] ?? 0) + 1
+            txRefusedByChannel[lane] = n
+            if n == 1 {
+                if lane == 2 {
+                    // 心跳通道一写就失败 = 链路级死亡，不等 keepalive 攒够三次。
+                    diagnostic("audio_lane_dead channel=2 reason=write_failed count=1 心跳通道写失败，链路已死")
+                } else {
+                    suspectLanes.insert(lane)
+                    diagnostic("audio_lane_suspect channel=\(lane) id=\(source.id) count=1 当刻停灌，观察窗内由心跳通道判决（观察窗不是继续灌的宽容期）")
+                }
+            }
+            // v2.2.4：只记首次和每 20 条一条，日志能看趋势但不刷屏（原 200 太粗，20 才看得见当刻恶化）。
+            if n == 1 || n % 20 == 0 {
+                diagnostic("tx_refused channel=\(lane) id=\(source.id) count=\(n)")
+            }
+            return false
+        }
+        // 写成功只清本通道的计数，别的通道不受影响。
+        txRefusedByChannel[lane] = 0
+        if suspectLanes.remove(lane) != nil {
+            diagnostic("audio_lane_revived channel=\(lane) 观察窗内写成功，恢复灌数据")
+        }
         lastSent = clock()
         if !CarLifeSession.quietTxIds.contains(source.id) {
             diagnostic("tx channel=\(source.channel) id=\(source.id) bytes=\(message.payload.count) delivery=\(transport.isUsb ? "queued" : "written")")

@@ -1539,6 +1539,8 @@ final class ProbeModel: NSObject, ObservableObject {
         defaults.set(true, forKey: "carmix.sessionAliveNow")
         autoReconnectAttempts = 0
         cancelAutoReconnect()
+        // v2.3.6（P0-A）：会话活了就别再走 5 秒 hold 恢复。
+        cancelHoldTimeout()
     }
 
     /// 用户自己点的停止：明确清掉"上次是活的"，别再自动恢复。
@@ -1795,6 +1797,7 @@ final class ProbeModel: NSObject, ObservableObject {
                     // v2.3.5（P0-5）：声明「保持」，Server 侧就不在 session 结束时 poke，
                     // 避免我们和车机自己的重连同时发起（02:36:08 那一秒的两边抢道）。
                     server?.setHoldOnPeerClose(true)
+                    scheduleHoldTimeout()
                     if carUIHold {
                         discovery = "已返回车机桌面 · 连接与声音保持，点 CarLife 立刻接回"
                         log("car_ui_hold 车机回桌面导致的断开：桥与音频原地保留，不重建、不自动回连（保持推送中）")
@@ -2478,6 +2481,42 @@ final class ProbeModel: NSObject, ObservableObject {
         holdRefreshTimer = timer
     }
 
+    /// v2.3.6（P0-A）：hold 之后 5 秒仍未连上，就主动恢复探测。
+    /// 条件式，不是无条件：车机已经自己 accept 回来时再发探测就是抢道（R-6）。
+    private func scheduleHoldTimeout() {
+        holdTimeoutTimer?.invalidate()
+        holdTimeoutTimer = nil
+        holdStartUptime = ProcessInfo.processInfo.systemUptime
+        // 回桌面保持那条不设超时：它本来就要等用户点 CarLife，自动拉回来是错的。
+        guard !carUIHold else {
+            log("peer_close_hold_timeout skipped reason=car_ui_hold 回桌面保持不自动拉回")
+            return
+        }
+        // 必须在主线程排：Timer 挂在当前 RunLoop 上，状态回调未必在主线程。
+        let schedule: (@escaping () -> Void) -> Void = { body in
+            if Thread.isMainThread { body() } else { DispatchQueue.main.async(execute: body) }
+        }
+        schedule { [weak self] in
+            guard let self else { return }
+            self.holdTimeoutTimer = Timer.scheduledTimer(withTimeInterval: 5.0, repeats: false) { [weak self] _ in
+            guard let self else { return }
+            let ms = Int((ProcessInfo.processInfo.systemUptime - self.holdStartUptime) * 1000)
+            // 5 秒内连回来了：什么都不做，只落一条说明，证明是条件式而不是没跑。
+            if self.videoTransport != nil {
+                self.log("peer_close_hold_timeout skipped reason=already_back sinceHoldMs=\(ms) 车机已自己回连，不抢道")
+                return
+            }
+            self.log("peer_close_hold_timeout fire sinceHoldMs=\(ms) 5 秒内没回连，主动恢复探测")
+            self.server?.resumeFromHold(reason: "hold_timeout", sinceHoldMs: ms)
+            }
+        }
+    }
+
+    private func cancelHoldTimeout() {
+        holdTimeoutTimer?.invalidate()
+        holdTimeoutTimer = nil
+    }
+
     private func stopHoldRefresh() {
         holdRefreshTimer?.invalidate()
         holdRefreshTimer = nil
@@ -2506,9 +2545,20 @@ final class ProbeModel: NSObject, ObservableObject {
         // first_media_audio（102 首个真实音频包到达）与 health_silence（real=0 持续）是唯一
         // 确定有效的发键时刻，这条链不能再被任何去重/配额/退避挡住。
         let forced = (reason == "first_media_audio" || reason == "health_silence")
+        // v2.3.6（P0-B 3a）：只有「真有语音在上行」才压代播。
+        // 2.3.5 用的是 voiceCapturingNow，它在 100 流 SETUP 那一刻就为真、要到流结束才假，
+        // 于是热栈待命期（没人说话）也照样压掉 11 次代播。suppressed 还带 detail，
+        // 验收才分得清「真语音采集」和「热栈待命误判」。
         if CarPlayAudio.voiceCapturingNow, !forced {
-            log("play_auto_trigger suppressed reason=voice_capturing source=\(reason)")
-            return
+            let detail = CarPlayAudio.voiceCaptureHasAudio
+                ? "capturing"
+                : (CarPlayAudio.voiceHotStackRunning ? "hotstack_idle" : "stream_open_no_audio")
+            if detail == "capturing" {
+                log("play_auto_trigger suppressed reason=voice_capturing detail=\(detail) source=\(reason)")
+                return
+            }
+            // 热栈待命 / 流开着但没声音：不是语音采集，放行。
+            log("play_auto_trigger voice_gate_open detail=\(detail) source=\(reason) 非真语音采集，不压代播")
         }
         if lastNowPlayingStatus == 1 {
             log("play_auto_trigger suppressed reason=playing source=\(reason) status=1 elapsed_ms=\(lastNowPlayingElapsedMS)")
@@ -2934,6 +2984,10 @@ final class ProbeModel: NSObject, ObservableObject {
     /// v2.2.6：回桌面保持推送期间的低频缓存刷新计时器。
     private var holdRefreshTimer: Timer?
     private var holdRefreshCount = 0
+    /// v2.3.6（P0-A）：peer_close_hold 的 5 秒恢复计时器与起点。
+    /// 前三轮车机 1/3/1 秒就自己回连，5 秒内无条件发探测反而抢道 —— 必须条件式。
+    private var holdTimeoutTimer: Timer?
+    private var holdStartUptime: TimeInterval = 0
     /// v2.2.6：上一次车机会话真实结束的时刻，用来判断点回时这一帧是不是要补进一条将关的会话。
     private var lastSessionEndedAt: Double = 0
     private var videoDroppedClosedCount = 0
