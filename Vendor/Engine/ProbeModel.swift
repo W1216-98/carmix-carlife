@@ -299,6 +299,24 @@ final class ProbeModel: NSObject, ObservableObject {
             applyVideoPreferences()
         }
     }
+    /// v2.3.8（用户 2027-01-01）：按设备调的三档改成各自独立存一份。
+    /// 以前三档共用 outputWidthOverride 一组值，点一档另外两档跟着变。
+    /// 每档默认自动（跟随车机协商），手动时的可选参数直接用「画面 → 分辨率 / 帧率上限」那一套，
+    /// 不新造档位。当前哪一档生效由实际连接方式决定（有线 / 无线 / 没有车机时的网页输出）。
+    struct OutputPreset: Equatable {
+        var auto = true
+        var resolution = "auto"   // auto / native / 1080p / 720p / full（同「画面 → 分辨率」）
+        var fps = 0               // 0 = 自动（同「画面 → 帧率上限」）
+    }
+    @Published var presetBrowser = OutputPreset() {
+        didSet { savePreset(presetBrowser, for: "browser"); applyActivePresetToOutputs() }
+    }
+    @Published var presetWired = OutputPreset() {
+        didSet { savePreset(presetWired, for: "wired"); applyActivePresetToOutputs() }
+    }
+    @Published var presetWireless = OutputPreset() {
+        didSet { savePreset(presetWireless, for: "wireless"); applyActivePresetToOutputs() }
+    }
     @Published var outputWidthOverride = 0 { didSet { defaults.set(outputWidthOverride, forKey: "carmix.output.width"); applyVideoPreferences() } }
     @Published var outputHeightOverride = 0 { didSet { defaults.set(outputHeightOverride, forKey: "carmix.output.height"); applyVideoPreferences() } }
     /// The transport that actually negotiated the picture. Wired mode runs the accessory stream
@@ -690,6 +708,14 @@ final class ProbeModel: NSObject, ObservableObject {
             outputHeightOverride = 0
             defaults.set(1, forKey: "carmix.output.autoSchema")
         }
+        // v2.3.8：三档独立配置，默认全自动。加载期间不展开（init 中途 carPlay 还没就绪），
+        // 三条读完再统一按当前档位展开一次。
+        syncingPreset = true
+        presetBrowser = loadPreset("browser")
+        presetWired = loadPreset("wired")
+        presetWireless = loadPreset("wireless")
+        syncingPreset = false
+        applyActivePresetToOutputs()
         usbLyricScroll = defaults.object(forKey: "usbLyric.scroll") == nil
             ? true : defaults.bool(forKey: "usbLyric.scroll")
         let savedLyricWidth = defaults.integer(forKey: "usbLyric.width")
@@ -2940,6 +2966,94 @@ final class ProbeModel: NSObject, ObservableObject {
         if outputWidthOverride > 0 || outputHeightOverride > 0 || outputFrameCap > 0 {
             log("carplay_geometry_pending size=\(outputWidthOverride)x\(outputHeightOverride) fps=\(outputFrameCap)（下次开始投屏按此渲染）")
         }
+    }
+
+    // MARK: - 按设备调的独立预设（v2.3.8）
+
+    /// 当前生效的档位：有线连上用 wired、无线连上用 wireless，
+    /// 没有车机投屏但 App 在跑（此时画面是给网页端看的）用 browser。
+    var activePresetKind: String {
+        switch videoTransport {
+        case .wired?: return "wired"
+        case .wireless?: return "wireless"
+        case nil: return isRunning ? "browser" : "wireless"
+        }
+    }
+
+    func preset(for kind: String) -> OutputPreset {
+        switch kind {
+        case "browser": return presetBrowser
+        case "wired": return presetWired
+        default: return presetWireless
+        }
+    }
+
+    private func savePreset(_ preset: OutputPreset, for kind: String) {
+        defaults.set(preset.auto, forKey: "carmix.preset.\(kind).auto")
+        defaults.set(preset.resolution, forKey: "carmix.preset.\(kind).resolution")
+        defaults.set(preset.fps, forKey: "carmix.preset.\(kind).fps")
+    }
+
+    private func loadPreset(_ kind: String) -> OutputPreset {
+        var preset = OutputPreset()
+        let key = "carmix.preset.\(kind).auto"
+        if defaults.object(forKey: key) != nil { preset.auto = defaults.bool(forKey: key) }
+        preset.resolution = defaults.string(forKey: "carmix.preset.\(kind).resolution") ?? "auto"
+        preset.fps = defaults.integer(forKey: "carmix.preset.\(kind).fps")
+        return preset
+    }
+
+    /// 「画面 → 分辨率」那五个档落到真实宽高，三档预设共用这套换算。
+    /// auto / native 跟随车机（返回 0），full 用记录的车机屏，1080p / 720p 按固定高。
+    func resolutionSize(_ mode: String) -> (Int, Int) {
+        let huW = defaults.integer(forKey: "carmix.hu.screen.w")
+        let huH = defaults.integer(forKey: "carmix.hu.screen.h")
+        switch mode {
+        case "1080p": return (1920, 1080)
+        case "720p": return (1280, 720)
+        case "full": return (huW >= 320 && huH >= 240) ? (huW, huH) : (0, 0)
+        default: return (0, 0)
+        }
+    }
+
+    private var syncingPreset = false
+
+    /// 把当前档位的配置展开成真正的输出参数。
+    /// outputWidthOverride 的 didSet 会回调 applyVideoPreferences，这里用 syncingPreset 挡回去，防递归。
+    func applyActivePresetToOutputs() {
+        guard !syncingPreset else { return }
+        syncingPreset = true
+        defer { syncingPreset = false }
+        let preset = preset(for: activePresetKind)
+        let size = preset.auto ? (0, 0) : resolutionSize(preset.resolution)
+        let fps = preset.auto ? 0 : preset.fps
+        if outputWidthOverride != size.0 { outputWidthOverride = size.0 }
+        if outputHeightOverride != size.1 { outputHeightOverride = size.1 }
+        if outputFrameCap != fps { outputFrameCap = fps }
+    }
+
+    /// 档位页改配置。
+    func updatePreset(_ kind: String, _ change: (inout OutputPreset) -> Void) {
+        var preset = preset(for: kind)
+        change(&preset)
+        switch kind {
+        case "browser": presetBrowser = preset
+        case "wired": presetWired = preset
+        default: presetWireless = preset
+        }
+    }
+
+    /// 「画面 → 分辨率 / 帧率上限」改的是当前生效那一档，两处读写同一份配置。
+    func currentPresetResolution() -> String { preset(for: activePresetKind).resolution }
+    func currentPresetFPS() -> Int { preset(for: activePresetKind).fps }
+    func currentPresetIsAuto() -> Bool { preset(for: activePresetKind).auto }
+
+    func setCurrentPresetResolution(_ mode: String) {
+        updatePreset(activePresetKind) { $0.auto = false; $0.resolution = mode }
+    }
+
+    func setCurrentPresetFPS(_ fps: Int) {
+        updatePreset(activePresetKind) { $0.auto = false; $0.fps = fps }
     }
 
     func applyVideoPreferences() {

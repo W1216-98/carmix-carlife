@@ -14,12 +14,13 @@ struct MyLifeFrameRateView: View {
             Section {
                 ForEach(options, id: \.self) { fps in
                     Button {
-                        engine.outputFrameCap = fps
+                        // v2.3.8：改的是当前生效那一档的配置，和「按设备调」三档读写同一份。
+                        engine.setCurrentPresetFPS(fps)
                     } label: {
                         HStack {
                             Text(fps == 0 ? "自动" : "\(fps) fps")
                             Spacer()
-                            if engine.outputFrameCap == fps {
+                            if engine.currentPresetFPS() == fps {
                                 Image(systemName: "checkmark").foregroundStyle(.tint)
                             }
                         }
@@ -27,7 +28,7 @@ struct MyLifeFrameRateView: View {
                     .buttonStyle(.plain)
                 }
             } footer: {
-                Text("自动：车机要更低帧率时按车机要求跑。钉死后固定按这个上限编码，重连后生效。")
+                Text("自动：车机要更低帧率时按车机要求跑。钉死后固定按这个上限编码，重连后生效。这里改的是当前生效那一档（浏览器 / 有线车机 / 无线车机），另外两档不受影响。")
             }
         }
         .navigationTitle("帧率上限")
@@ -38,7 +39,8 @@ struct MyLifeFrameRateView: View {
 /// 分辨率：自动 / 原画 / 1080p / 720p / 整屏。落到的就是真实输出宽高（engine 的 override）。
 struct MyLifeResolutionView: View {
     @EnvironmentObject private var engine: ProbeModel
-    @AppStorage("carmix.output.resolution") private var mode = "auto"
+    /// v2.3.8：不再单独存一份，直接读当前生效那一档的配置。
+    private var mode: String { engine.currentPresetResolution() }
 
     var body: some View {
         List {
@@ -64,29 +66,9 @@ struct MyLifeResolutionView: View {
     }
 
     private func apply(_ value: String) {
-        mode = value
-        let d = UserDefaults.standard
-        let huW = d.integer(forKey: "carmix.hu.screen.w")
-        let huH = d.integer(forKey: "carmix.hu.screen.h")
-        switch value {
-        case "1080p":
-            engine.outputWidthOverride = 1920
-            engine.outputHeightOverride = 1080
-        case "720p":
-            engine.outputWidthOverride = 1280
-            engine.outputHeightOverride = 720
-        case "full":
-            if huW >= 320, huH >= 240 {
-                engine.outputWidthOverride = huW
-                engine.outputHeightOverride = huH
-            } else {
-                engine.outputWidthOverride = 0
-                engine.outputHeightOverride = 0
-            }
-        default:
-            engine.outputWidthOverride = 0
-            engine.outputHeightOverride = 0
-        }
+        // v2.3.8：写入当前生效那一档；宽高怎么落由 engine.resolutionSize 统一算
+        // （和三档页同一套规则），这里不再自己判一遍。
+        engine.setCurrentPresetResolution(value)
     }
 }
 
