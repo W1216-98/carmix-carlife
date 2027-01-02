@@ -618,16 +618,16 @@ struct HomeView: View {
             }
             return
         }
-        if engine.returnedToCarUI {
-            // 车辆按钮回的是车机桌面，CarPlay 一直连着，这里只把画面重新推回去。
-            engine.resumeProjection()
-            return
-        }
         if engine.isRunning {
+            // v2.4.2（用户单：手动断开=输出全停）：
+            // 这里原来先判 engine.returnedToCarUI 就直接 resumeProjection() 提前返回，
+            // 结果是「车机停在桌面、按钮显示『停止』」时点下去反而把画面推回车机，
+            // 本机 CarPlay、解码、PCM、后台音轨全都继续跑 —— 用户说的「点了断开没断干净」。
+            // 现在按钮语义只有一种：运行中点=真停（画面/解码/编码/PCM/音轨/预览全停）。
+            // 想把画面推回车机，走车机上点 CarLife 图标（CarLife 协议 .videoResumed，不用重建）。
             // 用 stopByUser 而不是 stop：只有用户主动停才算"别再自动恢复"，
-            // 掉线自救走的是 stop()，不会被这里连带清掉恢复标记。
+            // 掉线自救走的是 stop(fromInternal:)，不会被这里连带清掉恢复标记。
             engine.stopByUser()
-            engine.stopLocalCarPlay()
             return
         }
         // 这一步必须走 startProjection：它会先起本机 CarPlay，等画面就绪再自动接上 CarLife。

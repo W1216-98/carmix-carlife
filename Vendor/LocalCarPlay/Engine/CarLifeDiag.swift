@@ -52,6 +52,10 @@ final class CarLifeDiag: NSObject {
     private var aggMaxBytes = 0
     private var lastRealAudioDate: Date?
     private var aggTimer: DispatchSourceTimer?
+    /// v2.4.2（用户单：手动断开=输出全停）：用户主动点停止之后，音频 1 秒聚合不再出票。
+    /// 之前即使画面和音频都停了，ticker 每秒还会打一行 `[diag][audio] 1s real=0 silent=0`，
+    /// 用户体感就是「断了以后日志里音频一直在输出」。只停这一路，别的诊断键照常。
+    private var aggSuspended = false
 
     // 流102 看门狗
     private var stream102TeardownAt: Date?
@@ -125,6 +129,25 @@ final class CarLifeDiag: NSObject {
         started = false
     }
 
+    /// v2.4.2（用户单：手动断开=输出全停）：
+    /// true = 用户主动断了，1 秒音频聚合不再出票；false = 重新开始投屏，恢复出票。
+    /// 只关这一路 ticker，其余诊断键不受影响（否则排障时连其它日志也没了）。
+    func suspendAudioAggregation(_ suspended: Bool) {
+        lock.lock()
+        let old = aggSuspended
+        aggSuspended = suspended
+        aggReal = 0; aggSilent = 0; aggPeak = 0; aggMaxBytes = 0
+        lock.unlock()
+        if old != suspended {
+            dlog("audio", "audio_ticker \(suspended ? "suspended" : "resumed") 音频 1 秒聚合\(suspended ? "停止出票（手动断开）" : "恢复出票")")
+        }
+    }
+
+    private func isAggregationSuspended() -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return aggSuspended
+    }
+
     // MARK: 系统通知
 
     @objc private func onRouteChange(_ n: Notification) {
@@ -172,7 +195,7 @@ final class CarLifeDiag: NSObject {
     }
 
     private func tick() {
-        guard enabled else { return }
+        guard enabled, !isAggregationSuspended() else { return }
         lock.lock()
         let real = aggReal, silent = aggSilent
         let peak = aggPeak, maxB = aggMaxBytes

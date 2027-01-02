@@ -1582,6 +1582,13 @@ final class ProbeModel: NSObject, ObservableObject {
     }
 
     /// 用户自己点的停止：明确清掉"上次是活的"，别再自动恢复。
+    /// v2.4.2（用户单：手动断开=输出全停）：这里必须一步到位把**输出侧**也停掉。
+    /// 2.4.1 及以前 stopByUser 只调 stop()，stop() 里只 stopVideo()（停编码桥），
+    /// 本机 CarPlay 接收端、解码、PCM 灌、后台音轨、画中画全都还活着 →
+    /// 用户在首页点了「停止」，日志里 `音频解码 #N`、`usb_pcm_frames`、`[diag][audio] 1s` 继续刷，
+    /// 体感就是「点了断开没断干净」。
+    /// 注意：只处理「用户主动点停止」这一条路；车机自己掉线 / 网络抖动走的是 stop(fromInternal:)
+    /// 与自动回连，那边的"保源等恢复"语义一点不动。
     func stopByUser() {
         userStopped = true
         lastSessionWasLive = false
@@ -1589,7 +1596,8 @@ final class ProbeModel: NSObject, ObservableObject {
         defaults.set(false, forKey: "carmix.sessionAliveNow")
         cancelAutoReconnect()
         log("session_stopped_by_user")
-        stop()
+        stopLocalCarPlay()
+        log("manual_stop_outputs_halted carplay_active=\(carPlay.isActive) ready=\(carPlay.isReady) running=\(isRunning) hold=\(carUIHold) returnedToCarUI=\(returnedToCarUI) 手动断开：画面/解码/编码/PCM/音轨已全部停")
     }
 
     private func cancelAutoReconnect() {
@@ -1713,6 +1721,17 @@ final class ProbeModel: NSObject, ObservableObject {
             log("voice_hotstack_kept reason=internal_stop")
         } else {
             CarPlayAudio.releaseVoiceHotStack(reason: "user_stop")
+            // v2.4.2（用户单：手动断开=输出全停）：只有"用户主动停"这一路清保持态。
+            // 原来 stop() 只把 carUIHold 置 false，returnedToCarUI 一直是 true，
+            // 于是首页那颗写着「停止」的按钮在 2.4.1 里被 toggle() 的 returnedToCarUI 分支
+            // 抢走，点了反而是 resumeProjection（把画面推回车机）—— 用户看到的「点了不断」就是这个。
+            returnedToCarUI = false
+            stopHoldRefresh()
+            carUIReenterGraceUntil = Date.distantPast
+            CarLifeDiag.shared.setRebuildGate(nil)
+            carPlay.stopCarUITrack()
+            // 音频 1 秒聚合 ticker：手动断开后不再每秒刷 real=0。
+            CarLifeDiag.shared.suspendAudioAggregation(true)
         }
         // 用户主动「停止」= 退出保持推送状态。
         carUIHold = false
@@ -2155,6 +2174,8 @@ final class ProbeModel: NSObject, ObservableObject {
         lastProjectionTrigger = trigger.rawValue
         userStopped = false
         connectWhenReady = true
+        // v2.4.2：上次是「手动断开」停的，这次重新开始要把音频 1 秒聚合恢复出票。
+        CarLifeDiag.shared.suspendAudioAggregation(false)
         if isRunning {
             log("projection_start_ignored trigger=\(trigger.rawValue) reason=already_running")
             // v2.2.2（用户修改单 ②）：同一个意图，已运行就恢复画面，不要静默 return。
