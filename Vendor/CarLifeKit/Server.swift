@@ -753,9 +753,17 @@ final class CarLifeServer: CarLifeSessionHost {
                         selected.suspendLane(2, reason: "heartbeat_write_failed")
                         self.log("lane_dead_recover channel=2 action=channel_only 只挂心跳这一路、不关会话；观察 5 秒对端是否真的静默")
                         self.scheduleLaneDeadConfirm(selected: selected, transport: transport)
-                    } else {
-                        self.log("reconnect.source=lane_dead channel=\(lane) 控制通道写失败，立即关管道走统一收尾")
+                    } else if lane == 1 {
+                        // v2.4.1：只有控制通道（1）写失败才算会话级死亡。
+                        self.log("reconnect.source=lane_dead channel=1 控制通道写失败，立即关管道走统一收尾")
                         transport.close()
+                    } else {
+                        // v2.4.1（回到 v2.3.5 语义）：3~7 号通道写失败只记日志，绝不关整条会话。
+                        // v2.3.9 build149 之前这里是 transport.close()，于是车机回桌面后不再收音频、
+                        // 我们还在灌 PCM，一个写失败就把整条会话关掉（xingge 9.log 11:39:58、
+                        // 11:39:33 两次都是 audio_lane_suspect → tx_refused → session_closed）。
+                        // 真掉线由心跳通道 + keepalive 判活，那条路没动。
+                        self.log("lane_write_failed channel=\(lane) action=log_only 非控制通道写失败，只记日志、不关会话")
                     }
                 }
             }

@@ -1125,15 +1125,18 @@ final class CarLifeSession {
         writeLock.lock()
         defer { writeLock.unlock() }
         let lane = source.channel
-        // v2.3.6（P0-1）：该通道已判疑似死 —— 直接丢，不再往里灌。
-        // 心跳通道 2 例外：它本身就是判决器，停了就测不出"链路还活着吗"。
+        // v2.4.1（回到 v2.3.5 build145 语义）：suspect 不再拦写。
+        // v2.3.6 build146 在这里加过 `return false`：通道一旦被判疑似死就永久停灌，
+        // 而复活那行（audio_lane_revived）只有 write 成功之后才执行 —— 自锁。
+        // 结果是音乐一断就再也回不来，只能靠整条会话重建把声音换回来。
+        // v2.3.5 及之前没有这段：写失败只丢当前这一包，下一包照常真写，车机一收就续上。
+        // 现在只留观测计数，行为不动。
         if lane != 2, suspectLanes.contains(lane) {
             let dropped = (droppedByChannel[lane] ?? 0) + 1
             droppedByChannel[lane] = dropped
             if dropped == 1 || dropped % 100 == 0 {
-                diagnostic("pcm_lane_dropped channel=\(lane) id=\(source.id) count=\(dropped) reason=suspect 该通道已停灌")
+                diagnostic("pcm_lane_retry channel=\(lane) id=\(source.id) count=\(dropped) 该通道曾在疑似名单，仍继续试写（不停灌）")
             }
-            return false
         }
         guard transport.write(message) else {
             let n = (txRefusedByChannel[lane] ?? 0) + 1
@@ -1148,8 +1151,11 @@ final class CarLifeSession {
                     let deadHandler = onHeartbeatLaneDead
                     DispatchQueue.main.async { deadHandler?(2) }
                 } else {
+                    // v2.4.1：只标疑似（供 SelfCheck 查询），不停灌、不关会话，下一包继续真写。
                     suspectLanes.insert(lane)
-                    diagnostic("audio_lane_suspect channel=\(lane) id=\(source.id) count=1 当刻停灌，观察窗内由心跳通道判决（观察窗不是继续灌的宽容期）")
+                    diagnostic("audio_lane_suspect channel=\(lane) id=\(source.id) count=1 记疑似并继续试写（不设停灌，车机一收即自动恢复）")
+                    let deadHandler = onHeartbeatLaneDead
+                    DispatchQueue.main.async { deadHandler?(lane) }
                 }
             }
             // v2.2.4：只记首次和每 20 条一条，日志能看趋势但不刷屏（原 200 太粗，20 才看得见当刻恶化）。
